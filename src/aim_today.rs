@@ -1,6 +1,6 @@
 //! Local AIM Today and in-client promotional banner.
 //! Layout and the cropped masthead are based on the 2001 archived Today page.
-use super::{fetch_live_weather, form_target, href, msn_2003_date, parse_query, url_encode, webmail_href};
+use super::{visitor_weather, form_target, href, msn_2003_date, parse_query, url_encode, webmail_href};
 use crate::config::AppState;
 use crate::html_retro::LinkMode;
 use crate::http_wire::{html_escape, HttpResponse, ParsedRequest};
@@ -37,9 +37,8 @@ pub(super) async fn route(state: &AppState, host: &str, path_and_query: &str, re
         let html = format!(r##"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"><html><head><title>RetroWeb</title></head><body bgcolor="#FFFFFF" topmargin="0" leftmargin="0" marginwidth="0" marginheight="0"><table width="100%" height="100%" border="0" cellspacing="0" cellpadding="0"><tr><td align="center" valign="middle"><a href="{link}" target="_blank"><img src="{img}" width="{iw}" height="{ih}" border="0" alt="RetroWeb"></a></td></tr></table></body></html>"##);
         return Some(HttpResponse::ok("text/html; charset=utf-8",html.into_bytes(),"aim-inclient-banner"));
     }
-    let city: String = params.get("city").map(|s|s.trim()).filter(|s|!s.is_empty()).unwrap_or("Zurich").chars().filter(|c| !c.is_control()).take(100).collect();
     let articles = ensure_feeds_fresh(state).await;
-    let weather = fetch_live_weather(state, &city).await;
+    let (city, weather) = visitor_weather(state, &params).await;
     let mut headlines = String::new();
     for a in articles.iter().take(4) {
         let url = href(&format!("http://www.aol.com/news?id={}",url_encode(&a.id)),mode);

@@ -1320,7 +1320,7 @@ pub async fn route_retro_http(
     // map/block/raw/upstream and live/Wayback overrides; do not claim other
     // paths on either domain. Query parameters are not reflected in the page.
     if !matches!(rule.as_ref().map(|r| r.mode), Some(DomainMode::Wayback | DomainMode::Live)) {
-        if let Some(response) = crate::startpages::route_aim_today(state, &host_low, path_and_query, req, link_mode).await {
+        if let Some(response) = crate::startpages::route_aim_today(state, &host_low, path_and_query, req, &peer_addr, link_mode).await {
             return response;
         }
         if let Some(response) = crate::startpages::route_xfire_ad(state, &host_low, path_and_query, req, link_mode).await {

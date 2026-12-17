@@ -19,7 +19,7 @@
 //! redirected to, and the mailbox is built in `yahoo_mail.rs` / `yahoo_mail_2004.rs`.
 
 use super::{
-    fetch_live_weather, form_target, href, render_portal_article_page, run_unified_search,
+    visitor_weather, form_target, href, render_portal_article_page, run_unified_search,
     startpage_footer_bar, url_encode, webmail_href, windows_xp_or_newer, SearchHit,
 };
 use crate::config::{AppState, WeatherSnapshot};
@@ -612,12 +612,7 @@ async fn home(
     newer: bool,
 ) -> HttpResponse {
     let articles = ensure_feeds_fresh(state).await;
-    let city = param(params, "city")
-        .or_else(|| param(params, "zip"))
-        .map(|s| tidy(s, 40))
-        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | ',')))
-        .unwrap_or_else(|| "Zurich".to_string());
-    let weather = fetch_live_weather(state, &city).await;
+    let (_city, weather) = visitor_weather(state, params).await;
     let mut doc = if newer {
         build_2004(&articles, &weather, mode)
     } else {
@@ -1464,13 +1459,7 @@ async fn article(state: &AppState, params: &HashMap<String, String>, mode: LinkM
 }
 
 async fn weather_page(state: &AppState, params: &HashMap<String, String>, mode: LinkMode) -> HttpResponse {
-    let city = param(params, "q")
-        .or_else(|| param(params, "city"))
-        .or_else(|| param(params, "zip"))
-        .map(|s| tidy(s, 40))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Zurich".to_string());
-    let w = fetch_live_weather(state, &city).await;
+    let (city, w) = visitor_weather(state, params).await;
     let mut days = String::new();
     for (day, hi, lo, cond) in w.forecast.iter().take(5) {
         days.push_str(&format!(

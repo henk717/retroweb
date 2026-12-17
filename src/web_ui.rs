@@ -566,7 +566,9 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
             <label>ProtoWeb Proxy: <input type="text" id="cfgProtowebProxy" value="wayback.protoweb.org:7851" size="21"></label>
             <label><input type="checkbox" id="cfgProtoSearch" checked> Include ProtoWeb search results</label>
             <label><input type="checkbox" id="cfgBrowservice" checked> Enable Browservice (Proxy Port :88)</label>
-            <label>Weather City: <input type="text" id="cfgWeatherCity" value="Zurich" size="12"></label>
+            <label>Weather City: <input type="text" id="cfgWeatherCity" value="" placeholder="(from visitor IP)" size="18"></label>
+            <label><input type="checkbox" id="cfgWeatherFromIp" checked> Detect the weather location from each visitor's IP address</label>
+            <label><input type="checkbox" id="cfgTrustForwarded" checked> Trust CF-Connecting-IP / X-Forwarded-For (leave on behind cloudflared or any proxy)</label>
             <label><input type="checkbox" id="cfgHttpsMitm"> Intercept HTTPS via RetroWeb CA (clients must import it)</label>
             <label title="Enabled by default for vintage-client compatibility. SSLv3 is obsolete and vulnerable to POODLE; use only on an isolated retro LAN."><input type="checkbox" id="cfgHttpsSslv3"> SSLv3 compatibility (default for Win 3.11 / IE 5; unsafe outside isolated networks)</label>
             <label title="Use ONLY on an isolated retro LAN. 40-bit export SSL and the legacy SSL implementation are insecure and may expose this proxy to attacks."><input type="checkbox" id="cfgHttpsExport40"> Enable 40-bit SSLv3 export ciphers (very unsafe; default on)</label>
@@ -1613,7 +1615,9 @@ async function refreshStatus() {
   document.getElementById('cfgHttpsMitm').checked = !!st.settings.https_interception_enabled;
   document.getElementById('cfgHttpsSslv3').checked = !!st.settings.https_sslv3_enabled;
   document.getElementById('cfgHttpsExport40').checked = !!st.settings.https_export40_enabled;
-  document.getElementById('cfgWeatherCity').value = st.settings.weather_city;
+  document.getElementById('cfgWeatherCity').value = st.settings.weather_city || '';
+  var rwf = document.getElementById('cfgWeatherFromIp'); if (rwf) rwf.checked = st.settings.weather_from_ip !== false;
+  var rtf = document.getElementById('cfgTrustForwarded'); if (rtf) rtf.checked = st.settings.trust_forwarded_headers !== false;
   document.getElementById('cfgModemEnabled').checked = st.settings.virtual_modem_enabled || false;
   document.getElementById('cfgModemSound').checked = st.settings.modem_dial_sound_enabled !== false;
   document.getElementById('cfgModemPort').value = st.settings.modem_serial_port || '';
@@ -2018,7 +2022,9 @@ async function saveGlobalSettings() {
   s.modem_serial_port = document.getElementById('cfgModemPort').value.trim();
   s.modem_baud_rate = parseInt(document.getElementById('cfgModemBaud').value || '115200', 10);
   s.modem_link_profile = document.getElementById('cfgModemLinkProfile').value;
-  s.weather_city = document.getElementById('cfgWeatherCity').value.trim() || 'Zurich';
+  s.weather_city = document.getElementById('cfgWeatherCity').value.trim();
+  var swf = document.getElementById('cfgWeatherFromIp'); if (swf) s.weather_from_ip = swf.checked;
+  var stf = document.getElementById('cfgTrustForwarded'); if (stf) s.trust_forwarded_headers = stf.checked;
 
   // SIP dial-up gateway.
   const srv = { ...(s.sip_server || {}) };
@@ -2470,6 +2476,16 @@ pub async fn handle_web_ui_or_api(
                 https_export40_enabled: Option<bool>,
                 weather_city: String,
                 #[serde(default)]
+                weather_lat: Option<f64>,
+                #[serde(default)]
+                weather_lon: Option<f64>,
+                #[serde(default)]
+                weather_from_ip: Option<bool>,
+                #[serde(default)]
+                trust_forwarded_headers: Option<bool>,
+                #[serde(default)]
+                weather_fallback_city: Option<String>,
+                #[serde(default)]
                 domain_rules: Vec<DomainRule>,
                 #[serde(default)]
                 sip_server: Option<crate::config::SipServerSettings>,
@@ -2611,6 +2627,11 @@ pub async fn handle_web_ui_or_api(
                 cur.https_sslv3_enabled = inc.https_sslv3_enabled;
                 if let Some(enabled) = inc.https_export40_enabled { cur.https_export40_enabled = enabled; }
                 cur.weather_city = inc.weather_city;
+                if let Some(lat) = inc.weather_lat { cur.weather_lat = lat; }
+                if let Some(lon) = inc.weather_lon { cur.weather_lon = lon; }
+                if let Some(on) = inc.weather_from_ip { cur.weather_from_ip = on; }
+                if let Some(on) = inc.trust_forwarded_headers { cur.trust_forwarded_headers = on; }
+                if let Some(city) = inc.weather_fallback_city { cur.weather_fallback_city = city; }
                 cur.domain_rules = inc.domain_rules;
                 if let Some(mut sip_server) = inc.sip_server {
                     sip_server

@@ -97,10 +97,31 @@ https_sslv3_enabled = true
 # Dangerous on any network reachable by untrusted users; firewall to an isolated retro LAN.
 https_export40_enabled = true
 
-# 8. Weather Desk Defaults (used on MSN, AOL, Prodigy, MindSpring & Yahoo!)
-weather_city = "Zurich"
-weather_lat = 47.3769
-weather_lon = 8.5417
+# 8. Weather Desk (used on MSN, AOL, Prodigy, MindSpring & Yahoo!)
+#
+# Deliberately commented out: the node takes the weather location from the
+# address the request arrived on, so a visitor coming through a cloudflared
+# tunnel in Lisbon sees Lisbon, and a visitor dialing in from the LAN sees where
+# this node itself is.  Uncomment to pin every visitor to one desk, which is what
+# you want on an offline node or a test box.
+#weather_city = "Zurich"
+#weather_lat = 47.3769
+#weather_lon = 8.5417
+
+# Resolve the location from the visitor's address. Consulted only when no city
+# or coordinates are pinned above.
+weather_from_ip = true
+# Find that address in CF-Connecting-IP (Cloudflare tunnels) or in the leftmost
+# public entry of X-Forwarded-For.  Leave this on behind a tunnel or reverse
+# proxy - without it every visitor looks like the tunnel.  Turn it off only when
+# the internet reaches this node directly, because any client can write them.
+trust_forwarded_headers = true
+# Desk shown when nothing can be placed at all, e.g. a node with no outbound
+# access.  Also what a LAN visitor gets if this node has no public address.
+weather_fallback_city = "Zurich"
+# How long an address -> place answer, and the forecast it produced, are kept.
+geo_cache_secs = 86400
+weather_cache_secs = 600
 
 # 9. Optional Admin Password / Bearer Token
 admin_token = ""

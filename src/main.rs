@@ -28,6 +28,7 @@ mod browservice_ppp_delta;
 mod bots;
 mod character_cards;
 mod client_era;
+mod client_geo;
 mod domain_map;
 mod config;
 mod docker_sites;

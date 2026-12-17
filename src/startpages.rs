@@ -14,8 +14,11 @@ mod google_site;
 #[path = "xfire_ad.rs"]
 mod xfire_ad;
 
-pub(crate) async fn route_aim_today(state: &AppState, host: &str, path: &str, req: &ParsedRequest, mode: LinkMode) -> Option<HttpResponse> {
-    aim_today::route(state, host, path, req, mode).await
+pub(crate) async fn route_aim_today(state: &AppState, host: &str, path: &str, req: &ParsedRequest, client_addr: &str, mode: LinkMode) -> Option<HttpResponse> {
+    let trust = state.settings.read().await.trust_forwarded_headers;
+    let visitor = Visitor::resolve(state, |name| req.header(name), client_addr).await;
+    let response = client_geo::scope_request(visitor, aim_today::route(state, host, path, req, mode)).await;
+    response.map(|page| client_geo::vary_by_visitor(page, trust))
 }
 pub(crate) async fn route_xfire_ad(state: &AppState, host: &str, path: &str, req: &ParsedRequest, mode: LinkMode) -> Option<HttpResponse> {
     xfire_ad::route(state, host, path, req, mode).await
@@ -43,6 +46,7 @@ use crate::img_retro::{
 };
 use crate::local_sites::{list_local_sites, render_netscape_bookmarks_file, GuestbookEntry};
 use crate::rss_feeds::{ensure_feeds_fresh, get_or_fetch_article_paragraphs, NewsArticle};
+use crate::client_geo::{self, Choice, WeatherCfg, Visitor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartpageKind {
@@ -131,7 +135,25 @@ pub fn google_path_not_emulated(host: &str, path_and_query: &str) -> bool {
 }
 
 /// Serve an emulated 1990s startpage or shared `retroweb.org` CGI/GIF endpoint.
+/// Bind the request's visitor to this task before any renderer runs, so the
+/// weather desk can ask where it is serving without every signature in the
+/// module carrying a request down to it.
 pub async fn serve_emulated_startpage(
+    state: &AppState,
+    kind: StartpageKind,
+    host: &str,
+    req: &ParsedRequest,
+    path_and_query: &str,
+    client_addr: &str,
+    link_mode: LinkMode,
+) -> HttpResponse {
+    let trust = state.settings.read().await.trust_forwarded_headers;
+    let visitor = Visitor::resolve(state, |name| req.header(name), client_addr).await;
+    let page = client_geo::scope_request(visitor, serve_emulated_startpage_inner(state, kind, host, req, path_and_query, client_addr, link_mode)).await;
+    client_geo::vary_by_visitor(page, trust)
+}
+
+async fn serve_emulated_startpage_inner(
     state: &AppState,
     kind: StartpageKind,
     host: &str,
@@ -443,9 +465,7 @@ async fn render_msn(
         return render_msn_2003(state, &articles, params, mode).await.with_header("Vary", "User-Agent");
     }
     let selected = params.get("cat").map(|s| s.as_str()).unwrap_or("");
-    let city = params.get("city").map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty()).unwrap_or_else(|| "Zurich".to_string());
-    let weather = fetch_live_weather(state, &city).await;
+    let (city, weather) = visitor_weather(state, params).await;
     let filtered: Vec<&NewsArticle> = articles.iter()
         .filter(|a| selected.is_empty() || a.category.eq_ignore_ascii_case(selected)).collect();
     let mut categories: Vec<&str> = Vec::new();
@@ -575,8 +595,7 @@ fn msn_2003_date() -> String {
 
 async fn render_msn_2003(state:&AppState, articles:&[NewsArticle], params:&HashMap<String,String>, mode:LinkMode)->HttpResponse {
     let selected=params.get("cat").map(String::as_str).unwrap_or("");
-    let city=params.get("city").map(|s|s.trim()).filter(|s|!s.is_empty()).unwrap_or("Zurich");
-    let weather=fetch_live_weather(state,city).await;
+    let (city, weather)=visitor_weather(state,params).await;
     let filtered:Vec<&NewsArticle>=articles.iter().filter(|a|selected.is_empty()||a.category.eq_ignore_ascii_case(selected)).collect();
     let lead=filtered.iter().take(8).find(|a|a.image_url.is_some()).copied().or_else(||filtered.first().copied());
     let mut headlines=String::new(); let mut top=String::new(); let mut more=String::new(); let mut side_top=String::new();
@@ -630,7 +649,7 @@ async fn render_msn_2003(state:&AppState, articles:&[NewsArticle], params:&HashM
 <tr><td bgcolor="#7690C3"><a name="weather"><font face="Arial" size="2" color="#FFFFFF"><b>Weather</b></font></a></td></tr><tr><td><font face="Arial" size="2" color="#FFFFFF"><b>{w_city}</b><br>{w_temp} {w_condition}<br>Wind: {w_wind}<br><font size="1">{forecast}</font></font><form action="{weather_action}" method="GET">{weather_hidden}<input type="text" name="city" size="11" value="{city}"><input type="submit" value="Go"></form></td></tr></table></td></tr></table>
 <table width="768" bgcolor="#4766A6" border="0" cellpadding="5"><tr><td><font face="Arial" size="1" color="#FFFFFF"><a href="{home}"><font color="#FFFFFF">MSN Home</font></a> &nbsp; | &nbsp; <a href="{hotmail}"><font color="#FFFFFF">Hotmail</font></a> &nbsp; | &nbsp; <a href="{msnsearch}"><font color="#FFFFFF">Search</font></a> &nbsp; | &nbsp; <a href="#top"><font color="#FFFFFF">Back to top</font></a></font></td></tr></table></body></html>"##,
        home=href("http://www.msn.com/",mode),hotmail=webmail_href("hotmail","http://www.hotmail.com/",mode),signup=webmail_href("hotmail/signup","http://www.hotmail.com/signup",mode),login_action=webmail_href("hotmail/login","http://www.hotmail.com/login",mode),msnsearch=href("http://search.msn.com/",mode),money=search("finance"),shopping=search("shopping"),books=search("books"),music=search("music"),air=search("air tickets"),jobs=search("jobs"),maps=search("maps"),games=search("games"),guestbook=href("http://www.retroweb.org/guestbook.html",mode),status=href("http://www.retroweb.org/status.html",mode),local=href("http://www.retroweb.org/",mode),ftp=href("ftp://ftp.retroweb.org/pub/",mode),
-       logo=asset("msn_2003_logo"),signin=asset("msn_2003_signin"),tall=asset("msn2003_tab-back_line_tall"),front=asset("msn2003_tab-front_on"),mid=asset("msn2003_tab-mid_on2"),end=asset("msn2003_tab-end_off"),on=asset("msn2003_tab-bg_line_on"),off=asset("msn2003_tab-bg_line_off"),line=asset("msn2003_tab-back_line"),hero_bg=asset("msn2003_hs1"),side_bg=asset("msn2003_hs2"),banner=asset("msn2003_banner"),topad=asset("msn2003_topad"),date=msn_2003_date(),headline_bar=headline_bar,side_top=side_top,feature=feature,selected_label=selected_label,headlines=headlines,channels=channels,cats=cats,search_action=search_action,search_hidden=search_hidden,weather_action=weather_action,weather_hidden=weather_hidden,w_city=html_escape(&weather.location),w_temp=html_escape(&weather.temp_c),w_condition=html_escape(&weather.condition),w_wind=html_escape(&weather.wind_kmh),forecast=forecast,city=html_escape(city));
+       logo=asset("msn_2003_logo"),signin=asset("msn_2003_signin"),tall=asset("msn2003_tab-back_line_tall"),front=asset("msn2003_tab-front_on"),mid=asset("msn2003_tab-mid_on2"),end=asset("msn2003_tab-end_off"),on=asset("msn2003_tab-bg_line_on"),off=asset("msn2003_tab-bg_line_off"),line=asset("msn2003_tab-back_line"),hero_bg=asset("msn2003_hs1"),side_bg=asset("msn2003_hs2"),banner=asset("msn2003_banner"),topad=asset("msn2003_topad"),date=msn_2003_date(),headline_bar=headline_bar,side_top=side_top,feature=feature,selected_label=selected_label,headlines=headlines,channels=channels,cats=cats,search_action=search_action,search_hidden=search_hidden,weather_action=weather_action,weather_hidden=weather_hidden,w_city=html_escape(&weather.location),w_temp=html_escape(&weather.temp_c),w_condition=html_escape(&weather.condition),w_wind=html_escape(&weather.wind_kmh),forecast=forecast,city=html_escape(&city));
     HttpResponse::ok("text/html; charset=utf-8",html.into_bytes(),"startpage-msn-2003")
 }
 
@@ -941,7 +960,7 @@ Bulletin:<br><textarea name="message" rows="3" cols="58"></textarea><br>
         );
     }
 
-    let weather = fetch_live_weather(state, "Zurich").await;
+    let (_, weather) = visitor_weather(state, params).await;
     let local_sites = list_local_sites(&state.data_dir).await;
 
     let mut wire_html = String::new();
@@ -1302,7 +1321,7 @@ async fn render_mindspring(
     }
 
     // Main Authentic December 1998 MindSpring Subscriber Startpage (`mindspring.com` / `mindspring.net`)
-    let weather = fetch_live_weather(state, "Zurich").await;
+    let (_, weather) = visitor_weather(state, params).await;
     let (search_action, search_hidden) = form_target("http://www.google.com/search", mode);
 
     let mut hot_news_html = String::new();
@@ -1765,56 +1784,144 @@ async fn search_wikipedia(state: &AppState, query: &str, mode: LinkMode) -> Vec<
     out
 }
 
-async fn fetch_live_weather(state: &AppState, city: &str) -> WeatherSnapshot {
-    if let Some((ts, cached)) = state.weather_cache.read().await.clone() {
-        if ts.elapsed() < Duration::from_secs(600)
-            && cached
-                .location
-                .to_ascii_lowercase()
-                .starts_with(&city.to_ascii_lowercase())
-        {
-            return cached;
+/// Where the weather desk should look: a place somebody typed or pinned in the
+/// config, which has to be geocoded, or a point already resolved from an IP
+/// address, which does not.
+#[derive(Debug, Clone, PartialEq)]
+enum Place {
+    Name(String),
+    Point { lat: f64, lon: f64, label: String },
+}
+
+impl Place {
+    /// Two visitors behind one carrier-grade NAT share one forecast, and the
+    /// cache cannot be keyed on a name that means different places.
+    fn cache_key(&self) -> String {
+        match self {
+            Place::Name(name) => format!("city:{}", name.to_ascii_lowercase()),
+            Place::Point { lat, lon, .. } => format!("geo:{lat:.4},{lon:.4}"),
         }
     }
 
-    let fallback = WeatherSnapshot {
-        location: city.to_string(),
+    fn label(&self) -> String {
+        match self {
+            Place::Name(name) => name.clone(),
+            Place::Point { label, .. } => label.clone(),
+        }
+    }
+}
+
+fn weather_unavailable(label: &str) -> WeatherSnapshot {
+    WeatherSnapshot {
+        location: label.to_string(),
         temp_c: "--".to_string(),
         condition: "Weather unavailable".to_string(),
         wind_kmh: "--".to_string(),
         forecast: Vec::new(),
-    };
+    }
+}
 
-    let geo_url = format!(
-        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=1&language=en&format=json",
-        url_encode(city)
-    );
-    let Ok(geo_resp) = state
-        .http_client
-        .get(&geo_url)
-        .timeout(Duration::from_secs(4))
-        .send()
-        .await
-    else {
-        return fallback;
+/// The weather for this request, and the place to prefill its form with.
+///
+/// `?city=` on the page wins, then whatever the operator pinned in the config,
+/// then the place the visitor's address resolved to. The address is read at the
+/// start of the request (`client_geo`), which is tunnel aware: behind
+/// cloudflared it is `CF-Connecting-IP`, behind any other proxy the leftmost
+/// public entry of `X-Forwarded-For`, and from the LAN the node's own public
+/// address.
+pub(crate) async fn visitor_weather(
+    state: &AppState,
+    params: &HashMap<String, String>,
+) -> (String, WeatherSnapshot) {
+    let requested = weather_place_param(params);
+    let visitor = client_geo::current();
+    let settings = state.settings.read().await;
+    let cfg = WeatherCfg::from_settings(&settings);
+    drop(settings);
+    let place = match client_geo::choose(requested.as_deref(), &cfg, visitor.point.as_ref()) {
+        Choice::Requested(name) | Choice::ConfigCity(name) | Choice::Fallback(name) => Place::Name(name),
+        Choice::ConfigPoint(point) | Choice::Visitor(point) => Place::Point {
+            lat: point.lat,
+            lon: point.lon,
+            label: point.label(),
+        },
     };
-    let Ok(geo_json) = geo_resp.json::<serde_json::Value>().await else {
-        return fallback;
+    let asked = place.label();
+    let snap = fetch_place_weather(state, &place).await;
+    let shown = if snap.location.is_empty() { asked } else { snap.location.clone() };
+    (shown, snap)
+}
+
+/// The place this request asked for by name, if any. The archived pages spelled
+/// it `city`, `zip`, `zipcode`, `weatherzip` or `q` depending on the era.
+pub(crate) fn weather_place_param(params: &HashMap<String, String>) -> Option<String> {
+    ["city", "zip", "zipcode", "weatherzip", "q"]
+        .iter()
+        .find_map(|key| {
+            params
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.clone())
+        })
+        .map(|raw| {
+            raw.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(40)
+                .collect::<String>()
+        })
+        .filter(|s| {
+            !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | ','))
+        })
+}
+
+async fn fetch_place_weather(state: &AppState, place: &Place) -> WeatherSnapshot {
+    let key = place.cache_key();
+    let ttl = Duration::from_secs(state.settings.read().await.weather_cache_secs.max(30));
+    if let Some((ts, cached)) = state.weather_cache.read().await.get(&key).cloned() {
+        if ts.elapsed() < ttl {
+            return cached;
+        }
+    }
+    let fallback = weather_unavailable(&place.label());
+
+    let (lat, lon, name, country) = match place {
+        Place::Point { lat, lon, label } => (*lat, *lon, label.clone(), String::new()),
+        Place::Name(city) => {
+            let geo_url = format!(
+                "https://geocoding-api.open-meteo.com/v1/search?name={}&count=1&language=en&format=json",
+                url_encode(city)
+            );
+            let Ok(geo_resp) = state
+                .http_client
+                .get(&geo_url)
+                .timeout(Duration::from_secs(4))
+                .send()
+                .await
+            else {
+                return fallback;
+            };
+            let Ok(geo_json) = geo_resp.json::<serde_json::Value>().await else {
+                return fallback;
+            };
+            let Some(first) = geo_json
+                .get("results")
+                .and_then(|r| r.as_array())
+                .and_then(|a| a.first())
+            else {
+                return fallback;
+            };
+            let Some(lat) = first.get("latitude").and_then(|v| v.as_f64()) else { return fallback; };
+            let Some(lon) = first.get("longitude").and_then(|v| v.as_f64()) else { return fallback; };
+            let name = first.get("name").and_then(|v| v.as_str()).unwrap_or(city).to_string();
+            let country = first
+                .get("country_code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            (lat, lon, name, country)
+        }
     };
-    let Some(first) = geo_json
-        .get("results")
-        .and_then(|r| r.as_array())
-        .and_then(|a| a.first())
-    else {
-        return fallback;
-    };
-    let Some(lat) = first.get("latitude").and_then(|v| v.as_f64()) else { return fallback; };
-    let Some(lon) = first.get("longitude").and_then(|v| v.as_f64()) else { return fallback; };
-    let name = first.get("name").and_then(|v| v.as_str()).unwrap_or(city);
-    let country = first
-        .get("country_code")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
 
     let wx_url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=3&timezone=auto"
@@ -1839,11 +1946,7 @@ async fn fetch_live_weather(state: &AppState, city: &str) -> WeatherSnapshot {
 
     let mut forecast = Vec::new();
     if let Some(daily) = wx.get("daily") {
-        let dates = daily
-            .get("time")
-            .and_then(|x| x.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let dates = daily.get("time").and_then(|x| x.as_array()).cloned().unwrap_or_default();
         let maxs = daily
             .get("temperature_2m_max")
             .and_then(|x| x.as_array())
@@ -1854,11 +1957,7 @@ async fn fetch_live_weather(state: &AppState, city: &str) -> WeatherSnapshot {
             .and_then(|x| x.as_array())
             .cloned()
             .unwrap_or_default();
-        let codes = daily
-            .get("weather_code")
-            .and_then(|x| x.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let codes = daily.get("weather_code").and_then(|x| x.as_array()).cloned().unwrap_or_default();
         for i in 0..dates.len().min(3) {
             let d = dates
                 .get(i)
@@ -1870,27 +1969,26 @@ async fn fetch_live_weather(state: &AppState, city: &str) -> WeatherSnapshot {
             let Some(hi) = maxs.get(i).and_then(|v| v.as_f64()) else { continue; };
             let Some(lo) = mins.get(i).and_then(|v| v.as_f64()) else { continue; };
             let Some(wc) = codes.get(i).and_then(|v| v.as_u64()) else { continue; };
-            forecast.push((
-                d,
-                format!("{hi:.0}C"),
-                format!("{lo:.0}C"),
-                wmo_desc(wc).to_string(),
-            ));
+            forecast.push((d, format!("{hi:.0}C"), format!("{lo:.0}C"), wmo_desc(wc).to_string()));
         }
     }
 
     let snap = WeatherSnapshot {
-        location: if country.is_empty() {
-            name.to_string()
-        } else {
-            format!("{name}, {country}")
-        },
+        location: if country.is_empty() { name } else { format!("{name}, {country}") },
         temp_c: format!("{temp:.1} C"),
         condition: wmo_desc(code).to_string(),
         wind_kmh: format!("{wind:.0} km/h"),
         forecast,
     };
-    *state.weather_cache.write().await = Some((Instant::now(), snap.clone()));
+    let mut cache = state.weather_cache.write().await;
+    if cache.len() > 64 {
+        cache.retain(|_, (ts, _)| ts.elapsed() < ttl);
+        if cache.len() > 64 {
+            cache.clear();
+        }
+    }
+    cache.insert(key, (Instant::now(), snap.clone()));
+    drop(cache);
     snap
 }
 
@@ -2186,5 +2284,31 @@ mod isp_switchbar_tests {
         let pweb = startpage_footer_bar_without(LinkMode::WebPortal, &["mindspring"]);
         assert!(!pweb.contains("MindSpring"), "portal mode leak");
         assert!(pweb.contains("/_proxy/http://www.prodigy.com/"), "portal mode prodigy link");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Place;
+
+    /// The weather desk is cached per place, not per visitor: two people behind
+    /// one carrier-grade NAT share a forecast, and two people who asked for
+    /// different cities never share one. Coordinates are rounded to ~11 m so a
+    /// re-resolved address still hits the same entry.
+    #[test]
+    fn forecasts_are_cached_per_place_not_per_visitor() {
+        let zurich = Place::Point { lat: 47.3769, lon: 8.5417, label: "Zurich, CH".into() };
+        // coordinates round to ~11 m, so re-resolving the same address hits one entry
+        let again = Place::Point { lat: 47.3769004, lon: 8.5417002, label: "Zurich".into() };
+        assert_eq!(zurich.cache_key(), again.cache_key());
+        // a different city is a different visitor's answer
+        let bern = Place::Point { lat: 46.9480, lon: 7.4474, label: "Bern".into() };
+        assert_ne!(zurich.cache_key(), bern.cache_key());
+        // a name is matched without regard to case, and is not the point it geocodes to
+        assert_eq!(
+            Place::Name("Zurich".into()).cache_key(),
+            Place::Name("ZURICH".into()).cache_key()
+        );
+        assert_ne!(Place::Name("Zurich".into()).cache_key(), zurich.cache_key());
     }
 }

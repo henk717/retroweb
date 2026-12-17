@@ -14,7 +14,7 @@
 //! hand e-mail to this node's AOL NetMail, exactly as the real sites did.
 
 use super::{
-    fetch_live_weather, form_target, href, run_unified_search, url_encode,
+    visitor_weather, form_target, href, run_unified_search, url_encode,
     webmail_href, windows_xp_or_newer, SearchHit,
 };
 use crate::config::AppState;
@@ -1159,12 +1159,7 @@ async fn home(
     if newer {
         return home_2004(state, params, mode, articles).await;
     }
-    let city = param(params, "city")
-        .or_else(|| param(params, "zipcode"))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Zurich".to_string());
-    let weather = fetch_live_weather(state, &city).await;
+    let (_city, weather) = visitor_weather(state, params).await;
     let mut doc = NS1999_HTML.to_string();
 
     // The capture's own slot comments are the anchors for live content, so the
@@ -1799,13 +1794,7 @@ async fn home_2004(
     mode: LinkMode,
     articles: &[NewsArticle],
 ) -> HttpResponse {
-    let city = param(params, "city")
-        .or_else(|| param(params, "zipcode"))
-        .or_else(|| param(params, "weatherzip"))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Zurich".to_string());
-    let weather = fetch_live_weather(state, &city).await;
+    let (_city, weather) = visitor_weather(state, params).await;
     let mut doc = NS2004_HTML.to_string();
 
     // archived document -> served document

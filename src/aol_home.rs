@@ -1,7 +1,7 @@
 //! AOL.COM portal layouts adapted from original Wayback captures. The archive's
 //! executable scripts, remote forms, ads and dated news are deliberately not
 //! served; all live content and authentication use RetroWeb's own handlers.
-use super::{fetch_live_weather, form_target, href, msn_2003_date, url_encode, webmail_href};
+use super::{visitor_weather, form_target, href, msn_2003_date, url_encode, webmail_href};
 use crate::config::AppState;
 use crate::html_retro::LinkMode;
 use crate::http_wire::{html_escape, HttpResponse};
@@ -9,8 +9,7 @@ use crate::rss_feeds::NewsArticle;
 use std::collections::HashMap;
 
 pub(super) async fn render(state: &AppState, articles: &[NewsArticle], params: &HashMap<String,String>, mode: LinkMode, newer: bool) -> HttpResponse {
-    let city = params.get("city").map(|s|s.trim()).filter(|s|!s.is_empty()).unwrap_or("Zurich");
-    let weather = fetch_live_weather(state, city).await;
+    let (city, weather) = visitor_weather(state, params).await;
     let (search_action, search_hidden) = form_target("http://www.google.com/search", mode);
     let (weather_action, weather_hidden) = form_target("http://www.aol.com/", mode);
     let home = href("http://www.aol.com/", mode);
@@ -46,7 +45,7 @@ pub(super) async fn render(state: &AppState, articles: &[NewsArticle], params: &
     for (day,hi,lo,desc) in weather.forecast.iter().take(3) {
         forecast.push_str(&format!("{}: {}/{} {}<br>",html_escape(day),html_escape(hi),html_escape(lo),html_escape(desc)));
     }
-    let weather_box=format!("<b>Weather</b><br>{} <b>{}</b> {}<br><font size=\"1\">{}</font><form method=\"GET\" action=\"{}\">{}<input name=\"city\" size=\"12\" value=\"{}\"><input type=\"submit\" value=\"Go\"></form>",html_escape(&weather.location),html_escape(&weather.temp_c),html_escape(&weather.condition),forecast,html_escape(&weather_action),weather_hidden,html_escape(city));
+    let weather_box=format!("<b>Weather</b><br>{} <b>{}</b> {}<br><font size=\"1\">{}</font><form method=\"GET\" action=\"{}\">{}<input name=\"city\" size=\"12\" value=\"{}\"><input type=\"submit\" value=\"Go\"></form>",html_escape(&weather.location),html_escape(&weather.temp_c),html_escape(&weather.condition),forecast,html_escape(&weather_action),weather_hidden,html_escape(&city));
     let html=if !newer {
         // 4 Nov 1999 source: 585px table, red navigation, Daily Essentials,
         // orange search band and three columns of Web Centers / Shop / Search.

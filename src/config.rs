@@ -241,16 +241,38 @@ fn default_true() -> bool {
     true
 }
 
+/// An empty city means nothing is pinned, which is the default: the weather
+/// desk follows the address the request came from (see `client_geo`). Set it to
+/// override every visitor with one fixed place.
 fn default_weather_city() -> String {
-    "Zurich".to_string()
+    String::new()
 }
 
+/// Zero means no coordinates pinned.
 fn default_weather_lat() -> f64 {
-    47.3769
+    0.0
 }
 
 fn default_weather_lon() -> f64 {
-    8.5417
+    0.0
+}
+
+/// Only the last resort: a node with no outbound access, or a visitor whose
+/// address no lookup could place.
+fn default_weather_fallback_city() -> String {
+    "Zurich".to_string()
+}
+
+fn default_weather_cache_secs() -> u64 {
+    600
+}
+
+fn default_geo_cache_secs() -> u64 {
+    86_400
+}
+
+fn default_geo_timeout_secs() -> u64 {
+    4
 }
 
 fn default_rss_refresh() -> u64 {
@@ -311,12 +333,34 @@ pub struct Config {
     /// Obsolete 40-bit export SSL; on for vintage compatibility, isolated networks only.
     #[serde(default = "default_true")]
     pub https_export40_enabled: bool,
+    /// Pinned weather city, for every visitor. Empty (the default) leaves the
+    /// desk to `weather_from_ip`.
     #[serde(default = "default_weather_city")]
     pub weather_city: String,
+    /// Pinned coordinates, which outrank `weather_city`. Zero means unset.
     #[serde(default = "default_weather_lat")]
     pub weather_lat: f64,
     #[serde(default = "default_weather_lon")]
     pub weather_lon: f64,
+    /// Take the weather location from the visitor's IP address. Behind a tunnel
+    /// that is the address in `CF-Connecting-IP` / `X-Forwarded-For`; for a
+    /// visitor on the LAN it is this node's own public address.
+    #[serde(default = "default_true")]
+    pub weather_from_ip: bool,
+    /// Believe those two headers. Required for cloudflared and every other
+    /// reverse proxy, because the socket is the tunnel's, not the visitor's.
+    /// Turn it off only on a node the internet reaches directly.
+    #[serde(default = "default_true")]
+    pub trust_forwarded_headers: bool,
+    /// Desk shown when no address could be placed at all.
+    #[serde(default = "default_weather_fallback_city")]
+    pub weather_fallback_city: String,
+    #[serde(default = "default_weather_cache_secs")]
+    pub weather_cache_secs: u64,
+    #[serde(default = "default_geo_cache_secs")]
+    pub geo_cache_secs: u64,
+    #[serde(default = "default_geo_timeout_secs")]
+    pub geo_timeout_secs: u64,
     #[serde(default)]
     pub admin_token: String,
     #[serde(default = "default_rss_refresh")]
@@ -357,6 +401,12 @@ impl Default for Config {
             weather_city: default_weather_city(),
             weather_lat: default_weather_lat(),
             weather_lon: default_weather_lon(),
+            weather_from_ip: true,
+            trust_forwarded_headers: true,
+            weather_fallback_city: default_weather_fallback_city(),
+            weather_cache_secs: default_weather_cache_secs(),
+            geo_cache_secs: default_geo_cache_secs(),
+            geo_timeout_secs: default_geo_timeout_secs(),
             admin_token: String::new(),
             rss_refresh_minutes: default_rss_refresh(),
             rss_feeds: default_rss_feeds(),
@@ -510,12 +560,34 @@ pub struct RuntimeSettings {
     /// Obsolete 40-bit export SSL; on for vintage compatibility, isolated networks only.
     #[serde(default = "default_true")]
     pub https_export40_enabled: bool,
+    /// Pinned weather city, for every visitor. Empty (the default) leaves the
+    /// desk to `weather_from_ip`.
     #[serde(default = "default_weather_city")]
     pub weather_city: String,
+    /// Pinned coordinates, which outrank `weather_city`. Zero means unset.
     #[serde(default = "default_weather_lat")]
     pub weather_lat: f64,
     #[serde(default = "default_weather_lon")]
     pub weather_lon: f64,
+    /// Take the weather location from the visitor's IP address. Behind a tunnel
+    /// that is the address in `CF-Connecting-IP` / `X-Forwarded-For`; for a
+    /// visitor on the LAN it is this node's own public address.
+    #[serde(default = "default_true")]
+    pub weather_from_ip: bool,
+    /// Believe those two headers. Required for cloudflared and every other
+    /// reverse proxy, because the socket is the tunnel's, not the visitor's.
+    /// Turn it off only on a node the internet reaches directly.
+    #[serde(default = "default_true")]
+    pub trust_forwarded_headers: bool,
+    /// Desk shown when no address could be placed at all.
+    #[serde(default = "default_weather_fallback_city")]
+    pub weather_fallback_city: String,
+    #[serde(default = "default_weather_cache_secs")]
+    pub weather_cache_secs: u64,
+    #[serde(default = "default_geo_cache_secs")]
+    pub geo_cache_secs: u64,
+    #[serde(default = "default_geo_timeout_secs")]
+    pub geo_timeout_secs: u64,
     /// The admin password as chosen in the settings panel. None means the
     /// panel never set one, so config.toml's admin_token still applies; an
     /// empty string means the operator deliberately removed it. It is never
@@ -584,6 +656,12 @@ impl RuntimeSettings {
             admin_token_override: None,
             weather_lat: cfg.weather_lat,
             weather_lon: cfg.weather_lon,
+            weather_from_ip: cfg.weather_from_ip,
+            trust_forwarded_headers: cfg.trust_forwarded_headers,
+            weather_fallback_city: cfg.weather_fallback_city.clone(),
+            weather_cache_secs: cfg.weather_cache_secs,
+            geo_cache_secs: cfg.geo_cache_secs,
+            geo_timeout_secs: cfg.geo_timeout_secs,
             rss_refresh_minutes: cfg.rss_refresh_minutes.clamp(1, 1440),
             rss_feeds: cfg.rss_feeds.clone(),
             domain_rules: cfg.domain_rules.clone(),
@@ -683,7 +761,14 @@ pub struct AppState {
     pub rss_feed_status: RwLock<Vec<FeedStatus>>,
     pub rss_last_refresh: RwLock<Option<std::time::Instant>>,
     pub full_article_cache: RwLock<HashMap<String, Vec<String>>>,
-    pub weather_cache: RwLock<Option<(std::time::Instant, WeatherSnapshot)>>,
+    /// One forecast per place, keyed `city:<name>` or `geo:<lat>,<lon>`, so two
+    /// visitors in different cities are not shown each other's weather desk.
+    pub weather_cache: RwLock<HashMap<String, (std::time::Instant, WeatherSnapshot)>>,
+    /// Address -> place, with the failures cached too: a visitor whose lookup
+    /// failed must not pay for it again on every page.
+    pub geo_cache: RwLock<HashMap<String, (std::time::Instant, Option<crate::client_geo::GeoPoint>)>>,
+    /// Where this node is, for the visitors who arrive from the LAN.
+    pub egress_cache: RwLock<Option<(std::time::Instant, Option<std::net::IpAddr>)>>,
     pub mitm_authority: Arc<MitmAuthority>,
     /// The live SIP state; written by the SIP manager threads.
     pub sip_status: Arc<std::sync::Mutex<SipStatus>>,
@@ -786,7 +871,9 @@ impl AppState {
             rss_feed_status: RwLock::new(Vec::new()),
             rss_last_refresh: RwLock::new(None),
             full_article_cache: RwLock::new(HashMap::new()),
-            weather_cache: RwLock::new(None),
+            weather_cache: RwLock::new(HashMap::new()),
+            geo_cache: RwLock::new(HashMap::new()),
+            egress_cache: RwLock::new(None),
             mitm_authority,
             sip_status: Arc::new(std::sync::Mutex::new(SipStatus::default())),
         }))
