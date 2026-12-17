@@ -9,11 +9,17 @@ function node(id){return {id,style:{},focus(){},select(){},parentNode:null}}
 for(const id of ['bvstage','bvpopbar','bvdownload','bvclipboard','bvaction','bvpatch','bva','bvb'])els[id]=node(id);
 els.bvstage.children=[];els.bvstage.appendChild=function(n){n.parentNode=this;this.children.push(n)};els.bvstage.removeChild=function(n){n.parentNode=null;this.children=this.children.filter(x=>x!==n)};
 for(const id of ['bva','bvb'])Object.defineProperty(els[id],'src',{set(v){this.url=v;frames.push({id,url:v})},get(){return this.url}});
-Object.defineProperty(els.bvpatch,'src',{set(v){this.url=v;manifests.push(v)},get(){return this.url}});
+Object.defineProperty(els.bvpatch,'src',{set(v){assert(win311,'unexpected navigation sound');this.url=v;manifests.push(v)},get(){return this.url}});
 Object.defineProperty(els.bvaction,'src',{set(v){this.url=v;requests.push({url:v,done:false})},get(){return this.url}});
 function createElement(){const n=node('region');Object.defineProperty(n,'src',{set(v){this.url=v;if(v.includes('/patch.jpg?'))images.push(n)},get(){return this.url}});return n}
 const document={all:els,getElementById:id=>els[id],createElement,title:'Test',body:{clientWidth:640,clientHeight:480},execCommand(){return false}};
-function Xhr(){this.readyState=0;this.status=0;}Xhr.prototype.open=function(method,url){this.url=url};Xhr.prototype.send=function(){requests.push({url:this.url,xhr:this,done:false})};
+function Xhr(){this.readyState=0;this.status=0;}Xhr.prototype.open=function(method,url){this.url=url};let manifestXhr;
+Xhr.prototype.send=function(){
+ if(this.url.includes('/patch-list?')){
+  assert.equal(param(this.url,'json'),1);
+  manifests.push(this.url);manifestXhr=this;return;
+ }
+ requests.push({url:this.url,xhr:this,done:false})};
 const ctx={document,window:null,name:'',location:{href:'http://example.test:88/'},Math,Date:FakeDate,alert(s){alerts.push(s)},open(){return {}},setTimeout(code,delay){const id=++next;timers.set(id,{code,at:now+delay});return id},clearTimeout(id){timers.delete(id)},setInterval(code,delay){ctx.interval=code;ctx.intervalDelay=delay;return ++next},XMLHttpRequest:win311?undefined:Xhr,ActiveXObject:function(){throw Error('not available')},clipboardData:{getData(){return ''}}};ctx.window=ctx;
 vm.createContext(ctx);vm.runInContext('encodeURIComponent=undefined;JSON=undefined;Array.prototype.push=undefined;Array.prototype.shift=undefined;',ctx);vm.runInContext(match[1],ctx,{timeout:3000});
 function advance(t){assert(t>=now);let count=0;while(true){let f=null;for(const [id,x] of timers)if(x.at<=t&&(!f||x.at<f.x.at))f={id,x};if(!f)break;assert(++count<2000,'timer loop');now=f.x.at;timers.delete(f.id);if(typeof f.x.code==='function')f.x.code();else vm.runInContext(f.x.code,ctx)}now=t}
@@ -21,7 +27,14 @@ function ev(){return {clientX:12,clientY:24,button:1,ctrlKey:false,altKey:false,
 function param(url,k){return +new URL(url).searchParams.get(k)}
 function pending(){return requests.find(a=>!a.done)}
 function ack(){let a=pending();assert(a);a.done=true;if(win311)ctx.bvWin311ActionDone(param(a.url,'afseq'),{ok:true});else{a.xhr.status=200;a.xhr.responseText='{"ok":true}';a.xhr.readyState=4;a.xhr.onreadystatechange()};advance(now)}
-function manifest(batch,record){const u=manifests[manifests.length-1];ctx.bvPppManifest(param(u,'token'),batch,record);advance(now)}
+function manifest(batch,record){const u=manifests[manifests.length-1];const token=param(u,'token');
+ if(win311)ctx.bvPppManifest(token,batch,record);
+ else {
+  assert(manifestXhr);
+  Object.assign(manifestXhr,{status:200,readyState:4,responseText:JSON.stringify([token,batch,record])});
+  manifestXhr.onreadystatechange();manifestXhr=null;
+ }
+ advance(now)}
 const gap=win311?1400:350;
 assert.equal(ctx.intervalDelay,win311?2500:800,'reduced Win3.11 background action polling');
 assert.equal(frames.length,1);els.bvb.onload();advance(now);assert.equal(manifests.length,1);
@@ -35,6 +48,32 @@ advance(now+gap);assert.equal(manifests.length,4);assert.equal(param(manifests[3
 manifest(44,[[0,220,100,60,40,0]]);assert.equal(images.length,4);advance(now+30000);assert.equal(ctx.bvPppInflight,1,'slow image is not cancelled at 30 seconds');
 document.onmouseup(ev());assert.equal(ctx.bvPppInflight,0);ack();advance(now+(win311?350:0));assert.equal(manifests.length,5);assert.equal(param(manifests[4],'abort'),44);assert.equal(param(manifests[4],'mask'),0);assert(!images[3].parentNode);
 manifest(45,[[0,220,100,60,40,0]]);assert.equal(images.length,5);images[4].onerror.call(images[4]);advance(now+1000);assert.equal(images.length,6,'failed image retried');images[5].onload.call(images[5]);advance(now);assert.equal(els.bvstage.children.length,2,'one full base and one region');
+// A two-second transfer has already exceeded the normal paint interval.
+advance(now+gap);
+manifest(46,[[0,220,100,60,40,0]]);
+advance(now+2000);
+const slow=images[images.length-1],beforeSlow=manifests.length;
+slow.onload.call(slow);
+const pause=win311?1400:100;
+advance(now+pause-1);
+assert.equal(manifests.length,beforeSlow,'leave room for user input');
+advance(now+1);
+assert.equal(manifests.length,beforeSlow+1,'respect the post-paint interval even after a slow transfer');
+assert.equal(param(manifests[beforeSlow],'ack'),46);
+// Only XMLHTTP clients accelerate an idle poll interrupted by input.
+document.onmousedown(ev());
+ack();
+manifest(0,[]);
+if(win311){
+ advance(now+3499);
+ assert.equal(manifests.length,beforeSlow+1,'Win16 keeps its idle interval');
+ advance(now+1);
+}
+assert.equal(manifests.length,beforeSlow+2,'recheck after stale idle response');
+manifest(47,[[0,220,100,60,40,0]]);
+const latest=images[images.length-1];
+latest.onload.call(latest);
+advance(now);
 const startManifests=manifests.length;
 for(let j=0;j<20;j++){
  const prev=now;advance(now+gap);assert.equal(manifests.length,startManifests+j+1,'one manifest per completed update');

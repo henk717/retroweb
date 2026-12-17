@@ -9,6 +9,29 @@
   var bvPppInflight = 0, bvPppNextPoll = 0, bvPppLastPaint = 0;
   var bvPppTimer = null, bvPppTimerDue = 0;
   var bvPppAbort = 0, bvPppMask = 0, bvPppInputSerial = 0, bvPppRequestSerial = 0;
+  // Keep the manifest separate from the input FIFO. Navigating a hidden
+  // frame on every poll plays the Windows Start Navigation sound in IE.
+  var bvPppXhr = null;
+  function bvPppCancelRequest() {
+    var x = bvPppXhr;
+    bvPppXhr = null;
+    if (x) { try { x.abort(); } catch (e) {} }
+  }
+  function bvPppReady() {
+    var x = bvPppXhr;
+    if (!x || x.readyState !== 4) return;
+    bvPppXhr = null;
+    try {
+      var reply = parseActionResponse(x);
+      if (reply && reply[0] === bvPppToken) {
+        bvPppManifest(reply[0], reply[1], reply[2]);
+        return;
+      }
+    } catch (e) {}
+    bvPppAwaiting = false;
+    bvPppNextPoll = bvPppNow() + 1500;
+    bvPppSchedule(1500);
+  }
   function bvPppNow() { return new Date().getTime(); }
   function bvPppSchedule(delay) {
     if (navigating) return;
@@ -40,6 +63,7 @@
     bvPppSchedule(0);
   }
   function bvPppClear() {
+    bvPppCancelRequest();
     bvPppInterrupt("&op=reset");
     if (bvPppBaseOverlay) bvPppDiscard(bvPppBaseOverlay);
     if (bvPppRegion) bvPppDiscard(bvPppRegion.node);
@@ -73,7 +97,10 @@
     }
     el.style.visibility = "visible";
     bvPppLastPaint = bvPppNow();
-    bvPppNextPoll = bvPppLastPaint + (bvPppWin311 ? 1400 : 350);
+    // Win16 IE may miss clicks while refreshing. Its input window must
+    // start after the image paints, regardless of how long it took to load.
+    bvPppNextPoll = bvPppWin311 ? bvPppLastPaint + 1400 :
+      Math.max(i.started + 350, bvPppLastPaint + 100);
     bvPppSchedule(0);
   }
   function bvPppFailItem(i) {
@@ -91,7 +118,8 @@
     if (!bvPppAwaiting || token !== bvPppToken || !bvPppActive) return;
     bvPppAwaiting = false; bvPppAbort = 0; bvPppMask = 0;
     if (records === null || records.length > 1) { bvPppFallback = true; bvPppReset(); return; }
-    if (bvPppRequestSerial !== bvPppInputSerial && batch) {
+    // Recheck stale empty replies promptly on XMLHTTP clients only.
+    if (bvPppRequestSerial !== bvPppInputSerial && (batch || !bvPppWin311)) {
       bvPppAbort = batch; bvPppNextPoll = 0; bvPppSchedule(0); return;
     }
     bvPppItems = []; bvPppInflight = 0; bvPppBatch = batch;
@@ -131,6 +159,7 @@
     if (!bvPppActive) return;
     if (bvPppAwaiting) {
       if (now - bvPppRequestedAt < 20000) { bvPppSchedule(20000 - (now - bvPppRequestedAt)); return; }
+      bvPppCancelRequest();
       bvPppAwaiting = false;
     }
     if (bvPppInflight && bvPppItems.length) {
@@ -144,12 +173,20 @@
       if (bvPppItems[0].state === 2) { bvPppAck = bvPppBatch; bvPppItems = []; }
     }
     if (!bvPppItems.length && !bvPppInflight) {
-      var f = bvElement("bvpatch");
-      if (!f) { bvPppFallback = true; bvPppReset(); return; }
       var cover = "";
       if (bvPppRegion) cover = "&cx=" + bvPppRegion.x + "&cy=" + bvPppRegion.y + "&cw=" + bvPppRegion.w + "&ch=" + bvPppRegion.h;
       bvPppToken++; bvPppAwaiting = true; bvPppRequestedAt = now; bvPppRequestSerial = bvPppInputSerial;
-      f.src = bvFrameBase.replace("/frame.jpg?", "/patch-list?") + "&s=" + streamId + "&ack=" + bvPppAck + "&abort=" + bvPppAbort + "&mask=" + bvPppMask + cover + "&token=" + bvPppToken + "&_t=" + (++reqSeq);
+      var url = bvFrameBase.replace("/frame.jpg?", "/patch-list?") + "&s=" + streamId + "&ack=" + bvPppAck + "&abort=" + bvPppAbort + "&mask=" + bvPppMask + cover + "&token=" + bvPppToken + "&_t=" + (++reqSeq);
+      try {
+        if (bvPppWin311) {
+          bvElement("bvpatch").src = url;
+        } else {
+          bvPppXhr = makeXhr();
+          bvPppXhr.open("GET", url + "&json=1", true);
+          bvPppXhr.onreadystatechange = bvPppReady;
+          bvPppXhr.send(null);
+        }
+      } catch (e) { bvPppFallback = true; bvPppReset(); return; }
       bvPppSchedule(20000);
     }
   }

@@ -1876,11 +1876,15 @@ impl BrowserviceEngine {
             .and_then(|m| m.get(&stream_id).copied())
             .unwrap_or(0);
 
+        let delta = routed_ppp && params.get("delta").map(String::as_str) == Some("1");
+        let matches_viewport = |snap: &FrameSnapshot| {
+            snap.width == w && snap.height == h && (!delta || jpeg_matches_viewport(&snap.jpeg, w, h))
+        };
         let mut rx = tab.frame_rx.clone();
 
         {
             let snap = rx.borrow_and_update().clone();
-            if snap.seq > 0 && snap.width == w && snap.height == h && (!poll || snap.seq > prev_seq)
+            if snap.seq > 0 && matches_viewport(&snap) && (!poll || snap.seq > prev_seq)
             {
                 if let Ok(mut m) = tab.last_stream_seq.lock() {
                     if m.len() > 32 {
@@ -1903,7 +1907,7 @@ impl BrowserviceEngine {
                 match tokio::time::timeout(remaining, rx.changed()).await {
                     Ok(Ok(())) => {
                         let snap = rx.borrow_and_update().clone();
-                        if snap.seq > 0 && snap.width == w && snap.height == h {
+                        if snap.seq > 0 && matches_viewport(&snap) {
                             if let Ok(mut m) = tab.last_stream_seq.lock() {
                                 m.insert(stream_id, snap.seq);
                             }
@@ -1914,7 +1918,7 @@ impl BrowserviceEngine {
                 }
             }
             let snap = rx.borrow().clone();
-            if !snap.jpeg.is_empty() {
+            if !snap.jpeg.is_empty() && (!delta || matches_viewport(&snap)) {
                 if let Ok(mut m) = tab.last_stream_seq.lock() {
                     m.insert(stream_id, snap.seq);
                 }
@@ -1932,7 +1936,7 @@ impl BrowserviceEngine {
             match tokio::time::timeout(remaining, rx.changed()).await {
                 Ok(Ok(())) => {
                     let snap = rx.borrow_and_update().clone();
-                    if snap.seq > prev_seq && snap.width == w && snap.height == h {
+                    if snap.seq > prev_seq && matches_viewport(&snap) {
                         if let Ok(mut m) = tab.last_stream_seq.lock() {
                             m.insert(stream_id, snap.seq);
                         }
@@ -1961,9 +1965,20 @@ impl BrowserviceEngine {
             let mut streams=t.ppp_streams.lock().ok()?;
             streams.update(stream,ack,abort,mask,&snap.jpeg,cover)
         });
-        let (id,tiles) = match result { Some(x)=>x, None=>return ppp_list_response(token,0,"null") };
-        let records:Vec<_>=tiles.iter().enumerate().map(|(i,t)|format!("[{i},{},{},{},{},{}]",t.x,t.y,t.w,t.h,if t.full {1} else {0})).collect();
-        ppp_list_response(token,id,&format!("[{}]",records.join(",")))
+        let (id, records) = match result {
+            Some((id, tiles)) => {
+                let rows: Vec<_> = tiles.iter().enumerate().map(|(i, t)| {
+                    (i, t.x, t.y, t.w, t.h, u8::from(t.full))
+                }).collect();
+                (id, serde_json::json!(rows))
+            }
+            None => (0, serde_json::Value::Null),
+        };
+        if params.get("json").map(String::as_str) == Some("1") {
+            return HttpResponse::json(&(token, id, records))
+                .with_header("Pragma", "no-cache");
+        }
+        ppp_list_response(token, id, &records.to_string())
     }
     async fn handle_ppp_patch_image(&self, params: &HashMap<String, String>) -> HttpResponse {
         let wid=params.get("wid").map(String::as_str).unwrap_or("");
@@ -2325,6 +2340,14 @@ impl BrowserviceEngine {
         let dest = to_browservice_proxy_url(u, virtual_port, url_prefix);
         HttpResponse::redirect(dest, "browservice-ismap")
     }
+}
+
+// During startup CDP can report the requested viewport before the JPEG
+// catches up. A wrong-size baseline disables delta updates for the session.
+// Inspect only the header, leaving the full decode to Streams::reset.
+fn jpeg_matches_viewport(jpeg: &[u8], w: u32, h: u32) -> bool {
+    image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg)
+        .into_dimensions().ok() == Some((w, h))
 }
 
 fn ppp_initial_response(tab:&TabHandle, params:&HashMap<String,String>, jpeg:&[u8], routed_ppp:bool) -> HttpResponse {
@@ -3923,7 +3946,7 @@ fn render_browservice_old_ie_client_html(
         assert_eq!(html.matches(marker).count(), 1, "Win311 download frame marker");
         html = html.replacen(marker, "  <iframe id=\"bvaction\" name=\"bvaction\" title=\"input\" style=\"position:absolute;width:1px;height:1px;left:-10000px;top:-10000px;border:0;\"></iframe>\n  <iframe id=\"bvdownload\"", 1);
     }
-    if routed_ppp {
+    if routed_ppp && win311 {
         let marker = "  <iframe id=\"bvdownload\"";
         assert_eq!(html.matches(marker).count(), 1);
         html = html.replacen(marker, "  <iframe id=\"bvpatch\" name=\"bvpatch\" title=\"updates\" style=\"position:absolute;width:1px;height:1px;left:-10000px;top:-10000px;border:0;\"></iframe>\n  <iframe id=\"bvdownload\"", 1);
@@ -3969,11 +3992,6 @@ fn render_browservice_old_ie_client_html(
             let poll = "setInterval(\"bvPoll()\", 800)";
             assert_eq!(template.matches(poll).count(),1);
             template = template.replacen(poll,"setInterval(\"bvPoll()\", 2500)",1);
-        }
-        if !win311 {
-            let marker = "  var stage = ";
-            assert_eq!(template.matches(marker).count(),1);
-            template = template.replacen(marker, "  function bvElement(id) { return document.getElementById(id); }\n  var stage = ", 1);
         }
         let loaded=template.find("  function bvFrameLoaded(idx) {").expect("frame loaded");
         let failed=template.find("  function bvFrameFailed(idx) {").expect("frame failed");
@@ -4401,7 +4419,7 @@ html, body {{
     x.onreadystatechange = function() {{
       if (x.readyState === 4) {{
         actInFlight = false;
-        try {{ applyActionResponse(parseActionResponse(x), !bvLegacyClipboard); }} catch (e) {{}}
+        try {{ applyActionResponse(parseActionResponse(x), !bvLegacyClipboard && !!window.clipboardData); }} catch (e) {{}}
         drainActQueue();
       }}
     }};
@@ -4658,6 +4676,56 @@ html, body {{
     return false;
   }}
 
+  // Gecko restricts scripted clipboard access. Prepare a real selection
+  // before the default key action, then observe what the browser actually did.
+  var nativeBoxOp = "";
+  var nativeBoxTimer = null;
+  function finishNativeClipboard() {{
+    if (!nativeBoxOp) return;
+    var op = nativeBoxOp, text = clipboardBox.value;
+    nativeBoxOp = "";
+    clearTimeout(nativeBoxTimer);
+    clipboardBox.value = "";
+    if (stage.focus) stage.focus();
+    if (op === "paste" && text) enqueueAct("&op=text&t=" + bvEncode(text), "");
+    // A denied/cancelled cut leaves the selection intact.
+    if (op === "cut" && text === "") enqueueAct("&op=cut", "");
+  }}
+
+  function nativeClipboardShortcut(ev, k) {{
+    finishNativeClipboard();
+    var insert = k === "Insert" || k === "Ins";
+    var paste = k === "v" || k === "V" || (insert && ev.shiftKey);
+    var cut = k === "x" || k === "X";
+    var text = "";
+    if (!paste) {{
+      // The selection must exist before keydown returns. Never overtake
+      // queued mouse or keyboard input that may change the remote selection.
+      if (actInFlight || actQueue.length || navigating) {{
+        alert("The page is still processing input. Please try copying again.");
+        return preventHandled(ev);
+      }}
+      try {{
+        var d = bvDims(), x = makeXhr();
+        x.open("GET", bvActBase + "&w=" + d.w + "&h=" + d.h + "&op=copy&_t=" + (++reqSeq), false);
+        x.send(null);
+        var o = parseActionResponse(x);
+        applyActionResponse(o, false);
+        if (navigating || !o || !o.ok || typeof o.clip !== "string" || !o.clip) return preventHandled(ev);
+        text = o.clip;
+      }} catch (e) {{
+        alert("Could not copy text. Please try again.");
+        return preventHandled(ev);
+      }}
+    }}
+    clipboardBox.value = text;
+    clipboardBox.focus();
+    clipboardBox.select();
+    nativeBoxOp = paste ? "paste" : (cut ? "cut" : "copy");
+    nativeBoxTimer = setTimeout(finishNativeClipboard, 50);
+    return true;
+  }}
+
   function isPrintableKey(k) {{ return !!k && k.length === 1; }}
   function preventHandled(ev) {{
     if (ev.preventDefault) ev.preventDefault();
@@ -4669,6 +4737,8 @@ html, body {{
     ev = ev || window.event;
     var k = keyNameFromEvent(ev);
     if (!k || k === "Shift" || k === "Control" || k === "Alt" || k === "Meta") return true;
+    if (clipboardBox && !window.clipboardData && window.XMLHttpRequest && isClipboardShortcut(ev, k))
+      return nativeClipboardShortcut(ev, k);
     if (clipboardShortcut(ev, k)) return preventHandled(ev);
     if (shouldLetBrowserHandle(ev, k)) return true;
     var altGr = !!(ev.ctrlKey && ev.altKey && !ev.metaKey);
@@ -4683,6 +4753,7 @@ html, body {{
     ev = ev || window.event;
     var k = keyNameFromEvent(ev);
     if (!k || k === "Shift" || k === "Control" || k === "Alt" || k === "Meta") return true;
+    if (nativeBoxOp && isClipboardShortcut(ev, k)) finishNativeClipboard();
     if (isClipboardShortcut(ev, k) || shouldLetBrowserHandle(ev, k)) return true;
     var altGr = !!(ev.ctrlKey && ev.altKey && !ev.metaKey);
     if (altGr && isPrintableKey(k)) return true;
@@ -4702,7 +4773,14 @@ html, body {{
     return preventHandled(ev);
   }};
 
+  if (clipboardBox) clipboardBox.oninput = finishNativeClipboard;
   document.onpaste = function(ev) {{
+    if (nativeBoxOp === "paste") return true;
+    if (ev && ev.clipboardData && ev.clipboardData.getData) {{
+      var text = ev.clipboardData.getData("text/plain");
+      if (text) enqueueAct("&op=text&t=" + bvEncode(text), "");
+      return preventHandled(ev);
+    }}
     var pasted = readClientClipboard();
     if (pasted) enqueueAct("&op=text&t=" + bvEncode(pasted), "");
     return preventHandled(ev || window.event);
@@ -5057,6 +5135,16 @@ mod tests {
         );
         assert_eq!(sanitize_download_filename(".."), "download");
         assert_eq!(sanitize_download_filename("my:file?.zip"), "myfile.zip");
+    }
+
+    #[test]
+    fn ppp_waits_for_matching_baseline() {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image::RgbImage::new(640, 350)).unwrap();
+        assert!(!jpeg_matches_viewport(&jpeg, 640, 480));
+        assert!(jpeg_matches_viewport(&jpeg, 640, 350));
+        assert!(!jpeg_matches_viewport(&[], 640, 350));
     }
 
     #[test]
