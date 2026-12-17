@@ -1,0 +1,32 @@
+CONFIGURING VINTAGE BROWSERS & MAIL CLIENTS FOR RETROWEB
+--------------------------------------------------------
+1. Netscape Navigator 2.x / 3.x:
+Options -> Network Preferences -> Proxies -> Manual Proxy Configuration
+HTTP Proxy: <your-server-ip>   Port: 8080
+FTP Proxy:  <your-server-ip>   Port: 8080
+
+2. Netscape Communicator 4.x / RetroZilla:
+Edit -> Preferences -> Advanced -> Proxies -> Manual Proxy Configuration
+HTTP & FTP Proxy: <your-server-ip> : 8080
+
+3. Microsoft Internet Explorer 4.0 / 5.0 (Windows 95/98/NT):
+View/Tools -> Internet Options -> Connections -> LAN Settings
+Check "Use a proxy server" -> Advanced -> HTTP & FTP: <your-server-ip> : 8080
+
+4. Outlook Express / Eudora / Netscape Mail / Claris Emailer:
+Register FREE at http://www.hotmail.com, http://www.aol.com/netmail, or http://www.prodigy.com/mail
+SMTP Server : <your-server-ip> (Port 2525 or 25)
+POP3 Server : <your-server-ip> (Port 1110 or 110)
+IMAP4 Server: <your-server-ip> (Port 1143 or 143)
+
+5. Live Browservice Rendering (Proxy-Only Port :88):
+Visit http://<any-modern-site>:88/ through the proxy for interactive live rendering!
+
+EMULATED STARTPAGES & WEBMAIL INCLUDED OUT OF THE BOX:
+* http://www.msn.com/        (MSN Portal + Live RSS News & Weather)
+* http://www.hotmail.com/    (MSN Hotmail Free Webmail + Signup)
+* http://www.yahoo.com/      (Yahoo! Directory + Headlines)
+* http://www.google.com/     (Google! 1998 Search + I'm Feeling Lucky)
+* http://www.aol.com/        (AOL.COM Channels + AOL NetMail + Keywords)
+* http://www.prodigy.com/    (Prodigy Personal Start Page + Mail + BBS)
+* http://www.mindspring.com/ (MindSpring Subscriber Start Page + WebMail)

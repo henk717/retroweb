@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=DOS emulator
+Name[lt]=DOS emuliatorius
+Comment=DOS emulator "dosemu2"
+Comment[lt]=DOS emuliatorius "dosemu2"
+Exec=/usr/local/bin/dosemu
+Icon=/usr/local/share/dosemu/icons/dosemu.xpm
+Terminal=false
+Type=Application
+Categories=System;Emulator;

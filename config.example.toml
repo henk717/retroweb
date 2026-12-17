@@ -1,0 +1,233 @@
+# ==============================================================================
+# RetroWeb — Self-Hostable 1990s Proxy, Mail Suite, Browservice & Portal Studio
+# ==============================================================================
+# On first run, `retroweb` writes this default configuration to `config.toml`
+# (if missing), seeds starter local sites in `data/sites/`, launches SMTP/POP3/IMAP
+# mail servers for Hotmail/AOL/Prodigy/MindSpring, and crawls live RSS/Atom/JSON
+# news feeds for MSN, Yahoo!, Google, AOL, Prodigy & MindSpring.
+#
+# Start the server with:
+#   ./bin/retroweb.com run -c config.toml
+
+# 1. Network Listener (Standard Windows Proxy Port 8080: HTTP/1.0 & 1.1 Proxy + FTP Proxy + Studio)
+listen = "0.0.0.0:8080"
+
+# 2. Persistent Workspace Directory
+data_dir = "data"
+
+# 3. Default Startpage & Emulated 1990s Portals + Webmail
+#   "http://www.msn.com/"
+#   "http://www.yahoo.com/"
+#   "http://www.google.com/"
+#   "http://www.aol.com/"
+#   "http://www.prodigy.com/"
+#   "http://www.mindspring.com/"
+#   "http://home.netscape.com/"
+#   "http://www.hotmail.com/"
+default_startpage = "http://www.msn.com/"
+
+emulated_startpages = [
+    "google",
+    "yahoo",
+    "msn",
+    "prodigy",
+    "aol",
+    "mindspring",
+    "netscape",
+    "hotmail",
+]
+
+# 4. Configurable Proxy Resolution Pipeline Order
+# Default pipeline executes stages in order until a stage serves the request:
+#   1. "local_cache"     -> Local `data/sites/<host>` & cached Wayback snapshots
+#   2. "real_protoweb"   -> Upstream real ProtoWeb (`wayback.protoweb.org:7851`); falls through
+#                           when ProtoWeb reports Host Not Found / Page Not Found
+#   3. "archive_org"     -> Internet Archive Wayback Machine (`default_era` snapshot)
+#   4. "browservice"     -> Live server-side Chromium / Edge WebView2 viewport (when guest
+#                           browser is suitably advanced, or explicitly via `http://<host>:88/`)
+#   5. "raw_live"        -> Raw upstream HTTP(S) response when Browservice is not selected/available
+pipeline_order = [
+    "local_cache",
+    "real_protoweb",
+    "archive_org",
+    "browservice",
+    "raw_live",
+]
+
+# Upstream Real ProtoWeb Proxy (used by the `real_protoweb` stage)
+protoweb_proxy = "wayback.protoweb.org:7851"
+protoweb_timeout_secs = 6
+# Include ProtoWeb search results; enabled searches send their terms to ProtoWeb.
+protoweb_search_enabled = true
+
+# Virtual Proxy-Only Browservice Port (`http://<any-site>:88/` inside the proxy only,
+# never bound on the host network — analogous to ProtoWeb `:1999`)
+browservice_enabled = true
+browservice_port = 88
+
+# Built-in Multi-Provider E-Mail Servers (`@hotmail.com`, `@aol.com`, `@prodigy.net`, `@mindspring.com`)
+mail_enabled = true
+smtp_listen = "0.0.0.0:2525"
+pop3_listen = "0.0.0.0:1110"
+imap_listen = "0.0.0.0:1143"
+try_standard_mail_ports = true
+
+# Legacy Routing Mode Preset (kept for backwards compatibility)
+default_mode = "hybrid"
+
+# 5. Target Historical Era for Wayback Machine Snapshots
+# Automatic OS-based Wayback years; unknown clients use default_era below.
+# Set false to use default_era for every client instead.
+auto_era = true
+default_era = "1998"
+
+# 6. Dial-Up Modem Speed Simulator
+# Play the serial modem dialing recording on the server host before CONNECT.
+# Turn off for faster testing; WebUI changes are persisted and apply live.
+modem_dial_sound_enabled = true
+#   "unlimited", "isdn_128k", "v90_56k", "v34_33k", "v34_28k", "v32_14k", "bell_9600"
+modem_profile = "unlimited"
+
+# 7. Optional HTTPS interception. Clients must install the local CA certificate first.
+https_interception_enabled = true
+# SSLv3 compatibility defaults on for the targeted vintage clients (e.g. Win 3.11 / IE 5).
+# SSLv3 is obsolete and vulnerable to POODLE; run only on an isolated retro network.
+https_sslv3_enabled = true
+# 40-bit export SSLv3 and the obsolete legacy SSL library default on for retro clients.
+# Dangerous on any network reachable by untrusted users; firewall to an isolated retro LAN.
+https_export40_enabled = true
+
+# 8. Weather Desk Defaults (used on MSN, AOL, Prodigy, MindSpring & Yahoo!)
+weather_city = "Zurich"
+weather_lat = 47.3769
+weather_lon = 8.5417
+
+# 9. Optional Admin Password / Bearer Token
+admin_token = ""
+
+# 10. Built-in RSS / Atom / JSON News Feed Aggregator
+rss_refresh_minutes = 15
+
+[[rss_feeds]]
+name = "Hacker News"
+url = "https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=15"
+category = "Technology"
+enabled = true
+
+[[rss_feeds]]
+name = "BBC World News"
+url = "https://feeds.bbci.co.uk/news/world/rss.xml"
+category = "World & Top Stories"
+enabled = true
+
+[[rss_feeds]]
+name = "NPR Top Headlines"
+url = "https://feeds.npr.org/1001/rss.xml"
+category = "U.S. & World"
+enabled = true
+
+[[rss_feeds]]
+name = "Slashdot"
+url = "https://rss.slashdot.org/Slashdot/slashdotMain"
+category = "Computing"
+enabled = true
+
+[[rss_feeds]]
+name = "Hackaday"
+url = "https://hackaday.com/blog/feed/"
+category = "Sci-Tech & Retro"
+enabled = true
+
+[[rss_feeds]]
+name = "Ars Technica"
+url = "https://feeds.arstechnica.com/arstechnica/index"
+category = "Technology"
+enabled = true
+
+[[rss_feeds]]
+name = "Lobsters"
+url = "https://lobste.rs/rss"
+category = "Computing"
+enabled = true
+
+# 11. Curated Per-Domain Routing & Directory Entries
+# Add `upstream_ip = "10.0.0.4"` or `upstream_ip = "10.0.0.4:8080"` to
+# connect to a backend IP and optional port. Use `[2001:db8::1]:8080` for IPv6
+# with a port. The requested hostname stays in HTTP Host and HTTPS SNI; the
+# optional backend port changes the connection destination, not the Host header.
+# For domain-to-domain mapping use `mode = "map"` and
+# `target_domain = "xf1re.com"` on the xfire.com rule. The browser remains on
+# xfire.com; matching subdomains map to matching target subdomains. Optional
+# upstream_ip still controls the connection, while Host and TLS SNI use the
+# mapped target hostname. Supported links, redirects and cookie domains map back.
+# Add `docker_site = "phpnukesite.com"` to route the domain through that
+# Compose project under data/dockers/; omitted values auto-match a domain folder.
+[[domain_rules]]
+domain = "altavista.digital.com"
+mode = "wayback"
+era = "1997"
+category = "Portals & Search"
+title = "AltaVista Search Engine (Digital Equipment Corp.)"
+
+[[domain_rules]]
+domain = "www.microsoft.com"
+mode = "wayback"
+era = "1997"
+category = "Computers & Internet"
+title = "Microsoft Corporation (Windows 95 / IE 3.0 Era)"
+
+[[domain_rules]]
+domain = "www.apple.com"
+mode = "wayback"
+era = "1997"
+category = "Computers & Internet"
+title = "Apple Computer, Inc. (Mac OS 8 Era)"
+
+[[domain_rules]]
+domain = "www.3dfx.com"
+mode = "wayback"
+era = "1998"
+category = "Computers & Internet"
+title = "3dfx Interactive — Voodoo Graphics"
+
+[[domain_rules]]
+domain = "slashdot.org"
+mode = "wayback"
+era = "1999"
+category = "News & Media"
+title = "Slashdot 1999 Archive"
+
+[[domain_rules]]
+domain = "www.wired.com"
+mode = "wayback"
+era = "1997"
+category = "News & Media"
+title = "HotWired / Wired News (1997)"
+
+[[domain_rules]]
+domain = "www.spacejam.com"
+mode = "wayback"
+era = "1997"
+category = "Entertainment & Games"
+title = "Space Jam (1996 Warner Bros. Interactive Archive)"
+
+[[domain_rules]]
+domain = "www.idsoftware.com"
+mode = "wayback"
+era = "1997"
+category = "Entertainment & Games"
+title = "id Software — Quake & DOOM Headquarters"
+
+[[domain_rules]]
+domain = "www.winamp.com"
+mode = "wayback"
+era = "1999"
+category = "Entertainment & Games"
+title = "Nullsoft Winamp (1999)"
+
+[[domain_rules]]
+domain = "en.wikipedia.org"
+mode = "live"
+era = "2026"
+category = "Reference & Education"
+title = "Wikipedia (Browservice first, raw live fallback)"

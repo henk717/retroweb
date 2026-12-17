@@ -1,0 +1,92 @@
+[package]
+name = "retroweb"
+version = "0.3.0"
+edition = "2021"
+description = "RetroWeb — Self-hostable 1990s HTTP/FTP proxy (:8080), Browservice (:88), SMTP/POP3/IMAP4 + Hotmail/AOL/Prodigy/MindSpring webmail, startpage & RSS news studio — single-file Cosmopolitan APE."
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "retroweb"
+path = "src/main.rs"
+
+[features]
+default = ["ssl40"]
+# Historical SSLv3 40-bit export server, only on explicitly enabled client-facing interception.
+ssl40 = []
+# Cosmopolitan APE cross-OS runtime support (Windows crypt32 system cert store,
+# Windows native ws2_32 DNS resolver, GetProgramExecutableName, and drive-path normalization).
+ape = []
+# Development-only: launches an operator-provided emulator; not the portable release backend.
+experimental-doors = []
+# Bundle Fador headless DOS engine into the portable APE.
+embedded-doors = ["experimental-doors"]
+# Separate DOSEMU2 APE child; no DOSEMU2 code is linked into RetroWeb.
+dosemu-doors = ["experimental-doors"]
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+bytes = "1.8"
+clap = { version = "4.5", features = ["derive", "env"] }
+flate2 = "1.0"
+zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
+futures-util = "0.3"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["gif", "png", "jpeg", "webp"] }
+openssl = { version = "0.10", features = ["vendored"] }
+openssl-sys = "0.9"
+libc = "0.2"
+percent-encoding = "2.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+encoding_rs = "0.8"
+html5ever = "0.27"
+regex-automata = "0.4"
+reqwest = { version = "0.12", default-features = false, features = [
+    "gzip",
+    "http2",
+    "json",
+    "rustls-tls-webpki-roots",
+    "stream",
+] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serialport = { version = "4.7", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serial-nat = "=0.1.0"
+sha2 = "0.10"
+tokio-openssl = "0.6"
+tokio = { version = "1.43", default-features = false, features = [
+    "rt-multi-thread",
+    "net",
+    "io-util",
+    "process",
+    "time",
+    "sync",
+    "fs",
+    "macros",
+    "signal",
+] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
+webpki-roots = "1"
+cab = "0.6.0"
+msi = "0.11.1"
+
+[profile.release]
+opt-level = 3
+codegen-units = 8
+strip = "symbols"
+
+[build-dependencies]
+cc = "1"
+flate2 = "1.0"
+sha2 = "0.10"
+openssl-src = { version = "300.6.1", features = ["no-dso", "legacy", "weak-crypto", "ssl3"] }
+
+[profile.release.package.retroweb]
+codegen-units = 32
+
+[patch.crates-io]
+serial-nat = { path = "vendor/serial-nat" }

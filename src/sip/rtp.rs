@@ -1,0 +1,390 @@
+//! RTP packet handling for the dial-up modem media path.
+//!
+//! Dial-up modem audio is 8 kHz G.711 carried in 20 ms RTP packets, which is
+//! exactly what a SIP user agent on an analog line (a Linksys PAP2T-NA, for
+//! example) produces. Only the fixed-header RTP profile with a single G.711
+//! payload is supported; that is all a modem gateway needs and it keeps the
+//! media path free of codec negotiation surprises.
+
+use std::collections::VecDeque;
+
+/// RTP header size including the CSRC list.
+pub const RTP_HEADER_LEN: usize = 12;
+
+/// A decoded RTP packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtpPacket {
+    pub version: u8,
+    pub padding: bool,
+    pub marker: bool,
+    pub payload_type: u8,
+    pub sequence: u16,
+    pub timestamp: u32,
+    pub ssrc: u32,
+    pub payload: Vec<u8>,
+}
+
+/// Errors from RTP parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RtpError {
+    TooShort,
+    BadVersion,
+}
+
+impl RtpPacket {
+    /// Parse an RTP packet.
+    pub fn parse(raw: &[u8]) -> Result<RtpPacket, RtpError> {
+        if raw.len() < RTP_HEADER_LEN {
+            return Err(RtpError::TooShort);
+        }
+        let version = raw[0] >> 6;
+        if version != 2 {
+            return Err(RtpError::BadVersion);
+        }
+        let padding = raw[0] & 0x20 != 0;
+        let extension = raw[0] & 0x10 != 0;
+        let csrc_count = (raw[0] & 0x0f) as usize;
+        let marker = raw[1] & 0x80 != 0;
+        let payload_type = raw[1] & 0x7f;
+        let sequence = u16::from_be_bytes([raw[2], raw[3]]);
+        let timestamp = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let ssrc = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let mut offset = RTP_HEADER_LEN + csrc_count * 4;
+        if extension {
+            if raw.len() < offset + 4 {
+                return Err(RtpError::TooShort);
+            }
+            let ext_words =
+                u16::from_be_bytes([raw[offset + 2], raw[offset + 3]]) as usize;
+            offset += 4 + ext_words * 4;
+        }
+        if offset > raw.len() {
+            return Err(RtpError::TooShort);
+        }
+        let mut payload = raw[offset..].to_vec();
+        if padding {
+            if let Some(&pad) = payload.last() {
+                let pad = pad as usize;
+                if pad > 0 && pad <= payload.len() {
+                    payload.truncate(payload.len() - pad);
+                }
+            }
+        }
+        Ok(RtpPacket {
+            version,
+            padding,
+            marker,
+            payload_type,
+            sequence,
+            timestamp,
+            ssrc,
+            payload,
+        })
+    }
+
+    /// Serialise the packet.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(RTP_HEADER_LEN + self.payload.len());
+        out.push((self.version << 6) | (if self.padding { 0x20 } else { 0 }));
+        out.push(if self.marker { 0x80 } else { 0 } | (self.payload_type & 0x7f));
+        out.extend_from_slice(&self.sequence.to_be_bytes());
+        out.extend_from_slice(&self.timestamp.to_be_bytes());
+        out.extend_from_slice(&self.ssrc.to_be_bytes());
+        out.extend_from_slice(&self.payload);
+        out
+    }
+}
+
+/// Build a G.711 RTP packet.
+pub fn build_g711(
+    payload_type: u8,
+    sequence: u16,
+    timestamp: u32,
+    ssrc: u32,
+    marker: bool,
+    samples: &[u8],
+) -> Vec<u8> {
+    RtpPacket {
+        version: 2,
+        padding: false,
+        marker,
+        payload_type,
+        sequence,
+        timestamp,
+        ssrc,
+        payload: samples.to_vec(),
+    }
+    .to_bytes()
+}
+
+/// A small reordering jitter buffer for inbound RTP.
+///
+/// Modem tones are extremely sensitive to reordering and to jitter: a packet
+/// that arrives late has to be inserted in the right place, and a gap has to
+/// be filled with silence rather than skipped, otherwise the modem DSP sees
+/// a discontinuity and drops the call.
+#[derive(Debug)]
+pub struct JitterBuffer {
+    packets: VecDeque<(u16, Vec<u8>)>,
+    capacity: usize,
+    next_sequence: Option<u16>,
+    ssrc: Option<u32>,
+    /// Packets to keep buffered ahead of the play-out cursor before audio
+    /// starts flowing downstream.
+    ///
+    /// This is the whole point of a jitter buffer and the reason a modem
+    /// handshake survives a packet network: with no standing delay the cursor
+    /// sits one packet behind the arrivals, so every packet that turns up late
+    /// - which on a transcoding trunk, where the inter-arrival spread measured
+    /// 31 ms against a 20 ms packet time, is a large share of them - is already
+    /// behind the cursor and gets thrown away. The DSP then sees holes in the
+    /// carrier and training fails, and the call looks exactly like a far end
+    /// that never answered. Carriers solve this the same way: on modem
+    /// detection a gateway switches to a *fixed* buffer of around 200 ms rather
+    /// than the adaptive one it uses for voice.
+    prefetch: usize,
+    /// Packets accepted into the buffer: how much audio the leg really got. A
+    /// provider that answers the signalling but sends no RTP shows up here as
+    /// zero, which is a different failure from a handshake that does not train.
+    accepted: u64,
+    /// Packets rejected because the cursor had already passed them.
+    dropped_late: u64,
+    /// Packets discarded to stay inside `capacity`.
+    dropped_overflow: u64,
+    /// Deeped the buffer ever got, in packets: how much delay the path cost us.
+    max_depth: usize,
+}
+
+impl JitterBuffer {
+    /// Create a jitter buffer that holds up to `capacity` packets.
+    pub fn new(capacity: usize) -> JitterBuffer {
+        JitterBuffer {
+            packets: VecDeque::new(),
+            capacity: capacity.max(1),
+            next_sequence: None,
+            ssrc: None,
+            prefetch: 0,
+            accepted: 0,
+            dropped_late: 0,
+            dropped_overflow: 0,
+            max_depth: 0,
+        }
+    }
+
+    /// Create a buffer that holds `prefetch` packets (20 ms each) before it
+    /// starts handing audio to the modem. `prefetch` 0 behaves like `new`.
+    pub fn with_prefetch(capacity: usize, prefetch: usize) -> JitterBuffer {
+        let mut buffer = JitterBuffer::new(capacity);
+        buffer.prefetch = prefetch;
+        // Holding delay back needs room for it, or the deepest bursts are
+        // thrown away by the overflow rule instead of absorbed.
+        buffer.capacity = buffer.capacity.max(prefetch + 4);
+        buffer
+    }
+
+    /// True once enough packets are buffered to start playing them out.
+    pub fn ready(&self) -> bool {
+        self.packets.len() >= self.prefetch
+    }
+
+    /// The standing delay the buffer is asked to hold, in packets.
+    pub fn prefetch(&self) -> usize {
+        self.prefetch
+    }
+
+    /// Media quality counters, for one INFO line per call: reliability has to
+    /// be measured, not assumed.
+    /// (accepted, dropped_late, dropped_overflow, deepest backlog).
+    pub fn quality(&self) -> (u64, u64, u64, usize) {
+        (
+            self.accepted,
+            self.dropped_late,
+            self.dropped_overflow,
+            self.max_depth,
+        )
+    }
+
+    /// Push a received packet. Returns true when the packet was accepted.
+    pub fn push(&mut self, packet: &RtpPacket) -> bool {
+        if let Some(ssrc) = self.ssrc {
+            if ssrc != packet.ssrc {
+                return false;
+            }
+        } else {
+            self.ssrc = Some(packet.ssrc);
+        }
+        let sequence = packet.sequence;
+        if let Some(next) = self.next_sequence {
+            // Drop packets that are already behind the play-out cursor. The
+            // distance is measured forward, so a packet that is more than
+            // half the sequence space ahead of the cursor counts as late.
+            let ahead = sequence.wrapping_sub(next);
+            if ahead >= 0x8000 {
+                self.dropped_late += 1;
+                return false;
+            }
+        }
+        if self
+            .packets
+            .iter()
+            .any(|(seq, _)| *seq == sequence)
+        {
+            return false;
+        }
+        // Insert keeping the sequence order. A packet belongs in front of the
+        // first buffered packet whose sequence is ahead of it.
+        let position = self
+            .packets
+            .iter()
+            .position(|(seq, _)| {
+                let distance = seq.wrapping_sub(sequence);
+                distance > 0 && distance < 0x8000
+            })
+            .unwrap_or(self.packets.len());
+        self.packets.insert(position, (sequence, packet.payload.clone()));
+        while self.packets.len() > self.capacity {
+            self.packets.pop_front();
+            self.dropped_overflow += 1;
+        }
+        self.max_depth = self.max_depth.max(self.packets.len());
+        self.accepted += 1;
+        true
+    }
+
+    /// Pop the next packet's payload, if one is ready.
+    ///
+    /// "Ready" includes the standing delay: while fewer than `prefetch` packets
+    /// are buffered, play-out is held back rather than handed out immediately.
+    /// Enforcing that here means a caller cannot accidentally go back to the
+    /// unpaced behaviour that turns jitter into packet loss.
+    pub fn pop(&mut self) -> Option<Vec<u8>> {
+        if self.packets.len() < self.prefetch {
+            return None;
+        }
+        let (sequence, payload) = self.packets.pop_front()?;
+        self.next_sequence = Some(sequence.wrapping_add(1));
+        Some(payload)
+    }
+
+    /// Number of packets currently held.
+    pub fn len(&self) -> usize {
+        self.packets.len()
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prefetch_buffer_holds_audio_back_until_it_is_deep_enough() {
+        let mut buffer = JitterBuffer::with_prefetch(8, 3);
+        assert_eq!(buffer.prefetch(), 3);
+        for sequence in 10u16..=11 {
+            let raw = build_g711(0, sequence, sequence as u32 * 160, 7, false, &[1u8; 160]);
+            assert!(buffer.push(&RtpPacket::parse(&raw).unwrap()));
+        }
+        assert!(!buffer.ready(), "2 of 3 packets is not standing delay yet");
+        assert!(buffer.pop().is_none(), "play-out must not start before the delay exists");
+        let raw = build_g711(0, 12u16, 12u32 * 160, 7, false, &[2u8; 160]);
+        assert!(buffer.push(&RtpPacket::parse(&raw).unwrap()));
+        assert!(buffer.ready());
+        let payload = buffer.pop().expect("the third packet opens play-out");
+        assert_eq!(payload[0], 1, "the oldest packet plays first");
+    }
+
+    #[test]
+    fn standing_delay_is_what_saves_a_late_packet() {
+        // A plain buffer has already moved its cursor past a packet that shows
+        // up late, so the packet is lost. With prefetch it is still ahead of
+        // the cursor and gets reordered into place instead.
+        let mut plain = JitterBuffer::new(8);
+        let mut paced = JitterBuffer::with_prefetch(8, 4);
+        for buffer in [&mut plain, &mut paced] {
+            for sequence in [1u16, 2, 4, 3] {
+                let raw = build_g711(0, sequence, sequence as u32 * 160, 5, false, &[sequence as u8; 160]);
+                let packet = RtpPacket::parse(&raw).unwrap();
+                // The plain buffer plays every packet immediately, so by the
+                // time 3 arrives the cursor is at 4 and 3 is late.
+                let accepted = buffer.push(&packet);
+                if buffer.prefetch() == 0 {
+                    let _ = buffer.pop();
+                }
+                assert!(accepted || buffer.prefetch() == 0, "paced buffer lost a packet");
+            }
+        }
+        let (_, plain_late, _, _) = plain.quality();
+        let (_, paced_late, _, paced_depth) = paced.quality();
+        assert!(plain_late >= 1, "the unpaced buffer should have lost the late packet");
+        assert_eq!(paced_late, 0, "the paced buffer must absorb it");
+        assert!(paced_depth >= 3, "depth should show the standing delay, got {paced_depth}");
+    }
+
+    #[test]
+    fn round_trips_a_packet() {
+        let raw = build_g711(0, 42, 160, 0xdeadbeef, true, &[7u8; 160]);
+        let packet = RtpPacket::parse(&raw).unwrap();
+        assert_eq!(packet.payload_type, 0);
+        assert_eq!(packet.sequence, 42);
+        assert_eq!(packet.timestamp, 160);
+        assert_eq!(packet.ssrc, 0xdeadbeef);
+        assert!(packet.marker);
+        assert_eq!(packet.payload.len(), 160);
+        assert_eq!(packet.payload, vec![7u8; 160]);
+    }
+
+    #[test]
+    fn rejects_short_and_bad_version() {
+        assert_eq!(RtpPacket::parse(&[0u8; 4]), Err(RtpError::TooShort));
+        let mut raw = build_g711(0, 1, 0, 1, false, &[0u8; 20]);
+        raw[0] = 0x40;
+        assert_eq!(RtpPacket::parse(&raw), Err(RtpError::BadVersion));
+    }
+
+    #[test]
+    fn honours_csrc_count() {
+        let mut raw = build_g711(0, 1, 0, 1, false, &[1u8; 20]);
+        raw[0] |= 0x01; // one CSRC
+        let mut with_csrc = raw[..12].to_vec();
+        with_csrc.extend_from_slice(&[0u8; 4]);
+        with_csrc.extend_from_slice(&raw[12..]);
+        let packet = RtpPacket::parse(&with_csrc).unwrap();
+        assert_eq!(packet.payload, vec![1u8; 20]);
+    }
+
+    #[test]
+    fn jitter_buffer_reorders() {
+        let mut buffer = JitterBuffer::new(8);
+        let p1 = RtpPacket::parse(&build_g711(0, 100, 0, 5, false, &[1u8; 160])).unwrap();
+        let p3 = RtpPacket::parse(&build_g711(0, 102, 320, 5, false, &[3u8; 160])).unwrap();
+        let p2 = RtpPacket::parse(&build_g711(0, 101, 160, 5, false, &[2u8; 160])).unwrap();
+        assert!(buffer.push(&p1));
+        assert!(buffer.push(&p3));
+        assert!(buffer.push(&p2));
+        assert_eq!(buffer.pop().unwrap()[0], 1);
+        assert_eq!(buffer.pop().unwrap()[0], 2);
+        assert_eq!(buffer.pop().unwrap()[0], 3);
+        assert!(buffer.pop().is_none());
+    }
+
+    #[test]
+    fn jitter_buffer_drops_duplicates_and_stale() {
+        let mut buffer = JitterBuffer::new(8);
+        let p = RtpPacket::parse(&build_g711(0, 10, 0, 5, false, &[1u8; 160])).unwrap();
+        assert!(buffer.push(&p));
+        assert!(!buffer.push(&p));
+        buffer.pop();
+        let stale = RtpPacket::parse(&build_g711(0, 9, 0, 5, false, &[1u8; 160])).unwrap();
+        assert!(!buffer.push(&stale));
+    }
+
+    #[test]
+    fn jitter_buffer_isolates_streams_by_ssrc() {
+        let mut buffer = JitterBuffer::new(8);
+        let a = RtpPacket::parse(&build_g711(0, 1, 0, 5, false, &[1u8; 160])).unwrap();
+        let b = RtpPacket::parse(&build_g711(0, 1, 0, 6, false, &[1u8; 160])).unwrap();
+        assert!(buffer.push(&a));
+        assert!(!buffer.push(&b));
+    }
+}

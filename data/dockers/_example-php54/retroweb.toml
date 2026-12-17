@@ -1,0 +1,3 @@
+# RetroWeb's managed Compose entrypoint. The Compose service must listen on this port.
+service = "web"
+container_port = 80

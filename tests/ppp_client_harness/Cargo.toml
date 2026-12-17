@@ -1,0 +1,8 @@
+[package]
+name = "retroweb-ppp-client-test"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+serial-nat = { path = "../../vendor/serial-nat" }
+libc = "0.2"
+md5 = "0.7"

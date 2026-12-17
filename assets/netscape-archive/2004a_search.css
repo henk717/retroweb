@@ -1,0 +1,36 @@
+.bannerAd {text-align:center; margin:0; overflow:hidden;}
+.slpad {padding: 10px 0px 0px 20px;}
+.sectionspacer {padding: 0 0 10px 0;}
+.resultHead {font-size:12px; font-family: arial,geneva; font-weight:bold; color:#cc3300;}
+.aboutsmall {color:#ff3300; font-size:10px; font-weight:normal;}
+.size1 {font-size: 10px; font-family: arial,geneva;}
+.spacer {clear:left; margin:0; padding:0 0 10px 0;}
+.upperform {width:200px;}
+.lowerform {width:180px;}
+#right {float:right; width:125px; height:250; margin:0px 0px 0px 0px; padding-top: 10px; overflow:hidden; background-color:#ffffff; text-align:center;}
+.small {font-size:10px; font-weight:normal; font-family: arial,geneva;}
+.small_light{font-size:10px; font-weight:normal; font-decortation:none; padding: 0 0 0 20px;}
+a.small_light, a:link.small_light, a:active.small_light, a:hover.small_light, a:visited.small_light {font-size:10px; font-family:arial, geneva; font-weight:normal; text-decoration:underline; color:#989898;}
+.url {font-size: 12px; font-family: arial,geneva; color:#6f6f6f;}
+.size2, .size2title, .size2b, .size2disabled, .size2-white, .size2b-white, .size2b-black, .trail {font-size: 12px; font-family:arial,geneva;}
+.size2title, .size2b, .size2b-white, .size2b-black {font-weight: bold;}
+.size2title {color:#cc3300;}
+.sizedisabled {color: #989898; text-decoration: none;}
+.smalldisabled {FONT: 10px arial,geneva; COLOR: #989898}
+.size2-white, .size2b-white {color: #ffffff;}
+.backnext {float:right; margin:0 15px 0 0; text-align:right; padding:0; clear:none; font-size: 12px; font-family: arial,geneva;}
+.redhead {font-size:14px; font-weight:bold; color:#cc3300;}
+.trail {color:#f00;}
+.spellcheck {FONT: 15px arial,geneva; COLOR: #CE0202; padding: 10px 0px 0px 20px;}
+.spellcheckResult {FONT: bold italic 15px arial,geneva; COLOR: #0202CE}
+
+.slpagetitle {font-size:18px; font-family: arial,geneva; font-weight:bold;}
+
+#descHead {width:auto; height:auto; margin:0px; padding: 2px 25px 2px 15px; background-color:#f5f1e7;}
+#descBack {float:right; font-size:12px; font-weight:bold; font-family: arial,geneva;}
+#descImgBody {clear:right; width:auto; height:130px; margin:0px; padding:10px 0px 10px 0px; text-align:center;}
+#descImgText {text-align:center; padding:2px 0px; margin:0px; font-family: arial,geneva; font-size: 12px;}
+#nextPrev {clear:center; width:auto; height:auto; margin:1px 0px 0px 0px; padding:0px 25px 2px 15px;}
+#next {float:right; padding:1px;}
+#prev {font-weight:bold; margin:0px 0px 0px 20px; padding:4px 0px 4px 0px; font-family: arial,geneva; font-size: 12px;}
+#descFoot {bottom:0px; clear:right; width:auto;	height:auto; margin:0px; padding: 2px 25px 2px 15px; font-family: arial,geneva; font-size: 12px; background-color:#f5f1e7; border-bottom:solid 2px #84ADFF;}

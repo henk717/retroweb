@@ -1,0 +1,45 @@
+RetroWeb modem DSP sidecar
+==========================
+
+This directory holds the separately built modem DSP that RetroWeb launches
+to carry dial-up modem audio over SIP.
+
+    retroweb-modem-dsp.com   the Cosmopolitan APE sidecar
+
+Why it is a separate program
+----------------------------
+
+RetroWeb is licensed MIT OR Apache-2.0. The modem DSP is built from
+libv90modem, which is licensed GPL-2.0-or-later. Linking the library into
+the RetroWeb binary would make the combined work GPL-2.0, so the DSP is kept
+in its own executable and the two talk over a small framed pipe protocol.
+RetroWeb itself stays MIT/Apache-2.0 and contains no GPL code.
+
+The sidecar is built as a Cosmopolitan APE, so it runs on exactly the same
+platforms as RetroWeb itself: Linux, macOS and Windows on x86-64 and arm64.
+
+Contents
+--------
+
+retroweb-modem-dsp.com
+    The sidecar. Its own source is in tools/modem-dsp/.
+
+The DSP library it links is vendored in third_party/libv90modem/ together
+with its licence. libv90modem is the work of the v9x-labs project and is
+distributed under the GNU General Public License, version 2 or later. The
+full licence text is in third_party/libv90modem/LICENSE.
+
+The sidecar's own source is in tools/modem-dsp/retroweb-modem-dsp.c and is
+also licensed GPL-2.0-or-later, so that the distributed binary can be
+rebuilt from the sources that ship with RetroWeb.
+
+Rebuilding
+----------
+
+    make -C tools/modem-dsp V90MODEM_DIR=third_party/libv90modem
+
+or, to build the fat APE the same way the release build does:
+
+    tools/modem-dsp/build-ape.sh
+
+The result is copied back into this directory by the release build.

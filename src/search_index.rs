@@ -1,0 +1,251 @@
+//! Bounded, disk-backed full-text search over publicly cached HTML.
+//!
+//! SQLite FTS5 is contentless: original page text is never stored in the index.
+//! Each scan is streamed and old entries are reconciled only after a complete scan.
+use std::{fs, io::{Read, Cursor}, path::{Path,PathBuf}, sync::{Arc,atomic::{AtomicBool,AtomicU64,Ordering},mpsc::{self,SyncSender,Receiver}}, time::{Duration,SystemTime,UNIX_EPOCH}};
+use anyhow::{Context,Result};
+use sha2::{Digest,Sha256};
+use rusqlite::{params,Connection,OptionalExtension};
+use html5ever::{tendril::StrTendril,tokenizer::{BufferQueue,Tokenizer,TokenizerOpts,Token,TokenSink,TokenSinkResult,TagKind,states::RawKind}};
+use crate::config::{AppState,DomainMode};
+use crate::html_retro::LinkMode;
+
+const MAX_PAGE: usize = 1024*1024;
+const MAX_META: usize = 64*1024;
+const SCAN_INTERVAL: Duration = Duration::from_secs(600);
+const MAX_RESULTS: usize = 30;
+
+pub struct SearchIndex { dir: PathBuf, tx: SyncSender<PathBuf>, rx: std::sync::Mutex<Option<Receiver<PathBuf>>>, running: AtomicBool, scanning: AtomicBool, indexed: AtomicU64, scanned: AtomicU64, gate: tokio::sync::Semaphore }
+#[derive(Debug)]
+pub struct Hit { pub url: String, pub target_url: String, pub title: String, pub snippet: String, pub badge: String }
+
+impl SearchIndex {
+ pub fn new(dir:&Path)->Self { let (tx,rx)=mpsc::sync_channel(2048); Self{dir:dir.to_path_buf(),tx,rx:std::sync::Mutex::new(Some(rx)),running:AtomicBool::new(false),scanning:AtomicBool::new(false),indexed:AtomicU64::new(0),scanned:AtomicU64::new(0),gate:tokio::sync::Semaphore::new(3)} }
+ pub fn start(self:&Arc<Self>) {
+  let Some(rx)=self.rx.lock().ok().and_then(|mut x|x.take()) else {return};
+  let this=self.clone();
+  std::thread::Builder::new().name("retroweb-search-index".into()).spawn(move||{
+   if let Err(e)=worker(&this,rx) { tracing::error!("search index stopped: {e:#}"); }
+   this.running.store(false,Ordering::Relaxed);
+  }).ok();
+ }
+ pub fn notify(&self,path:PathBuf) { let _=self.tx.try_send(path); }
+ pub fn status(&self)->serde_json::Value { let db=self.dir.join("cache/search/index-v1.sqlite"); serde_json::json!({"running":self.running.load(Ordering::Relaxed),"scanning":self.scanning.load(Ordering::Relaxed),"scanned":self.scanned.load(Ordering::Relaxed),"indexed":self.indexed.load(Ordering::Relaxed),"index_bytes":fs::metadata(db).map(|m|m.len()).unwrap_or(0)}) }
+ pub async fn search(&self,state:&AppState,query:&str,mode:LinkMode)->Vec<Hit> {
+  let Ok(_permit)=self.gate.acquire().await else { return Vec::new() };
+  let q=query.to_string(); let dir=self.dir.clone();
+  let settings=state.settings.read().await.clone();
+  tokio::task::spawn_blocking(move|| search_db(&dir,&q,mode,&settings).unwrap_or_else(|e|{tracing::debug!("cache search unavailable: {e:#}");Vec::new()})).await.unwrap_or_default()
+ }
+}
+
+fn open(dir:&Path)->Result<Connection> {
+ let parent=dir.join("cache/search"); fs::create_dir_all(&parent)?;
+ let db=Connection::open(parent.join("index-v1.sqlite"))?;
+ db.busy_timeout(Duration::from_millis(350))?;
+ db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=NORMAL; PRAGMA temp_store=FILE; PRAGMA cache_size=-2048; PRAGMA auto_vacuum=INCREMENTAL; CREATE TABLE IF NOT EXISTS contents(id INTEGER PRIMARY KEY, digest BLOB UNIQUE NOT NULL); CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL, source TEXT NOT NULL, era TEXT NOT NULL, content_id INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS docs_content ON docs(content_id); CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts5(text, content='', contentless_delete=1, detail=none, tokenize='unicode61 remove_diacritics 2');")?;
+ Ok(db)
+}
+fn worker(this:&SearchIndex,rx:Receiver<PathBuf>)->Result<()> {
+ let mut db=open(&this.dir)?;this.running.store(true,Ordering::Relaxed);
+ tracing::info!("cache search: starting background index; page text is not stored in the index");
+ loop {
+  this.scanning.store(true,Ordering::Relaxed);this.scanned.store(0,Ordering::Relaxed);
+  let generation=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(i64::MAX as u128) as i64;
+  let result=scan(&mut db,&this.dir,generation,this,&rx);
+  if let Err(e)=result {tracing::warn!("cache search scan incomplete; old entries retained: {e:#}");}
+  else if let Err(e)=reconcile(&mut db,&this.dir,generation) {tracing::warn!("cache search reconciliation failed: {e:#}");}
+  this.indexed.store(db.query_row("SELECT count(*) FROM docs",[],|r|r.get::<_,u64>(0)).unwrap_or(0),Ordering::Relaxed);
+  this.scanning.store(false,Ordering::Relaxed);
+  tracing::info!("cache search: scan complete; {} indexed pages",this.indexed.load(Ordering::Relaxed));
+  let until=std::time::Instant::now()+SCAN_INTERVAL;
+  while let Some(left)=until.checked_duration_since(std::time::Instant::now()) {
+   match rx.recv_timeout(left) { Ok(path)=>{ if let Err(e)=update(&mut db,&this.dir,&path,generation,true) {tracing::debug!("cache search update: {e:#}");} }, Err(mpsc::RecvTimeoutError::Timeout)=>break,Err(mpsc::RecvTimeoutError::Disconnected)=>return Ok(()) }
+  }
+ }
+}
+fn scan(db:&mut Connection,dir:&Path,generation:i64,this:&SearchIndex,rx:&Receiver<PathBuf>)->Result<()> {
+ for root in [dir.join("cache/wayback"),dir.join("cache/protoweb"),dir.join("cache/raw-live"),dir.join("sites")] {
+  if root.exists(){ walk(db,dir,&root,generation,this,rx,0)?; }
+ }
+ Ok(())
+}
+fn walk(db:&mut Connection,root:&Path,dir:&Path,generation:i64,this:&SearchIndex,rx:&Receiver<PathBuf>,depth:usize)->Result<()> {
+ if depth>64 {return Ok(())}
+ let list=fs::read_dir(dir).with_context(||format!("reading {}",dir.display()))?;
+ for ent in list {
+  let ent=ent?; let ty=ent.file_type()?; if ty.is_symlink(){continue};
+  let name=ent.file_name(); if name.to_string_lossy().starts_with('.') {continue}
+  if ty.is_dir(){walk(db,root,&ent.path(),generation,this,rx,depth+1)?;}
+  else if ty.is_file(){
+   let p=ent.path(); if is_candidate(root,&p){if let Err(e)=update(db,root,&p,generation,false) {tracing::debug!("cache search skipped unreadable file: {e:#}");}this.scanned.fetch_add(1,Ordering::Relaxed);}
+   if this.scanned.load(Ordering::Relaxed)%64==0 { for _ in 0..16 { match rx.try_recv(){Ok(p)=>{let _=update(db,root,&p,generation,true);},Err(_)=>break} } }
+  }
+ }
+ Ok(())
+}
+fn is_candidate(root:&Path,path:&Path)->bool {
+ let Ok(rel)=path.strip_prefix(root) else{return false};
+ let s=rel.to_string_lossy().replace('\\',"/");
+ if s.starts_with("cache/wayback/") || s.starts_with("cache/protoweb/") {return s.ends_with(".meta.json")}
+ if s.starts_with("cache/raw-live/"){return s.ends_with(".cache")}
+ if s.starts_with("sites/"){let low=s.to_ascii_lowercase();return low.ends_with(".htm") || low.ends_with(".html") || low.ends_with(".shtml") || low.ends_with(".xhtml")}
+ false
+}
+fn stamp(p:&Path)->Option<String> {let m=fs::symlink_metadata(p).ok()?;if !m.is_file()||m.file_type().is_symlink(){return None}; let t=m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();Some(format!("{}:{t}",m.len()))}
+fn fingerprint(root:&Path,p:&Path)->Option<String> {
+ // Refuse a symlink in any path component, including a replaced site directory.
+ let rel=p.strip_prefix(root).ok()?;let mut check=root.to_path_buf();
+ for part in rel.components(){match part {std::path::Component::Normal(name)=>check.push(name),_=>return None};if fs::symlink_metadata(&check).ok()?.file_type().is_symlink(){return None}}
+ let mut out=stamp(p)?;
+ let s=p.strip_prefix(root).ok()?.to_string_lossy().replace('\\',"/");
+ if s.ends_with(".meta.json") {let b=PathBuf::from(p.to_string_lossy().trim_end_matches(".meta.json").to_string()+".body");out.push('|');out.push_str(&stamp(&b)?);}
+ Some(out)
+}
+fn unlink_content(db:&Connection,id:i64)->Result<()> {
+ if !db.query_row("SELECT EXISTS(SELECT 1 FROM docs WHERE content_id=?1)",[id],|r|r.get::<_,bool>(0))? {
+  db.execute("DELETE FROM terms WHERE rowid=?1",[id])?;db.execute("DELETE FROM contents WHERE id=?1",[id])?;
+ }
+ Ok(())
+}
+fn remove(db:&Connection,path:&str)->Result<()> {
+ let id:Option<i64>=db.query_row("SELECT content_id FROM docs WHERE path=?1",[path],|r|r.get(0)).optional()?;
+ if let Some(id)=id {db.execute_batch("BEGIN IMMEDIATE")?;let res=(||->Result<()>{db.execute("DELETE FROM docs WHERE path=?1",[path])?;unlink_content(db,id)?;Ok(())})(); if res.is_ok(){db.execute_batch("COMMIT")?}else{let _=db.execute_batch("ROLLBACK");}res?;}
+ Ok(())
+}
+fn update(db:&mut Connection,root:&Path,p:&Path,_generation:i64,force:bool)->Result<()> {
+ if !is_candidate(root,p){return Ok(())}
+ let Ok(rel)=p.strip_prefix(root) else{return Ok(())};let key=rel.to_string_lossy().replace('\\',"/");
+ let fp=match fingerprint(root,p){Some(v)=>v,None=>return remove(db,&key)};
+ let old:Option<(i64,String)>=db.query_row("SELECT content_id,fingerprint FROM docs WHERE path=?1",[&key],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+ if !force && old.as_ref().is_some_and(|(_,v)|v==&fp) {return Ok(())}
+ let doc=read_page(root,p)?;
+ if fingerprint(root,p).as_deref()!=Some(&fp){return Ok(())}
+ let Some(doc)=doc else{return remove(db,&key)};
+ let mut digest=Sha256::new();digest.update((doc.title.len() as u64).to_le_bytes());digest.update(doc.title.as_bytes());digest.update(doc.text.as_bytes());let digest=digest.finalize();
+ let tx=db.transaction()?;
+ let content:Option<i64>=tx.query_row("SELECT id FROM contents WHERE digest=?1",[digest.as_slice()],|r|r.get(0)).optional()?;
+ let id=if let Some(id)=content{id}else{tx.execute("INSERT INTO contents(digest) VALUES(?1)",[digest.as_slice()])?;let id=tx.last_insert_rowid();tx.execute("INSERT INTO terms(rowid,text) VALUES(?1,?2)",params![id,distinct_terms(&doc.title,&doc.text)])?;id};
+ tx.execute("INSERT INTO docs(path,fingerprint,url,title,source,era,content_id) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(path) DO UPDATE SET fingerprint=excluded.fingerprint,url=excluded.url,title=excluded.title,source=excluded.source,era=excluded.era,content_id=excluded.content_id",params![key,fp,doc.url,doc.title,doc.source,doc.era,id])?;
+ if let Some((old_id,_))=old {if old_id!=id{unlink_content(&tx,old_id)?;}}
+ tx.commit()?;Ok(())
+}
+fn reconcile(db:&mut Connection,root:&Path,_generation:i64)->Result<()> {
+ // Walk existing rows in bounded batches; an incomplete directory scan never
+ // triggers this pass. Only remove files that are actually gone.
+ let mut after=0i64;
+ loop {
+  let batch:Vec<(i64,String)>={let mut st=db.prepare("SELECT id,path FROM docs WHERE id > ?1 ORDER BY id LIMIT 256")?;let rows=st.query_map([after],|r|Ok((r.get(0)?,r.get(1)?)))?;rows.collect::<rusqlite::Result<_>>()?};
+  if batch.is_empty(){break}
+  for (id,p) in batch {after=id; if fingerprint(root,&root.join(&p)).is_none() {remove(db,&p)?;} }
+ }
+ db.execute_batch("PRAGMA incremental_vacuum(64)")?; Ok(())
+}
+
+struct Page {url:String,title:String,text:String,source:String,era:String}
+fn safe_url(s:&str)->bool { url::Url::parse(s).ok().is_some_and(|u| matches!(u.scheme(),"http"|"https") && u.host_str().is_some() && u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none()) }
+fn is_html(s:&str)->bool {matches!(s.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str(),"text/html"|"application/xhtml+xml")}
+fn headers_safe(v:&serde_json::Value)->bool {
+ let Some(h)=v.as_array() else{return true};
+ !h.iter().any(|x|{let Some(a)=x.as_array() else{return false};let k=a.first().and_then(|v|v.as_str()).unwrap_or("").to_ascii_lowercase();let v=a.get(1).and_then(|v|v.as_str()).unwrap_or("").to_ascii_lowercase(); k=="set-cookie" || k=="www-authenticate" || (k=="cache-control"&&(v.contains("private")||v.contains("no-store")||v.contains("no-cache"))) || (k=="x-robots-tag"&&v.contains("noindex")) || (k=="content-encoding" && !v.is_empty() && v!="identity" && v!="gzip") || (k=="content-disposition"&&v.contains("attachment")) })
+}
+fn read_limited(path:&Path,limit:usize)->Result<Vec<u8>> {let mut b=Vec::new();fs::File::open(path)?.take(limit as u64).read_to_end(&mut b)?;Ok(b)}
+fn read_page(root:&Path,p:&Path)->Result<Option<Page>> {
+ let rel=p.strip_prefix(root)?.to_string_lossy().replace('\\',"/");
+ let (url,content_type,source,era,body,encoding) = if rel.starts_with("cache/wayback/") || rel.starts_with("cache/protoweb/") {
+  let raw=read_limited(p,MAX_META+1)?;if raw.len()>MAX_META{return Ok(None)}
+  let meta:serde_json::Value=match serde_json::from_slice(&raw){Ok(v)=>v,Err(_)=>return Ok(None)};
+  let u=meta["original_url"].as_str().unwrap_or("");let ct=meta["content_type"].as_str().unwrap_or("");
+  if !safe_url(u)||meta["status"].as_u64()!=Some(200)||!is_html(ct)||meta["content_disposition"].as_str().is_some_and(|v|v.to_ascii_lowercase().contains("attachment"))||!headers_safe(&meta["forward_headers"]){return Ok(None)}
+  let proto=rel.starts_with("cache/protoweb/");
+  // Entries written by older releases may not prove the request was public.
+  if proto && meta["search_public"].as_bool()!=Some(true){return Ok(None)}
+  let b=PathBuf::from(p.to_string_lossy().trim_end_matches(".meta.json").to_string()+".body");
+  let b=read_limited(&b,MAX_PAGE+1)?;
+  if !proto && crate::wayback::is_wayback_exclusion(200,ct,&b){return Ok(None)}
+  let enc=meta["forward_headers"].as_array().and_then(|h|h.iter().find_map(|v|{let a=v.as_array()?;if a.first()?.as_str()?.eq_ignore_ascii_case("content-encoding"){a.get(1)?.as_str().map(str::to_string)}else{None}})).unwrap_or_default();
+  (u.to_string(),ct.to_string(),if proto{"ProtoWeb"}else{"Wayback"}.to_string(),meta["requested_era"].as_str().unwrap_or("").to_string(),b,enc)
+ } else if rel.starts_with("cache/raw-live/") {
+  let mut f=fs::File::open(p)?;let mut head=[0;4];if f.read_exact(&mut head).is_err(){return Ok(None)}let n=u32::from_be_bytes(head) as usize;if n>MAX_META{return Ok(None)}let mut m=vec![0;n];f.read_exact(&mut m)?;let meta:serde_json::Value=match serde_json::from_slice(&m){Ok(v)=>v,Err(_)=>return Ok(None)};
+  let u=meta["final_url"].as_str().unwrap_or("");let ct=meta["content_type"].as_str().unwrap_or("");if !safe_url(u)||!is_html(ct)||!headers_safe(&meta["headers"]){return Ok(None)}
+  // The raw cache carries a checksum. Validate the whole response with bounded
+  // buffers while retaining only the prefix needed for indexing.
+  let mut b=Vec::new();let mut hash=Sha256::new();let mut count=0usize;let mut chunk=[0u8;16384];
+  loop {let n=f.read(&mut chunk)?;if n==0{break}count+=n;if count>crate::raw_cache::MAX_BODY{return Ok(None)}hash.update(&chunk[..n]);let keep=(MAX_PAGE+1).saturating_sub(b.len()).min(n);b.extend_from_slice(&chunk[..keep]);}
+  if meta["body_sha256"].as_str()!=Some(hex::encode(hash.finalize()).as_str()){return Ok(None)}
+  let enc=meta["headers"].as_array().and_then(|h|h.iter().find_map(|v|{let a=v.as_array()?;if a.first()?.as_str()?.eq_ignore_ascii_case("content-encoding"){a.get(1)?.as_str().map(str::to_string)}else{None}})).unwrap_or_default();
+  (u.to_string(),ct.to_string(),"Live cache".into(),String::new(),b,enc)
+ } else if let Some(rest)=rel.strip_prefix("sites/") {
+  let Some((domain,path))=rest.split_once('/') else{return Ok(None)};
+  if domain.parse::<crate::domain_map::DomainName>().is_err() || path.split('/').any(|x|x.starts_with('.')||x.is_empty()){return Ok(None)}
+  let escaped=path.split('/').map(|part|percent_encoding::utf8_percent_encode(part,percent_encoding::NON_ALPHANUMERIC).to_string()).collect::<Vec<_>>().join("/");
+  let u=format!("http://{domain}/{escaped}");(u,"text/html".into(),"Local site".into(),String::new(),read_limited(p,MAX_PAGE+1)?,String::new())
+ } else{return Ok(None)};
+ let data=if encoding.eq_ignore_ascii_case("gzip") {let mut out=Vec::new();if flate2::read::MultiGzDecoder::new(Cursor::new(body)).take((MAX_PAGE+1) as u64).read_to_end(&mut out).is_err(){return Ok(None)}out}else{body};
+ if data.contains(&0) && !data.starts_with(&[0xff,0xfe]) && !data.starts_with(&[0xfe,0xff]){return Ok(None)}
+ let data=&data[..data.len().min(MAX_PAGE)];
+ let text=decode(data,&content_type); let parsed=parse_html(&text);
+ if parsed.noindex || (parsed.title.trim().is_empty() && parsed.text.trim().is_empty()){return Ok(None)}
+ let title=if parsed.title.trim().is_empty(){url.clone()}else{collapse(&parsed.title,240)};
+ Ok(Some(Page{url,title,text:parsed.text,source,era}))
+}
+fn decode(bytes:&[u8],ct:&str)->String {
+ if let Some((enc,n))=encoding_rs::Encoding::for_bom(bytes){return enc.decode(&bytes[n..]).0.into_owned()}
+ let low=ct.to_ascii_lowercase();let label=low.split("charset=").nth(1).map(|s|s.trim().trim_matches(|c|c=='\''||c=='\"').split([';',' ','\"','\'']).next().unwrap_or(""));
+ // HTML meta declarations in the first 1 KB are ASCII-compatible.
+ let head=String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_ascii_lowercase();
+ let meta=head.split("charset=").nth(1).map(|s|s.trim_start_matches(['\"','\'',' ']).split(|c:char|!c.is_ascii_alphanumeric() && c!='-' && c!='_').next().unwrap_or(""));
+ let enc=label.and_then(|s|encoding_rs::Encoding::for_label(s.as_bytes())).or_else(||meta.and_then(|s|encoding_rs::Encoding::for_label(s.as_bytes())));
+ if let Some(enc)=enc {enc.decode(bytes).0.into_owned()} else if let Ok(s)=std::str::from_utf8(bytes){s.to_string()}else{encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned()}
+}
+#[derive(Default)] struct HtmlText {title:String,text:String,in_title:bool,head:bool,hidden:Vec<String>,noindex:bool}
+impl TokenSink for HtmlText {type Handle=();fn process_token(&mut self,t:Token,_:u64)->TokenSinkResult<()> {
+ match t {
+ Token::TagToken(tag)=>{let n=tag.name.to_string();if tag.kind==TagKind::StartTag {
+  if n=="meta" {let mut name="";let mut content="";for a in &tag.attrs {if a.name.local.as_ref().eq_ignore_ascii_case("name"){name=a.value.as_ref()}if a.name.local.as_ref().eq_ignore_ascii_case("content"){content=a.value.as_ref()}}if (name.eq_ignore_ascii_case("robots")||name.eq_ignore_ascii_case("googlebot"))&&content.to_ascii_lowercase().split(|c:char|!c.is_ascii_alphabetic()).any(|v|v=="noindex"||v=="none"){self.noindex=true}}
+  if n=="head"{self.head=true}if n=="title"{self.in_title=true;return TokenSinkResult::RawData(RawKind::Rcdata)}
+  if matches!(n.as_str(),"script"|"style"|"noscript"|"template"|"svg"|"iframe") {if !tag.self_closing {self.hidden.push(n.clone());} if n=="script"{return TokenSinkResult::RawData(RawKind::ScriptData)}if n=="style"{return TokenSinkResult::RawData(RawKind::Rawtext)}}
+  if self.hidden.is_empty()&&!self.head {self.text.push(' ')}
+ }else{if n=="title"{self.in_title=false}if n=="head"{self.head=false}if self.hidden.last().is_some_and(|x|x==&n){self.hidden.pop();}if self.hidden.is_empty()&&!self.head{self.text.push(' ')}}},
+ Token::CharacterTokens(s)=>{if self.in_title {self.title.push_str(&s)} else if !self.head&&self.hidden.is_empty(){self.text.push_str(&s)}},_=>{}
+ }TokenSinkResult::Continue}}
+fn parse_html(s:&str)->HtmlText {let mut tokenizer=Tokenizer::new(HtmlText::default(),TokenizerOpts::default());let mut input=BufferQueue::default();input.push_back(StrTendril::from(s));let _=tokenizer.feed(&mut input);tokenizer.end();tokenizer.sink}
+fn collapse(s:&str,limit:usize)->String{s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(limit).collect()}
+fn make_snippet(text:&str,query:&str)->String {
+ let words:Vec<&str>=text.split_whitespace().collect();
+ let needles:Vec<String>=query.split(|c:char|!c.is_alphanumeric()).filter(|v|!v.is_empty()).take(8).map(str::to_lowercase).collect();
+ let at=words.iter().position(|w| {let w=w.to_lowercase();needles.iter().any(|n|w.contains(n))}).unwrap_or(0);
+ let start=at.saturating_sub(8);let end=(start+40).min(words.len());
+ let out=collapse(&words[start..end].join(" "),240);if start>0{format!("... {out}")}else{out}
+}
+// FTS stores one posting per distinct term (no term positions). Reject giant
+// pathological tokens instead of allowing random/base64 strings to fill disk.
+fn distinct_terms(title:&str,text:&str)->String {
+ let mut seen=std::collections::HashSet::new();let mut out=String::new();
+ for word in title.split(|c:char|!c.is_alphanumeric()).chain(text.split(|c:char|!c.is_alphanumeric())) {
+  if word.is_empty() || word.chars().take(65).count()>64 {continue}
+  let word=word.to_lowercase();if seen.insert(word.clone()){out.push_str(&word);out.push(' ');}
+ }
+ out
+}
+fn query_expression(q:&str)->Option<String> {let mut terms=Vec::new();for x in q.split(|c:char|!c.is_alphanumeric()){if !x.is_empty(){if x.chars().take(65).count()>64 {return None} let term:String=x.to_string();if !terms.contains(&term){terms.push(term);}if terms.len()>16{return None}}}if terms.is_empty(){None}else{Some(terms.into_iter().map(|s|format!("\"{}\"",s.replace('"',"\"\""))).collect::<Vec<_>>().join(" AND "))}}
+fn search_db(root:&Path,query:&str,mode:LinkMode,settings:&crate::config::RuntimeSettings)->Result<Vec<Hit>> {
+ let Some(expr)=query_expression(query) else{return Ok(Vec::new())};let p=root.join("cache/search/index-v1.sqlite");if !p.exists(){return Ok(Vec::new())}
+ let db=Connection::open_with_flags(p,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;db.busy_timeout(Duration::from_millis(350))?;db.execute_batch("PRAGMA cache_size=-1024")?;
+ let mut st=db.prepare("SELECT d.path,d.fingerprint,d.url,d.title,d.source,d.era FROM terms JOIN docs d ON d.content_id=terms.rowid WHERE terms MATCH ?1 LIMIT 250")?;
+ let rows=st.query_map([expr],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?)))?;
+ let mut hits=Vec::new();let mut seen=std::collections::HashSet::new();
+ for row in rows {let (path,fp,url,title,source,era)=row?;let p=root.join(&path);if fingerprint(root,&p).as_deref()!=Some(&fp){continue}let Ok(parsed)=url::Url::parse(&url) else{continue};if parsed.host_str().and_then(|h|settings.find_rule(h)).is_some_and(|r|r.mode==DomainMode::Block){continue}if !seen.insert((url.clone(),era.clone())){continue}
+  let Ok(Some(page))=read_page(root,&p) else{continue};if page.url!=url{continue}
+  // Positions are deliberately omitted from FTS; verify explicitly quoted
+  // phrases against the original page, only after the index narrows candidates.
+  let mut quoted=false;let mut phrase=String::new();let mut phrases=Vec::new();
+  for c in query.chars(){if c=='"'{if quoted&&!phrase.trim().is_empty(){phrases.push(collapse(&phrase,512).to_lowercase());}quoted=!quoted;phrase.clear();}else if quoted{phrase.push(c)}}
+  if !phrases.is_empty(){let text=collapse(&format!("{} {}",page.title,page.text),MAX_PAGE).to_lowercase();if phrases.iter().any(|p|!text.contains(p)){continue}}
+  let mut target=url.clone();if source=="Wayback" && parsed.host_str().and_then(|h|settings.find_rule(h)).is_none() && era.len()==4 {if let Ok(y)=era.parse::<u16>() {if (1996..=2026).contains(&y) && parsed.scheme()=="http"{let mut u=parsed.clone();let _=u.set_port(Some(y));target=u.to_string();}}}
+  let snippet=make_snippet(&page.text,query);let badge=if era.is_empty(){format!("Cached {source}")}else{format!("Cached {source} {era}")};
+  let target_url=match mode {LinkMode::ForwardProxy=>target,LinkMode::WebPortal=>format!("/_proxy/{target}")};
+  hits.push(Hit{url,target_url,title,snippet,badge});if hits.len()>=MAX_RESULTS{break}
+ }
+ hits.sort_by_key(|h|(!h.title.to_lowercase().contains(&query.to_lowercase()),h.title.to_lowercase()));Ok(hits)
+}

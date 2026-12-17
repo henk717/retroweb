@@ -1,0 +1,1 @@
+This synthetic, non-executable test fixture contains an MZ text marker followed by an MSZIP CAB containing a fabricated MSI Property table. ProductName is RetroWeb Test Messenger and ProductVersion is 6.0.0602. It contains no software payload and must never be executed. Created using the MIT-licensed Rust cab and msi crates for parser regression tests.

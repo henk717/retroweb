@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "retroweb-sip-verify"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A fast, dependency-light harness that compiles the SIP / RTP / dial-plan
+# modules of the RetroWeb source tree on their own.
+#
+# RetroWeb itself pulls in OpenSSL, an image codec and a SQLite binding, so
+# `cargo test` on the main crate needs a few minutes and a lot of memory.
+# These modules are deliberately kept free of those dependencies, which makes
+# this harness the fast feedback loop for the modem gateway work.
+#
+#   cd tools/sip-verify && cargo test
+
+[dependencies]
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+
+[lib]
+name = "retroweb_sip_verify"
+path = "src/lib.rs"
+
+[profile.dev]
+opt-level = 0
+debug = 0

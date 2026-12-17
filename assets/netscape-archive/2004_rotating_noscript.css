@@ -1,0 +1,44 @@
+.main {
+     position:absolute;
+     left:123px; 
+     top:174px; 
+     width:205px; 
+     height:145px; 
+     visibility:hidden;
+     border:1px;
+}
+.mainother {
+     position:absolute; 
+     left:123px; 
+     top:174px; 
+     width:205px; 
+     height:145px; 
+     visibility:hidden;
+     border:1px;
+}
+.controls {
+     position:absolute;
+     width:55px;
+     height:13px;
+     top:305px;
+     left:275px;
+}
+.controls A {
+     color:black;
+     text-decoration:underline;
+}
+.number {
+     font-size:7pt;
+     font-family: Arial, sans-serif;
+     color:black;
+     padding-left:2px;
+     padding-right:2px;
+     display:inline;
+}
+
+/* RetroWeb: the archived rotator revealed one panel at a time from its timer script, which
+   this node does not serve.  With the scripts gone every .main panel keeps
+   visibility:hidden and the module reads as an empty box, so the first panel is shown -
+   the state the page was in on load, before its timer fired.  The archived rules above
+   (position, size, the other two panels) are untouched. */
+#main1 { visibility:visible; }

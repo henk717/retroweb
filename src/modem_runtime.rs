@@ -1,0 +1,1313 @@
+//! Host serial-port runner for the Hayes command engine.
+//!
+//! The serial runtime handles Hayes command mode, configured external-program dials,
+//! and PPP-backed data sessions through the IPv4 bridge.
+
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::ape_net::host_os_label;
+use crate::config::{DialProgramRoute, RuntimeSettings};
+use crate::modem::{HayesCommandEngine, ModemAction};
+use crate::modem_link::{LinkProfile, LinkQueue};
+use crate::throttle::ModemProfile;
+use serial_nat::bridge::{Bridge, BridgeConfig, LinkMode};
+use serial_nat::ppp::{CpState, PROTO_IPV4};
+use serial_nat::tcp::MailProxyPorts;
+use crate::dial_plan::{DialAction, DialKind};
+
+pub(crate) trait ModemPort: Read + Write + Send {
+    fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>>;
+    /// True if the remote side asserts DTR, as presented on our DSR line.
+    /// None means this port/driver cannot report a reliable modem status.
+    fn client_dsr(&mut self) -> Option<bool> { None }
+    /// Peer DTE speed, only when the transport can report it reliably.
+    fn client_baud(&mut self) -> Option<u32> { None }
+    fn connect_reply(&mut self) -> String {
+        match self.client_baud().filter(|speed| *speed > 0) {
+            Some(speed) => format!("\r\nCONNECT {speed}\r\n"),
+            None => "\r\nCONNECT\r\n".to_string(),
+        }
+    }
+}
+
+struct SerialPortAdapter(Box<dyn serialport::SerialPort>);
+
+impl Read for SerialPortAdapter {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl Write for SerialPortAdapter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.0.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl ModemPort for SerialPortAdapter {
+    fn client_dsr(&mut self) -> Option<bool> { self.0.read_data_set_ready().ok() }
+    fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>> {
+        Ok(Box::new(Self(self.0.try_clone()?)))
+    }
+}
+
+#[cfg(all(feature = "ape", target_os = "linux"))]
+impl ModemPort for crate::modem_windows::WindowsSerialPort {
+    fn client_baud(&mut self) -> Option<u32> { crate::modem_windows::WindowsSerialPort::client_baud(self) }
+    fn client_dsr(&mut self) -> Option<bool> { crate::modem_windows::WindowsSerialPort::client_dsr(self) }
+    fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>> {
+        Ok(Box::new(self.try_clone_port()?))
+    }
+}
+
+fn open_modem_port(port_name: &str, baud_rate: u32) -> anyhow::Result<Box<dyn ModemPort>> {
+    #[cfg(all(feature = "ape", target_os = "linux"))]
+    if crate::ape_net::is_windows_host() {
+        return Ok(Box::new(crate::modem_windows::WindowsSerialPort::open(
+            port_name, baud_rate, 5,
+        )?));
+    }
+
+    let port = serialport::new(port_name, baud_rate)
+        .data_bits(serialport::DataBits::Eight)
+        .parity(serialport::Parity::None)
+        .stop_bits(serialport::StopBits::One)
+        .flow_control(serialport::FlowControl::None)
+        .exclusive(false)
+        .timeout(Duration::from_millis(5))
+        .open()?;
+    Ok(Box::new(SerialPortAdapter(port)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModemSettingsKey {
+    enabled: bool,
+    port: String,
+    baud_rate: u32,
+    link_profile: ModemProfile,
+    browservice_port: Option<u16>,
+    routes: Vec<DialProgramRoute>,
+    dial_plan: crate::dial_plan::DialPlan,
+}
+
+impl From<&RuntimeSettings> for ModemSettingsKey {
+    fn from(settings: &RuntimeSettings) -> Self {
+        Self {
+            enabled: settings.virtual_modem_enabled,
+            port: settings.modem_serial_port.trim().to_string(),
+            baud_rate: settings.modem_baud_rate.clamp(1200, 921_600),
+            link_profile: settings.modem_link_profile,
+            browservice_port: if settings.browservice_enabled { Some(settings.browservice_port) } else { None },
+            routes: settings.modem_custom_dials.clone(),
+            dial_plan: settings.dial_plan.clone(),
+        }
+    }
+}
+
+struct RunningModem {
+    stop: Arc<AtomicBool>,
+    join: thread::JoinHandle<()>,
+}
+
+/// Use timed parking rather than `std::thread::sleep`: std's Unix sleep path asserts that
+/// interrupted nanosleep returns POSIX EINTR, while Cosmopolitan-on-Windows can surface
+/// WSAEINTR (10004) and panic the calling thread.
+pub(crate) fn modem_pause(duration: Duration) {
+    thread::park_timeout(duration);
+}
+
+/// Watch the live settings so enabling the modem or changing its COM/TTY port
+/// in the WebUI takes effect without a RetroWeb restart.
+pub fn spawn_modem_service(
+    state: Arc<crate::config::AppState>,
+    transparent_http_proxy: SocketAddrV4,
+) {
+    let transparent_mail_proxy = state
+        .mail_store
+        .active_ports
+        .try_read()
+        .ok()
+        .map(|ports| MailProxyPorts {
+            smtp: ports.smtp.first().copied(),
+            pop3: ports.pop3.first().copied(),
+            imap: ports.imap.first().copied(),
+        })
+        .filter(|ports| ports.smtp.is_some() || ports.pop3.is_some() || ports.imap.is_some());
+    let spawn_result = thread::Builder::new()
+        .name("retroweb-modem-manager".into())
+        .spawn(move || {
+            let mut active: Option<RunningModem> = None;
+            let mut previous_key: Option<ModemSettingsKey> = None;
+            // Updating this switch does not tear down an active modem connection.
+            let sound_enabled = Arc::new(AtomicBool::new(true));
+            loop {
+                if let Ok(settings) = state.settings.try_read() {
+                    sound_enabled.store(settings.modem_dial_sound_enabled, Ordering::Release);
+                    let key = ModemSettingsKey::from(&*settings);
+                    if previous_key.as_ref() != Some(&key) {
+                        if let Some(worker) = active.take() {
+                            worker.stop.store(true, Ordering::Release);
+                            if worker.join.join().is_err() {
+                                tracing::warn!("virtual modem worker panicked while restarting");
+                            }
+                        }
+                        if key.enabled {
+                            if key.port.is_empty() {
+                                tracing::warn!("virtual modem is enabled but no serial device is configured");
+                            } else {
+                                let stop = Arc::new(AtomicBool::new(false));
+                                let worker_stop = Arc::clone(&stop);
+                                let worker_sound = Arc::clone(&sound_enabled);
+                                let routes = settings.modem_custom_dials.clone();
+                                let dial_plan = settings.dial_plan.clone();
+                                let port_name = key.port.clone();
+                                let bbs_data_dir = state.data_dir.clone();
+                                let sip_dial = crate::modem_sip::SipDialContext {
+                                    data_dir: state.data_dir.clone(),
+                                    dsp: settings.modem_dsp.clone(),
+                                    sip: settings.sip_server.clone(),
+                                    lines: settings.sip_lines.clone(),
+                                    speaker: std::sync::Arc::new(
+                                        crate::modem_sound::SpeakerSettings::default(),
+                                    ),
+                                    sound: settings.modem_dial_sound_enabled,
+                                    latency_ms: settings.modem_latency_ms,
+                                };
+                                let baud_rate = key.baud_rate;
+                                let link_profile = key.link_profile;
+                                let browservice_port = key.browservice_port;
+                                match thread::Builder::new()
+                                    .name("retroweb-serial-modem".into())
+                                    .spawn(move || {
+                                        run_serial_modem(
+                                            port_name,
+                                            baud_rate,
+                                            link_profile,
+                                            browservice_port,
+                                            transparent_http_proxy,
+                                            transparent_mail_proxy,
+                                            routes,
+                                            dial_plan,
+                                            bbs_data_dir,
+                                            sip_dial,
+                                            worker_sound,
+                                            worker_stop,
+                                        )
+                                    })
+                                {
+                                    Ok(join) => active = Some(RunningModem { stop, join }),
+                                    Err(err) => tracing::error!(%err, "failed to start virtual modem worker"),
+                                }
+                            }
+                        }
+                        previous_key = Some(key);
+                    }
+                }
+                modem_pause(Duration::from_millis(250));
+            }
+        });
+    if let Err(err) = spawn_result {
+        tracing::error!(%err, "failed to start virtual modem settings manager");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_serial_modem(
+    port_name: String,
+    baud_rate: u32,
+    link_profile: ModemProfile,
+    browservice_port: Option<u16>,
+    transparent_http_proxy: SocketAddrV4,
+    transparent_mail_proxy: Option<MailProxyPorts>,
+    routes: Vec<DialProgramRoute>,
+    dial_plan: crate::dial_plan::DialPlan,
+    bbs_data_dir: std::path::PathBuf,
+    sip_dial: crate::modem_sip::SipDialContext,
+    sound_enabled: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut port = match open_modem_port(&port_name, baud_rate) {
+        Ok(port) => port,
+        Err(err) => {
+            tracing::error!(device = %port_name, %err, "failed to open virtual modem serial device");
+            return;
+        }
+    };
+    tracing::info!(device = %port_name, baud_rate, "virtual Hayes modem command port ready");
+
+    let mut engine = HayesCommandEngine::default();
+    let mut input = [0u8; 512];
+    while !stop.load(Ordering::Acquire) {
+        match port.read(&mut input) {
+            Ok(0) => modem_pause(Duration::from_millis(5)),
+            Ok(n) => {
+                for &byte in &input[..n] {
+                    if !handle_modem_byte(
+                        byte,
+                        &mut engine,
+                        &mut *port,
+                        baud_rate,
+                        link_profile,
+                        browservice_port,
+                        transparent_http_proxy,
+                        transparent_mail_proxy,
+                        &routes,
+                        &dial_plan,
+                        &bbs_data_dir,
+                        &sip_dial,
+                        &sound_enabled,
+                        &stop,
+                    ) {
+                        return;
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => {}
+            Err(err) => {
+                tracing::warn!(%err, "serial modem read failed");
+                return;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_modem_byte(
+    byte: u8,
+    engine: &mut HayesCommandEngine,
+    port: &mut dyn ModemPort,
+    baud_rate: u32,
+    link_profile: ModemProfile,
+    browservice_port: Option<u16>,
+    transparent_http_proxy: SocketAddrV4,
+    transparent_mail_proxy: Option<MailProxyPorts>,
+    routes: &[DialProgramRoute],
+    dial_plan: &crate::dial_plan::DialPlan,
+    bbs_data_dir: &std::path::Path,
+    sip_dial: &crate::modem_sip::SipDialContext,
+    sound_enabled: &AtomicBool,
+    stop: &AtomicBool,
+) -> bool {
+    let Some(reply) = engine.feed_byte(byte) else {
+        return true;
+    };
+
+    // The dial-up adapter property page has no host mixer control: when its
+    // speaker slider is live, Windows sends the level as ATL0-ATL3 and the
+    // open/close behaviour as ATM0-ATM3, straight down the serial port. Latch
+    // them here, while the engine is free to read, so a dial that follows uses
+    // them. Never commanded means full volume, like a greyed-out slider.
+    sip_dial
+        .speaker
+        .latch(engine.speaker_volume_setting(), engine.speaker_mode_setting());
+    if let Some(command) = reply.command.as_deref() {
+        tracing::info!(command = %command, "modem command received");
+    }
+    if !reply.bytes.is_empty() {
+        // Echo bytes can arrive one at a time. Do not drain the OS/USB transmit
+        // queue for every character; flush once the complete CRLF-terminated
+        // command/result is written so old dialers receive a coherent response.
+        let command_completed = reply.command.is_some();
+        let write_result = port.write_all(&reply.bytes).and_then(|()| {
+            if command_completed {
+                port.flush()
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(err) = write_result {
+            tracing::warn!(%err, response = ?reply.bytes, "serial modem response write failed");
+            return false;
+        }
+        if command_completed {
+            tracing::info!(response = ?reply.bytes, "serial modem response sent");
+        }
+    }
+    match reply.action {
+        Some(ModemAction::Dial { number, .. }) => {
+            // The dialling table decides what a number does. The default
+            // table is RetroWeb 0.3.0's, so an upgrade never changes the
+            // meaning of a number a caller already uses; the operator has to
+            // ask for the SIP table explicitly.
+            let planned = dial_plan.resolve(&number);
+            let explicit = dial_plan.explicit_route(&number);
+            // DTR can pulse or stay low during Windows PPP setup; do not treat
+            // it as a lost caller for PPP destinations. Text calls retain DSR
+            // hangup detection, including for a closed virtual COM peer.
+            let monitor_dsr = matches!(planned, Some(DialKind::Bbs))
+                || find_program_route(routes, &number).is_some();
+            let mut online = crate::modem_online::OnlinePort::new(port, engine, baud_rate, monitor_dsr);
+            let port = &mut online as &mut dyn ModemPort;
+            // An explicit route wins over the built-in table and over the
+            // legacy custom dials.
+            let explicit_program = explicit.and_then(|route| {
+                (route.action == DialAction::Program && !route.command.trim().is_empty())
+                    .then(|| crate::config::DialProgramRoute {
+                        label: route.label.clone(),
+                        route_type: route.route_type.clone(),
+                        dial_number: route.number.clone(),
+                        command: route.command.clone(),
+                        sip_trunk: route.sip_trunk.clone(),
+                        modem_mode: route.modem_mode.clone(),
+                    })
+            });
+            let legacy_program = if explicit_program.is_some() {
+                None
+            } else {
+                find_program_route(routes, &number)
+            };
+            // The canned dial-up recording is for regular calls. A SIP dial
+            // plays the real line audio instead (run_sip_dial's monitor).
+            let is_sip_dial = matches!(&planned, Some(DialKind::Sip { .. }))
+                || explicit_program
+                    .as_ref()
+                    .or(legacy_program)
+                    .is_some_and(|route| route.route_type == "sip");
+            if !is_sip_dial && !crate::modem_sound::play_dial_sound(sound_enabled, stop) {
+                return false;
+            }
+            if let Some(route) = explicit_program.or_else(|| legacy_program.cloned()) {
+                if route.route_type == "sip" {
+                    // A phone-book entry that dials out over VoIP.
+                    tracing::info!(dial = %number, target = %route.command, "dialling a SIP number");
+                    match crate::modem_sip::run_sip_dial(
+                        port,
+                        sip_dial,
+                        &route.command,
+                        &number,
+                        Some(&route.sip_trunk),
+                        &route.modem_mode,
+                        stop,
+                    ) {
+                        Ok(()) => {}
+                        Err(err) => tracing::warn!(dial = %number, %err, "outbound SIP call failed"),
+                    }
+                    return true;
+                }
+                let result = if route.route_type == "telnet" {
+                    crate::modem_telnet::run_telnet_dial(port, &route.command, baud_rate, stop)
+                } else if route.route_type == "console" {
+                    run_console_dial(port, &route, baud_rate, stop)
+                } else {
+                    run_program_dial(port, &route, baud_rate, stop)
+                };
+                if let Err(err) = result {
+                    tracing::warn!(dial = %number, %err, "custom modem dial failed");
+                    let _ = write_result(port, b"NO CARRIER");
+                }
+            } else if matches!(planned, Some(DialKind::Bbs)) {
+                if let Err(err) = crate::bbs::run(port, baud_rate, bbs_data_dir, stop) {
+                    tracing::warn!(dial = %number, %err, "BBS session ended with an error");
+                    let _ = write_result(port, b"NO CARRIER");
+                }
+            } else if let Some(DialKind::Sip { target, .. }) = &planned {
+                // The number reaches a SIP destination: the call leaves
+                // through the SIP line and the modem DSP bridges the tones,
+                // a genuine dial-up call out over VoIP.
+                tracing::info!(dial = %number, target = %target, "dialling a SIP number");
+                let trunk = explicit
+                    .and_then(|route| route.sip_trunk.is_set().then_some(&route.sip_trunk));
+                let modem_mode = explicit
+                    .map(|route| route.modem_mode.as_str())
+                    .unwrap_or("");
+                match crate::modem_sip::run_sip_dial(
+                    port, sip_dial, target, &number, trunk, modem_mode, stop,
+                ) {
+                    Ok(()) => {}
+                    Err(err) => tracing::warn!(dial = %number, %err, "outbound SIP call failed"),
+                }
+            } else {
+                // Everything else is a PPP session. Dial 1 and the
+                // unconfigured numbers use the shaped proxy profile; the
+                // table decides the rest.
+                let profile = match planned {
+                    Some(DialKind::Ppp(profile)) => profile,
+                    _ => crate::dial_plan::PppProfile::full_shaped(),
+                };
+                if let Err(err) = run_ppp_profile(
+                    port,
+                    baud_rate,
+                    profile,
+                    link_profile,
+                    transparent_http_proxy,
+                    transparent_mail_proxy,
+                    browservice_port,
+                    stop,
+                ) {
+                    tracing::warn!(dial = %number, %err, "PPP session ended with an error");
+                    let _ = write_result(port, b"NO CARRIER");
+                }
+            }
+        }
+        Some(ModemAction::Answer) => {
+            let mut online = crate::modem_online::OnlinePort::new(port, engine, baud_rate, false);
+            if let Err(err) = run_ppp_service(
+                &mut online,
+                baud_rate,
+                LinkProfile::for_modem(link_profile),
+                Some(transparent_http_proxy),
+                true,
+                transparent_mail_proxy,
+                false,
+                browservice_port,
+                stop,
+            ) {
+                tracing::warn!(%err, "answer-mode PPP session ended with an error");
+                let _ = write_result(&mut online, b"NO CARRIER");
+            }
+        }
+        Some(ModemAction::ReturnOnline) => {
+            // No suspended data session is retained after an escape sequence yet.
+            let _ = write_result(port, b"NO CARRIER");
+        }
+        Some(ModemAction::HangUp) | None => {}
+    }
+    true
+}
+
+/// Run a PPP session with the profile the dialling table asks for.
+///
+/// The table describes *what* the session does; the link profile says how
+/// fast the line is. Both the serial modem and the SIP modem use this, so
+/// the two offer the same proxies, the same shaping and the same bridge.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_ppp_profile(
+    port: &mut dyn ModemPort,
+    baud_rate: u32,
+    profile: crate::dial_plan::PppProfile,
+    link_profile: ModemProfile,
+    transparent_http_proxy: SocketAddrV4,
+    transparent_mail_proxy: Option<MailProxyPorts>,
+    browservice_port: Option<u16>,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    // The shaping comes from the modem's link profile; the table only says
+    // whether the line is shaped at all.
+    let shaped = if profile.shaped {
+        LinkProfile::for_modem(link_profile)
+    } else {
+        None
+    };
+    run_ppp_service(
+        port,
+        baud_rate,
+        shaped,
+        profile
+            .transparent_http_proxy
+            .then_some(transparent_http_proxy),
+        profile.proxy_8080,
+        if profile.transparent_mail_proxy {
+            transparent_mail_proxy
+        } else {
+            None
+        },
+        profile.direct_network,
+        if profile.direct_network {
+            None
+        } else {
+            browservice_port
+        },
+        stop,
+    )
+}
+
+/// Run the PPP service for a caller.
+///
+/// The serial modem and the SIP modem share this one function, so both
+/// offer the same proxies, the same link shaping and the same IPv4 bridge.
+pub(crate) fn run_ppp_service(
+    port: &mut dyn ModemPort,
+    baud_rate: u32,
+    profile: Option<LinkProfile>,
+    transparent_http_proxy: Option<SocketAddrV4>,
+    proxy_8080: bool,
+    transparent_mail_proxy: Option<MailProxyPorts>,
+    direct_network: bool,
+    browservice_port: Option<u16>,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    let mut config = BridgeConfig::default();
+    config.link_mode = LinkMode::Ppp;
+    config.guest_ip = Ipv4Addr::new(10, 3, 3, 7);
+    config.gateway_ip = Ipv4Addr::new(10, 3, 3, 1);
+    config.dns_target = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53);
+    config.mtu = 1500;
+    config.transparent_http_proxy = transparent_http_proxy;
+    config.transparent_http_proxy_8080 = proxy_8080;
+    config.transparent_mail_proxy = transparent_mail_proxy;
+    config.direct_network = direct_network;
+    config.verbose = std::env::var_os("RETROWEB_PPP_DEBUG").is_some();
+    if direct_network {
+        tracing::info!("PPP raw-network dial profile selected; proxy interception disabled");
+    }
+    if let Some(ports) = transparent_mail_proxy {
+        tracing::info!(
+            smtp = ?ports.smtp,
+            pop3 = ?ports.pop3,
+            imap = ?ports.imap,
+            "PPP plaintext mail-port interception enabled"
+        );
+    }
+    let mut bridge = Bridge::new(config)?;
+    bridge.set_browservice_port(browservice_port);
+    let session_started = Instant::now();
+    let mut no_ip_warning_logged = false;
+    let connect = port.connect_reply();
+    port.write_all(connect.as_bytes())?;
+    port.flush()?;
+    tracing::info!(result = %connect.trim(), "modem entered PPP data mode");
+
+    let simulate = profile.is_some();
+    let up_profile = profile;
+    let down_profile = profile.map(|mut p| { p.up_bps = p.down_bps; p });
+    let mut rx_frames = PppFrameShaper::new();
+    let mut tx_frames = PppFrameShaper::new();
+    let mut input = [0u8; 2048];
+    let mut lcp_was_up = false;
+    let mut ip_was_up = false;
+
+    tracing::info!(
+        baud_rate,
+        ?profile,
+        "PPP serial data mode started"
+    );
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let pending_from_client = rx_frames.take_ready(now);
+        if !pending_from_client.is_empty() {
+            bridge.feed_serial_bytes(&pending_from_client, now);
+        }
+
+        bridge.poll_network(now);
+        let lcp_is_up = bridge.ppp().is_some_and(|ppp| ppp.is_lcp_up());
+        if lcp_is_up {
+            lcp_was_up = true;
+        }
+        let ip_is_up = bridge.ppp().is_some_and(|ppp| ppp.is_ip_up());
+        if !ip_is_up
+            && !no_ip_warning_logged
+            && session_started.elapsed() >= Duration::from_secs(15)
+        {
+            tracing::warn!(
+                ppp_stats = ?bridge.ppp_stats(),
+                "PPP session has not negotiated an IP address after 15 seconds; set RETROWEB_PPP_DEBUG=1 for LCP/IPCP option traces"
+            );
+            no_ip_warning_logged = true;
+        }
+        if ip_is_up && !ip_was_up {
+            let address = bridge.ppp().and_then(|ppp| ppp.assigned_guest_ip());
+            tracing::info!(?address, "PPP LCP/IPCP negotiated; forwarding IPv4 packets");
+            ip_was_up = true;
+        }
+
+        if bridge.has_tx_bytes() {
+            let bytes = bridge.take_tx_bytes();
+            tx_frames.push_bytes(
+                &bytes,
+                Instant::now(),
+                down_profile,
+                simulate,
+                browservice_port, false,
+            );
+        }
+        let pending_to_client = tx_frames.take_ready(Instant::now());
+        if !pending_to_client.is_empty() {
+            port.write_all(&pending_to_client)?;
+            port.flush()?;
+        }
+
+        let peer_terminated = lcp_was_up
+            && bridge
+                .ppp()
+                .is_some_and(|ppp| ppp.lcp_state() == CpState::Closed);
+        if peer_terminated {
+            let echo_timeout = bridge.ppp().is_some_and(|ppp| ppp.lcp_echo_timed_out());
+            if let Some(stats) = bridge.ppp_stats() {
+                if echo_timeout {
+                    tracing::warn!(
+                        ?stats,
+                        "PPP peer stopped answering LCP echo probes; disconnecting modem session"
+                    );
+                } else {
+                    tracing::info!(?stats, "PPP peer terminated the session");
+                }
+            }
+            write_result(port, b"NO CARRIER")?;
+            return Ok(());
+        }
+
+        match port.read(&mut input) {
+            Ok(0) => {}
+            Ok(n) => {
+                rx_frames.push_bytes(
+                    &input[..n],
+                    Instant::now(),
+                    up_profile,
+                    simulate,
+                    browservice_port, true,
+                );
+            }
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+struct PppFrameShaper {
+    partial: Vec<u8>,
+    queue: LinkQueue,
+}
+impl PppFrameShaper {
+    fn new() -> Self {
+        let seed=SystemTime::now().duration_since(UNIX_EPOCH).map(|d|d.as_nanos() as u64).unwrap_or(0x9e37_79b9_7f4a_7c15) ^ u64::from(std::process::id());
+        Self{partial:Vec::with_capacity(2048),queue:LinkQueue::new(seed)}
+    }
+    fn push_bytes(&mut self,bytes:&[u8],now:Instant,profile:Option<LinkProfile>,shape:bool,browservice_port:Option<u16>,from_guest:bool) {
+        for &byte in bytes {
+            if self.partial.is_empty() { if byte==0x7e {self.partial.push(byte);} continue; }
+            if byte==0x7e {
+                if self.partial.len()==1 {continue;}
+                self.partial.push(byte);
+                let frame=std::mem::replace(&mut self.partial,vec![0x7e]);
+                let data=is_ipv4_ppp_frame(&frame);
+                let bypass = browservice_port.is_some_and(|port| is_viewport_ppp_frame(&frame, port, from_guest));
+                self.queue.push(frame,now,if shape {profile} else {None},data && !bypass);
+            } else if self.partial.len()<8192 {self.partial.push(byte);} else {self.partial.clear();}
+        }
+    }
+    fn take_ready(&mut self,now:Instant)->Vec<u8> {self.queue.take_ready(now)}
+}
+
+fn is_ipv4_ppp_frame(frame: &[u8]) -> bool {
+    if frame.len() < 6 || frame.first() != Some(&0x7e) || frame.last() != Some(&0x7e) {
+        return false;
+    }
+    // Decode only enough asynchronous escapes to inspect the PPP header.
+    let mut header = [0u8; 4];
+    let mut length = 0usize;
+    let mut escaped = false;
+    for &byte in &frame[1..frame.len() - 1] {
+        let decoded = if escaped {
+            escaped = false;
+            byte ^ 0x20
+        } else if byte == 0x7d {
+            escaped = true;
+            continue;
+        } else {
+            byte
+        };
+        header[length] = decoded;
+        length += 1;
+        if length == header.len() {
+            break;
+        }
+    }
+    let body = &header[..length];
+    let offset = if body.starts_with(&[0xff, 0x03]) {
+        2
+    } else {
+        0
+    };
+    if body.get(offset).is_some_and(|byte| byte & 1 == 1) {
+        return u16::from(body[offset]) == PROTO_IPV4;
+    }
+    if body.len() < offset + 2 {
+        return false;
+    }
+    u16::from_be_bytes([body[offset], body[offset + 1]]) == PROTO_IPV4
+}
+
+// Only validated, unfragmented IPv4 TCP packets in the relevant direction are
+// exempt. serial-nat itself rejects fragments. Do not exempt all traffic merely
+// because a guest happens to use the viewport port as its local source port.
+fn is_viewport_ppp_frame(frame: &[u8], port: u16, from_guest: bool) -> bool {
+    if frame.len() < 6 || frame.first() != Some(&0x7e) || frame.last() != Some(&0x7e) { return false; }
+    let mut body = Vec::with_capacity(frame.len());
+    let mut escaped = false;
+    for &b in &frame[1..frame.len()-1] {
+        if escaped { body.push(b ^ 0x20); escaped = false; }
+        else if b == 0x7d { escaped = true; }
+        else { body.push(b); }
+    }
+    if escaped || !serial_nat::ppp::verify_fcs16(&body) { return false; }
+    let mut offset = if body.starts_with(&[0xff, 0x03]) { 2 } else { 0 };
+    let proto = match body.get(offset) {
+        Some(b) if b & 1 == 1 => { offset += 1; u16::from(*b) },
+        Some(_) if body.len() >= offset + 2 => { let p = u16::from_be_bytes([body[offset], body[offset+1]]); offset += 2; p },
+        _ => return false,
+    };
+    if proto != PROTO_IPV4 { return false; }
+    let Ok(ip) = serial_nat::ip::Ipv4Packet::parse(&body[offset..]) else { return false; };
+    if ip.protocol != serial_nat::ip::PROTO_TCP || ip.payload.len() < 20 { return false; }
+    let i = if from_guest { 2 } else { 0 };
+    u16::from_be_bytes([ip.payload[i], ip.payload[i+1]]) == port
+}
+
+pub(crate) fn find_program_route<'a>(
+    routes: &'a [DialProgramRoute],
+    dial: &str,
+) -> Option<&'a DialProgramRoute> {
+    // Built-in PPP dial numbers must never be shadowed by a custom route.
+    if matches!(dial.trim(), "1" | "2" | "3" | "4") {
+        return None;
+    }
+    routes
+        .iter()
+        .find(|route| route.dial_number.trim() == dial.trim() && !route.command.trim().is_empty())
+}
+
+fn build_child(command: &str, dial_number: &str) -> Command {
+    let mut child = if host_os_label().to_ascii_lowercase().contains("windows") {
+        let mut command_line = Command::new("cmd.exe");
+        command_line.arg("/D").arg("/S").arg("/C").arg(command);
+        command_line
+    } else {
+        let mut command_line = Command::new("/bin/sh");
+        command_line.arg("-c").arg(command);
+        command_line
+    };
+    child
+        .env("RETROWEB_DIAL_NUMBER", dial_number)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    child
+}
+
+pub(crate) fn run_console_dial(port: &mut dyn ModemPort, route: &DialProgramRoute, baud: u32, stop: &AtomicBool) -> anyhow::Result<()> {
+    #[cfg(all(feature = "ape", target_os = "linux"))]
+    if crate::ape_net::is_windows_host() {
+        return crate::modem_windows_console::run(port, &route.command, &route.dial_number, baud, stop);
+    }
+    #[cfg(unix)]
+    { crate::modem_unix_console::run(port, &route.command, &route.dial_number, baud, stop) }
+    #[cfg(not(unix))]
+    { let _ = (port, route, baud, stop); anyhow::bail!("Console mode is unavailable on this platform") }
+}
+
+pub(crate) fn run_program_dial(
+    port: &mut dyn ModemPort,
+    route: &DialProgramRoute,
+    _baud_rate: u32,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    let mut child: Child = build_child(&route.command, &route.dial_number).spawn()?;
+    let mut child_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("child stdin unavailable"))?;
+    let mut child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("child stdout unavailable"))?;
+    let mut port_writer = port.try_clone_modem_port()?;
+    let connect = port.connect_reply();
+    port.write_all(connect.as_bytes())?;
+    port.flush()?;
+
+    let output_thread = thread::Builder::new()
+        .name("retroweb-dial-program-output".into())
+        .spawn(move || -> std::io::Result<()> {
+            let mut bytes = [0u8; 1024];
+            loop {
+                match child_stdout.read(&mut bytes) {
+                    Ok(0) => return Ok(()),
+                    Ok(n) => port_writer.write_all(&bytes[..n])?,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+        })?;
+
+    let mut to_child = [0u8; 1024];
+    let mut serial_error = None;
+    let mut stopped = false;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            stopped = true;
+            break;
+        }
+        match port.read(&mut to_child) {
+            Ok(0) => {}
+            Ok(n) => {
+                if let Err(err) = child_stdin.write_all(&to_child[..n]) {
+                    serial_error = Some(err);
+                    break;
+                }
+                let _ = child_stdin.flush();
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                serial_error = Some(err);
+                break;
+            }
+        }
+        if child.try_wait()?.is_some() {
+            break;
+        }
+    }
+    drop(child_stdin);
+    if serial_error.is_some() || stopped {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let output_result = output_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("child output thread panicked"))?;
+    if let Err(err) = output_result {
+        tracing::debug!(%err, "dial program output ended");
+    }
+    if let Some(err) = serial_error {
+        return Err(err.into());
+    }
+    if stopped {
+        return Ok(());
+    }
+    port.write_all(b"\r\nNO CARRIER\r\n")?;
+    Ok(())
+}
+
+fn write_result(port: &mut dyn ModemPort, text: &[u8]) -> io::Result<()> {
+    port.write_all(b"\r\n")?;
+    port.write_all(text)?;
+    port.write_all(b"\r\n")?;
+    port.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        find_program_route, is_ipv4_ppp_frame, run_program_dial, Bridge, BridgeConfig, LinkMode,
+        PppFrameShaper, SerialPortAdapter,
+    };
+    use crate::config::DialProgramRoute;
+
+    #[test]
+    fn ppp_service_emits_connect_and_finishes_lcp_ipcp_handshake() {
+        use crate::modem_runtime::{run_ppp_service, ModemPort};
+        use serial_nat::ppp::{PppConfig, PppSession};
+        use std::collections::VecDeque;
+        use std::io::{self, Read, Write};
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct ChannelPort {
+            incoming: Receiver<Vec<u8>>,
+            outgoing: Sender<Vec<u8>>,
+            pending: VecDeque<u8>,
+        }
+        impl Read for ChannelPort {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if self.pending.is_empty() {
+                    match self.incoming.recv_timeout(Duration::from_millis(20)) {
+                        Ok(bytes) => self.pending.extend(bytes),
+                        Err(RecvTimeoutError::Timeout) => {
+                            return Err(io::Error::from(io::ErrorKind::TimedOut));
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return Ok(0),
+                    }
+                }
+                let count = buffer.len().min(self.pending.len());
+                for slot in &mut buffer[..count] {
+                    *slot = self.pending.pop_front().unwrap();
+                }
+                Ok(count)
+            }
+        }
+        impl Write for ChannelPort {
+            fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+                self.outgoing
+                    .send(buffer.to_vec())
+                    .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+                Ok(buffer.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl ModemPort for ChannelPort {
+            fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+        }
+
+        let (peer_to_service_tx, peer_to_service_rx) = mpsc::channel();
+        let (service_to_peer_tx, service_to_peer_rx) = mpsc::channel();
+        let mut service_port = ChannelPort {
+            incoming: peer_to_service_rx,
+            outgoing: service_to_peer_tx,
+            pending: VecDeque::new(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            run_ppp_service(
+                &mut service_port,
+                115_200,
+                None,
+                Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080)),
+                false,
+                None,
+                false,
+                None,
+                &worker_stop,
+            )
+        });
+
+        let mut client = PppSession::new(PppConfig {
+            guest_ip: Ipv4Addr::new(10, 3, 3, 1),
+            gateway_ip: Ipv4Addr::new(10, 3, 3, 7),
+            dns_ip: Ipv4Addr::new(10, 3, 3, 7),
+            ..PppConfig::default()
+        });
+        let mut client_tx = Vec::new();
+        let mut output = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !client.is_ip_up() && Instant::now() < deadline {
+            let now = Instant::now();
+            client.poll(now, &mut client_tx);
+            if !client_tx.is_empty() {
+                peer_to_service_tx
+                    .send(std::mem::take(&mut client_tx))
+                    .expect("send client PPP frames");
+            }
+            match service_to_peer_rx.recv_timeout(Duration::from_millis(30)) {
+                Ok(bytes) => {
+                    output.extend_from_slice(&bytes);
+                    client.feed_bytes(&bytes, now, &mut client_tx);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => panic!("PPP service stopped unexpectedly"),
+            }
+        }
+        assert!(
+            output
+                .windows(b"CONNECT\r\n".len())
+                .any(|window| window == b"CONNECT\r\n"),
+            "missing CONNECT speed result in {output:?}"
+        );
+        assert!(client.is_ip_up(), "client did not finish PPP negotiation");
+        stop.store(true, Ordering::Release);
+        worker
+            .join()
+            .expect("PPP service thread panicked")
+            .expect("PPP service failed");
+    }
+
+    #[test]
+    fn ppp_bridge_negotiates_lcp_and_ipcp_with_a_peer() {
+        use serial_nat::ppp::{PppConfig, PppSession};
+        use std::net::Ipv4Addr;
+        use std::time::Instant;
+
+        let mut server_config = BridgeConfig::default();
+        server_config.link_mode = LinkMode::Ppp;
+        let mut bridge = Bridge::new(server_config).expect("PPP bridge creation");
+        let mut client = PppSession::new(PppConfig {
+            guest_ip: Ipv4Addr::new(10, 3, 3, 1),
+            gateway_ip: Ipv4Addr::new(10, 3, 3, 7),
+            dns_ip: Ipv4Addr::new(10, 3, 3, 7),
+            ..PppConfig::default()
+        });
+        let now = Instant::now();
+        let mut client_tx = Vec::new();
+
+        for _ in 0..16 {
+            client.poll(now, &mut client_tx);
+            if !client_tx.is_empty() {
+                bridge.feed_serial_bytes(&client_tx, now);
+                client_tx.clear();
+            }
+            bridge.poll_network(now);
+            let server_tx = bridge.take_tx_bytes();
+            if !server_tx.is_empty() {
+                client.feed_bytes(&server_tx, now, &mut client_tx);
+            }
+            if client.is_ip_up() && bridge.ppp().is_some_and(|ppp| ppp.is_ip_up()) {
+                break;
+            }
+        }
+
+        assert!(client.is_ip_up(), "peer failed to finish LCP/IPCP");
+        assert!(
+            bridge.ppp().unwrap().is_ip_up(),
+            "server failed to finish LCP/IPCP"
+        );
+        assert_eq!(
+            bridge.ppp().unwrap().assigned_guest_ip(),
+            Some(Ipv4Addr::new(10, 3, 3, 7))
+        );
+
+        // Exercise an IPv4/UDP request and reply across the negotiated PPP link
+        // using a loopback UDP echo server; this proves packet forwarding rather
+        // than only LCP/IPCP negotiation.
+        use serial_nat::ip::{build_ipv4_packet, Ipv4Packet, PROTO_UDP};
+        use serial_nat::udp::{build_udp_packet, UdpDatagram};
+        use std::net::UdpSocket;
+        use std::thread;
+        use std::time::Duration;
+
+        let echo = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind UDP echo endpoint");
+        echo.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("configure UDP echo timeout");
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_thread = thread::spawn(move || {
+            let mut buf = [0u8; 32];
+            let (len, peer) = echo
+                .recv_from(&mut buf)
+                .expect("receive forwarded PPP UDP packet");
+            assert_eq!(&buf[..len], b"PPP-IP");
+            echo.send_to(b"PPP-OK", peer)
+                .expect("send UDP echo response");
+        });
+        let guest_ip = bridge.ppp().unwrap().assigned_guest_ip().unwrap();
+        let udp = build_udp_packet(
+            guest_ip,
+            Ipv4Addr::LOCALHOST,
+            40123,
+            echo_addr.port(),
+            b"PPP-IP",
+        );
+        let ip = build_ipv4_packet(guest_ip, Ipv4Addr::LOCALHOST, PROTO_UDP, 7, 64, &udp);
+        let mut guest_wire = Vec::new();
+        assert!(client.encode_ipv4_into(&ip, &mut guest_wire));
+        bridge.feed_serial_bytes(&guest_wire, Instant::now());
+
+        let mut echoed = false;
+        for _ in 0..100 {
+            bridge.poll_network(Instant::now());
+            let wire = bridge.take_tx_bytes();
+            if !wire.is_empty() {
+                let packets = client.feed_bytes(&wire, Instant::now(), &mut client_tx);
+                for packet in packets {
+                    if let Ok(packet) = Ipv4Packet::parse(&packet) {
+                        if packet.protocol == PROTO_UDP {
+                            if let Some(datagram) =
+                                UdpDatagram::parse(packet.src, packet.dst, packet.payload)
+                            {
+                                echoed = datagram.payload == b"PPP-OK";
+                            }
+                        }
+                    }
+                }
+            }
+            if echoed {
+                break;
+            }
+            super::modem_pause(Duration::from_millis(5));
+        }
+        echo_thread.join().expect("UDP echo server panicked");
+        assert!(
+            echoed,
+            "UDP response did not return through PPP to the guest"
+        );
+    }
+
+    #[test]
+    fn ppp_shaper_delays_ipv4_and_bypasses_control_frames() {
+        use serial_nat::ppp::{encode_frame, EncodeOptions, PROTO_IPV4, PROTO_LCP};
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let ipv4 = encode_frame(PROTO_IPV4, &[0x45, 0, 0, 20], EncodeOptions::default());
+        let lcp = encode_frame(PROTO_LCP, &[1, 1, 0, 4], EncodeOptions::default());
+        assert!(is_ipv4_ppp_frame(&ipv4));
+        assert!(!is_ipv4_ppp_frame(&lcp));
+
+        let mut shaper = PppFrameShaper::new();
+        shaper.push_bytes(&ipv4, now, crate::modem_link::LinkProfile::for_modem(crate::throttle::ModemProfile::V90_56k), true, None, true);
+        shaper.push_bytes(&lcp, now, crate::modem_link::LinkProfile::for_modem(crate::throttle::ModemProfile::V90_56k), true, None, true);
+        assert_eq!(shaper.take_ready(now), lcp, "LCP control frames bypass shaping");
+        assert_eq!(shaper.take_ready(now + Duration::from_secs(2)), ipv4, "IPv4 is delayed but delivered");
+    }
+
+    #[test]
+    fn viewport_frames_bypass_shaping_in_both_directions_without_overtaking_each_other() {
+        use serial_nat::ppp::{encode_frame, EncodeOptions, PROTO_IPV4};
+        use serial_nat::ip::{build_ipv4_packet, PROTO_TCP, PROTO_UDP};
+        use serial_nat::tcp::{build_tcp_segment, TcpBuildArgs, FLAG_ACK};
+        use std::time::{Duration, Instant};
+        let a = std::net::Ipv4Addr::new(10,3,3,7); let b = std::net::Ipv4Addr::new(198,18,0,1);
+        let make = |src, dst, source, dest, opts| {
+            let tcp=build_tcp_segment(TcpBuildArgs{src_ip:src,dst_ip:dst,src_port:source,dst_port:dest,seq:0,ack:0,flags:FLAG_ACK,window:4096,mss:None,payload:b"test"});
+            encode_frame(PROTO_IPV4,&build_ipv4_packet(src,dst,PROTO_TCP,7,64,&tcp),opts)
+        };
+        let opts=EncodeOptions{acfc:true,pfc:true,..EncodeOptions::default()};
+        let up=make(a,b,12345,88,opts); let down=make(b,a,88,12345,EncodeOptions::default());
+        let other=make(a,b,88,80,opts);
+        assert!(super::is_viewport_ppp_frame(&up,88,true));
+        assert!(!super::is_viewport_ppp_frame(&up,88,false));
+        assert!(super::is_viewport_ppp_frame(&down,88,false));
+        assert!(!super::is_viewport_ppp_frame(&other,88,true));
+        assert!(!super::is_viewport_ppp_frame(&up,89,true));
+        let udp=encode_frame(PROTO_IPV4,&build_ipv4_packet(a,b,PROTO_UDP,4,64,&[0;24]),opts);
+        assert!(!super::is_viewport_ppp_frame(&udp,88,true));
+        assert!(!super::is_viewport_ppp_frame(&up[..up.len()-2],88,true));
+        let p=crate::modem_link::LinkProfile::for_modem(crate::throttle::ModemProfile::Bell9600);
+        let now=Instant::now();let mut q=PppFrameShaper::new();
+        q.push_bytes(&other,now,p,true,Some(88),true);
+        q.push_bytes(&up[..5],now,p,true,Some(88),true);
+        q.push_bytes(&up[5..],now,p,true,Some(88),true);
+        q.push_bytes(&up,now,p,true,Some(88),true);
+        assert_eq!(q.take_ready(now),[up.clone(),up.clone()].concat());
+        assert_eq!(q.take_ready(now+Duration::from_secs(3)),other);
+        let mut q=PppFrameShaper::new();q.push_bytes(&down,now,p,true,Some(88),false);
+        assert_eq!(q.take_ready(now),down);
+        let mut q=PppFrameShaper::new();q.push_bytes(&up,now,p,true,None,true);
+        assert!(q.take_ready(now).is_empty());
+        assert_eq!(q.take_ready(now+Duration::from_secs(3)),up);
+    }
+
+    #[test]
+    fn ppp_dial_numbers_cannot_be_shadowed_by_custom_programs() {
+        let routes = vec![
+            DialProgramRoute {
+                dial_number: "1".into(),
+                command: "should-not-run".into(),
+                ..Default::default()
+            },
+            DialProgramRoute {
+                dial_number: "2".into(),
+                command: "should-not-run".into(),
+                ..Default::default()
+            },
+            DialProgramRoute {
+                dial_number: "3".into(),
+                command: "should-not-run".into(),
+                ..Default::default()
+            },
+            DialProgramRoute {
+                dial_number: "4".into(),
+                command: "should-not-run".into(),
+                ..Default::default()
+            },
+            DialProgramRoute {
+                dial_number: "555".into(),
+                command: "custom-tool".into(),
+                ..Default::default()
+            },
+        ];
+        assert!(find_program_route(&routes, "1").is_none());
+        assert!(find_program_route(&routes, "2").is_none());
+        assert!(find_program_route(&routes, "3").is_none());
+        assert!(find_program_route(&routes, "4").is_none());
+        assert_eq!(
+            find_program_route(&routes, "555").unwrap().command,
+            "custom-tool"
+        );
+    }
+
+    #[test]
+    fn empty_custom_commands_are_not_executable_routes() {
+        let routes = vec![DialProgramRoute {
+            dial_number: "42".into(),
+            command: "  ".into(),
+            ..Default::default()
+        }];
+        assert!(find_program_route(&routes, "42").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_program_bridges_bytes_over_a_pty() {
+        use std::ffi::CStr;
+        use std::fs::File;
+        use std::io::{Read, Write};
+        use std::os::fd::FromRawFd;
+        use std::time::{Duration, Instant};
+
+        let (mut master_fd, mut slave_fd) = (-1, -1);
+        // SAFETY: openpty initializes both descriptors; the name buffers are not requested.
+        let open_result = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(open_result, 0, "openpty failed");
+
+        let mut name = [0i8; 256];
+        // SAFETY: slave_fd is a valid descriptor and name is writable with the stated capacity.
+        let name_result = unsafe { libc::ttyname_r(slave_fd, name.as_mut_ptr(), name.len()) };
+        assert_eq!(name_result, 0, "ttyname_r failed");
+        // SAFETY: ttyname_r wrote a nul-terminated string into name on success.
+        let slave_name = unsafe { CStr::from_ptr(name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: close the original slave descriptor; serialport will reopen it by name.
+        unsafe { libc::close(slave_fd) };
+
+        // SAFETY: ownership of the open master descriptor transfers to File.
+        let mut master = unsafe { File::from_raw_fd(master_fd) };
+        let port = serialport::new(&slave_name, 57_600)
+            .timeout(Duration::from_millis(20))
+            .open()
+            .expect("open PTY serial endpoint");
+        let route = DialProgramRoute {
+            dial_number: "4242".into(),
+            command: "dd bs=1 count=4 2>/dev/null | tr '[:lower:]' '[:upper:]'".into(),
+            ..Default::default()
+        };
+        let mut port = SerialPortAdapter(port);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let worker = std::thread::spawn(move || run_program_dial(&mut port, &route, 57_600, &stop));
+
+        fn read_until(file: &mut File, needle: &[u8], timeout: Duration) -> Vec<u8> {
+            let deadline = Instant::now() + timeout;
+            let mut output = Vec::new();
+            let mut chunk = [0u8; 256];
+            while Instant::now() < deadline {
+                let mut descriptor = libc::pollfd {
+                    fd: std::os::fd::AsRawFd::as_raw_fd(file),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: descriptor points to one initialized pollfd.
+                let ready = unsafe { libc::poll(&mut descriptor, 1, 100) };
+                if ready > 0 {
+                    if let Ok(n) = file.read(&mut chunk) {
+                        output.extend_from_slice(&chunk[..n]);
+                        if output.windows(needle.len()).any(|window| window == needle) {
+                            return output;
+                        }
+                    }
+                }
+            }
+            panic!("timed out waiting for {:?}; received {:?}", needle, output);
+        }
+
+        let greeting = read_until(&mut master, b"CONNECT\r\n", Duration::from_secs(3));
+        assert!(greeting.windows(7).any(|window| window == b"CONNECT"));
+        master.write_all(b"test").expect("write serial input");
+        let result = read_until(&mut master, b"NO CARRIER", Duration::from_secs(3));
+        assert!(
+            result.windows(4).any(|window| window == b"TEST"),
+            "{result:?}"
+        );
+        worker
+            .join()
+            .expect("bridge worker panicked")
+            .expect("bridge returned error");
+    }
+}

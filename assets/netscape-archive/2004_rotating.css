@@ -1,0 +1,49 @@
+.main {
+     position:absolute;
+     left:123px; 
+     top:174px; 
+     width:205px; 
+     height:145px; 
+     visibility:hidden;
+     border:1px;
+}
+.mainother {
+     position:absolute; 
+     left:123px; 
+     top:174px; 
+     width:205px; 
+     height:145px; 
+     visibility:hidden;
+     border:1px;
+}
+.controls {
+     position:absolute;
+     width:55px;
+     height:13px;
+     top:305px;
+     left:275px;
+}
+.controls A {
+     color:black;
+     text-decoration:underline;
+}
+.number {
+     font-size:7pt;
+     font-family: Arial, sans-serif;
+     color:black;
+     padding-left:2px;
+     padding-right:2px;
+     display:inline;
+}
+/*
+playback timings (ms):
+  captures_list: 0.469
+  exclusion.robots: 0.046
+  exclusion.robots.policy: 0.037
+  esindex: 0.008
+  cdx.remote: 91.72
+  LoadShardBlock: 227.466 (3)
+  PetaboxLoader3.datanode: 170.459 (4)
+  Locations.resolve: 255.11 (2)
+  load_resource: 223.941
+*/

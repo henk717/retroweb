@@ -1,0 +1,49 @@
+A		{ text-decoration:none; }
+A:hover		{ text-decoration:underline; }
+TD		{font-family:arial,sans-serif; font-size: 11px;}
+
+.Anorm		{font-size: 11px; font-family: arial, sans-serif;}
+.Anormb		{font-size: 11px; font-family: arial, sans-serif;font-weight: bold;}
+
+.Asmall		{font-family: arial, sans-serif;font-size: 10px;}
+.Asmallgray	{font-family: arial, sans-serif; font-size: 10px; color: 999999;}
+
+.Atitleb		{font-size: 18px; font-family: arial, sans-serif;font-weight: bold; line-height: 18px;}
+.Ahdlnb		{font-size: 12px; font-family: arial, sans-serif;font-weight: bold;}
+
+.ffcopy 		{ font-size: 12px; font-family: arial, sans-serif;line-height:16px;}
+
+.header		{font-weight: bold; font-size: 11px; font-family: arial, sans-serif;text-indent: 2px; padding-bottom: 1px;}
+.headerblk	{font-weight: bold; font-size: 11px; font-family: arial, sans-serif;text-indent: 2px; padding-bottom: 1px;}
+
+.bgnr		{background-repeat: no-repeat;}
+
+.padt5		{padding-top: 5px;}
+.pad5005		{padding: 5px 0px 0px 5px;}
+.padl5		{padding-left: 5px;}
+.pad50010	{padding: 5px 0px 0px 10px;}
+.pad55510	{padding: 5px 5px 5px 10px;}
+.padl10		{padding-left: 10px;}
+.padl70		{padding-left: 70px;}
+.pad5		{padding: 5px;}
+
+.listA		{text-indent: -9px; margin-left: 9px; font-family: arial,sans-serif; font-size: 11px; line-height: 16px; color: #014493;}
+.listAblk		{text-indent: -9px; margin-left: 9px; font-family: Arial,sans-serif; font-size: 11px; line-height: 16px; color: #000000;}
+
+.hs		{font-size: 1px; height: 1px;}
+.vs		{font-size: 1px;}
+.vs5		{font-size: 5px; height: 5px;}
+.vs6		{font-size: 6px; height: 6px;}
+.vs2x		{font-size: 15px; height: 15px;}
+.vs1x		{font-size: 20px; height: 20px;}
+
+.top_d2c9ab	{border-top: 1px solid #d2c9ab;}
+
+.topnav		{font-family: arial, sans-serif;font-size: 11px; color: 000000; line-height: 19px; vertical-align: middle;}
+.topnavhighlight	{font-family: arial, sans-serif;font-size: 11px; color: 000000; line-height: 19px; font-weight: bold; vertical-align: middle;}
+
+.subnav		{font-family: arial, sans-serif;font-size: 11px; color: 000000; line-height: 19px; vertical-align: middle;}
+.subnavhighlight	{font-family: arial, sans-serif;font-size: 11px; color: 000000; line-height: 19px; font-weight: bold; vertical-align: middle;}
+
+
+

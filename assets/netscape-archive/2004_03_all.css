@@ -1,0 +1,129 @@
+A { text-decoration:none; }
+
+A:hover {text-decoration: underline; }
+
+form { margin-bottom: 0 ; margin-top: 0 ; }  /* for IE */
+
+.navitem {
+	padding:2px;
+	font-family: Arial, sans-serif;
+	font-size:8pt;
+	font-weight:bold;
+}
+
+.navitem A {
+	color:#595959;
+}
+
+.bl {
+	font: 8pt Verdana, Arial, sans-serif; 
+	color:black;
+	line-height:150%;
+}
+
+.bl A {
+	color:darkblue;
+	font: 8pt Verdana, Arial, sans-serif; 
+}
+
+.blleft {
+	font: 8pt Verdana, Arial, sans-serif; 
+	color:black;
+	line-height:150%;
+}
+
+.blleft A {
+	color:darkblue;
+	font: 8pt Verdana, Arial, sans-serif; 
+}
+
+
+.listhead, .listhead A {
+	font: 9pt Verdana, Arial, sans-serif; 
+	font-weight:bold;
+	color:black;
+}
+
+#promoheader {
+	margin:5px;
+	font: 9pt Verdana, Arial, sans-serif; 
+	color:white;
+	font-weight:bold;
+}
+
+.btext, .btext A{
+	font: 8pt Verdana, Arial, sans-serif; 
+	color:black;
+}
+
+#headline, #headline A {
+	font: 9pt Verdana, Arial, sans-serif; 
+	color:red;
+	font-weight:bold;
+}
+
+#ftext, #ftext A{
+	font: 8pt Verdana, Arial, sans-serif; 
+	color:white;
+}
+
+.dtext, .dtext A {
+	font: 9pt Verdana, Arial, sans-serif; 
+	font-weight:bold;
+	color:white;
+}
+
+.dstext {
+	font: 8pt Verdana, Arial, sans-serif; 
+	color:white;
+}
+
+.stockbox { 
+	font: 8pt Verdana, Arial, sans-serif; 
+}
+
+.temp {
+	font: 19px Arial; font-weight:bold; color:white;
+}
+
+.w240 {
+        width: 240px;
+}
+
+.w147 {
+        width: 147px;
+}
+
+.mrgn5005 {
+        margin: 5px 0px 0px 5px;
+}
+
+.hide {
+        position:absolute;
+        visibility:hidden;
+        left:-500;
+        top:-200;
+        height:1pt;
+        width:1pt;
+}
+
+.A8gray {
+        font: 8pt Arial, sans-serif;
+        color:#AAAAAA;
+}
+
+.dsplyin {
+	display: inline;
+}
+/*
+playback timings (ms):
+  captures_list: 0.864
+  exclusion.robots: 0.13
+  exclusion.robots.policy: 0.054
+  esindex: 0.011
+  cdx.remote: 14.723
+  LoadShardBlock: 661.395 (6)
+  PetaboxLoader3.datanode: 513.23 (7)
+  Locations.resolve: 246.215 (2)
+  load_resource: 208.65
+*/

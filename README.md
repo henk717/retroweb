@@ -1,0 +1,368 @@
+# RetroWeb v0.3 (`bin/retroweb.com`)
+
+**RetroWeb** is a self-hostable 1990s HTTP/FTP forward proxy (`:8080`), **Browservice** live server-side viewport proxy (`:88`), **SMTP / POP3 / IMAP4rev1** mail server + authentic 1998 Webmail suite (**MSN Hotmail**, **AOL NetMail**, **Prodigy Mail**, **MindSpring PostOffice**), classic 1990s startpage emulator, live RSS/Atom/JSON news wire, upstream **ProtoWeb** + **Wayback Machine** hybrid pipeline, and **Dynamic Legacy Website Simulation Framework** — compiled as a **single-file polyglot Cosmopolitan Actually Portable Executable (`bin/retroweb.com`)** powered by [`rust-ape`](https://github.com/starccy/rust-ape).
+
+Drop `bin/retroweb.com` onto **Linux, macOS, or Windows** (`x86_64` & `aarch64`) and run it directly — zero external asset folders required.
+
+---
+
+## Key Capabilities
+
+### 1. Default Windows Proxy Port `:8080` + Configurable Pipeline Order
+RetroWeb listens on **`0.0.0.0:8080`** by default (standard Windows/IE/Netscape LAN proxy port) and executes a hot-configurable resolution pipeline (`pipeline_order` in `config.toml` or Studio):
+1. **`local_cache`** — Locally curated/edited sites (`data/sites/<host>/`).
+2. **`real_protoweb`** — Queries real upstream ProtoWeb (`wayback.protoweb.org:7851`); automatically detects *"Protoweb - Host Not Found"* / *"Page Not Found"* responses and falls through cleanly.
+3. **`archive_org`** — Pulls raw `id_` historical snapshots from the Internet Archive Wayback Machine and caches them to disk. The default target year is selected per request from the browser's Windows User-Agent; unknown clients use `default_era` (1998 by default). Cacheable ProtoWeb responses are stored under `data/cache/protoweb/<domain>/`: eligible requests use the last cached copy if ProtoWeb cannot be reached. A confirmed host-not-restored response instead falls through to Wayback. Session, authenticated, conditional, compressed-variant and range requests are not served from the shared cache; private, no-store, cookie-setting and varying responses are not cached.
+4. **`browservice`** — For modern unarchived sites when the guest browser is suitably capable (IE 4+, Netscape 4+, RetroZilla, Opera, etc.), redirects to virtual proxy port **`:88`** for live interactive Chromium / Edge WebView2 rendering while keeping real URLs in the guest browser's native address bar.
+5. **`raw_live`** — Serves the upstream response unchanged when Browservice is unavailable or the guest browser is not eligible. `live` domain rules such as `en.wikipedia.org` try Browservice first, then use this raw fallback; live-page HTML/CSS/image conversion is disabled.
+
+In Studio > Proxy & Vintage Setup > Domain Routing Rules, choose **raw** for an explicitly native live endpoint. That rule bypasses Browservice and the archive pipeline, preserving request methods, browser headers, cookies and redirects in the normal forward proxy. Explicit year ports, :88, block rules and managed Docker-site overrides retain their precedence; the shared Studio portal does not pass site credentials.
+
+### FTP over the browser proxy
+
+Configure the browser's **FTP proxy** to RetroWeb's HTTP proxy address and port (normally `:8080`). For a plain `ftp://` URL on port 21, RetroWeb first checks `data/ftp/<hostname>/`. If that host folder exists, it is authoritative: a missing file returns 404. Otherwise it tries the enabled ProtoWeb stage, then the original live FTP server. The `noproto.txt` bypass list also applies to FTP. A live FTP directory is listed via passive FTP; downloads are binary-safe and limited to 128 MiB, directory listings to 2 MiB. Four live transfers can run at once. Unsupported or incomplete transfers fail rather than returning truncated files.
+
+The live fallback supports anonymous access and HTTP Basic or FTP-URL username/password for browser-proxied requests. FTP credentials are not forwarded to ProtoWeb or written to request logs. **Plain FTP and HTTP Basic are unencrypted**; use only trusted, isolated networks and do not send valuable passwords. In the shared Studio portal, HTTP Basic is deliberately not reused across FTP destinations. The HTTP gateway is read-only (GET/HEAD): it does not support uploads, FTPS or arbitrary FTP ports. A browser configured to send a non-port-21 FTP URL to this proxy receives an unsupported-port error.
+
+### Transparent FTP on PPP
+
+On routed PPP profiles **1 and 2**, direct FTP connections to port **21** are transparently handled by RetroWeb; a browser FTP proxy is not required. The PPP FTP facade uses the same authoritative local host folder → enabled ProtoWeb → live FTP priority and `noproto.txt` bypass. It supports anonymous and username/password access, directory navigation, binary downloads, passive PASV/EPSV and active PORT data connections, and restart offsets. FTP login is accepted by the facade; a live server's credentials are checked when an item is requested. Listings are reconstructed from directory links, so original FTP file sizes, dates and permissions are not retained. It is a **read-only** compatibility gateway: uploads and other modifying FTP commands are not supported. FTPS on port 990 and nonstandard FTP ports are not intercepted; an explicit TLS upgrade on intercepted port 21 is not supported. Raw PPP profiles **3 and 4** bypass FTP interception, as do LAN connections without an explicitly configured FTP proxy.
+
+Safe anonymous ProtoWeb FTP listings and files up to 16 MiB are cached and can be used when the upstream connection fails. HTTP and FTP requests that advertise gzip can use a cached uncompressed representation when identity encoding is acceptable. Compressed responses, authenticated or session-dependent requests, and other unsafe variants are not shared. The exact URL and browser user agent must already have been cached; this is not a complete offline copy of ProtoWeb.
+
+### ProtoWeb domain bypass list
+
+Place one domain per line in `<data_dir>/noproto.txt` and/or a gzip-compressed `<data_dir>/noproto.txt.gz`. Both lists are merged, deduplicated and indexed once per RetroWeb run. Keep them unchanged while RetroWeb starts: it checks size and modification time during loading, but cannot guarantee an atomic snapshot against same-size changes with preserved timestamps. Matching is case-insensitive and includes subdomains. Single-label entries such as `com` are ignored; dotted suffixes such as `co.uk` are accepted and match all their subdomains. Comments start with `#`.
+
+A matched hostname is logged at INFO once per run; per-request matches remain available at DEBUG. To bound memory, first-match INFO logs stop after 100,000 distinct hostnames (with a warning); matching still works normally.
+
+**Restart RetroWeb after adding, changing, removing, or repairing either list.** If neither file existed at startup, adding one also requires a restart. The background startup load may take time and memory for very large lists; requests that need the index wait until it is ready. If a present file cannot be read or validated (including a damaged gzip), RetroWeb bypasses ProtoWeb for all domains for that run; repair the file and restart. Bypassing ProtoWeb does not block access: the remaining configured routing stages can still handle the request.
+
+### ProtoWeb sessions and Windows Update Restored
+
+The forward proxy forwards ProtoWeb POST bodies and end-to-end request headers including cookies and range requests, and returns session cookies and related response headers. Confirmed ProtoWeb host-not-found responses are remembered in memory per client IP and User-Agent for 30 minutes of inactivity; this approximates a browser session because older proxy clients do not report when a browser closes. An individual page-not-found or a transient connection error does not blacklist the host. Wayback capture selection is followed only within the archive, and redirects to a different historical site are returned to the browser and routed back through Wayback. Session/private/partial responses are not shared through the disk cache. If a POST cannot be completed, it is not automatically replayed against a different source. Windows Update Restored protocol errors are returned rather than replaced by a fallback site. Responses are currently buffered with a 128 MiB limit; incomplete or oversized responses fail instead of being returned as successful truncated downloads.
+
+The Studio portal uses a shared origin and does not forward site cookies or authentication to arbitrary upstream domains. Use the regular browser/system forward-proxy configuration for session-dependent sites and Windows Update. The built-in ActiveX control and scanning/install flow still depend on the guest OS and the update service; HTTP compatibility alone does not establish update-install success.
+
+### Automatic Wayback year and explicit year ports
+
+By default `auto_era = true` selects the Wayback target year from each browser's reported Windows User-Agent: Windows 3.x/95/NT 4 → 1996; Windows 98/Me/2000 → 1999; Windows XP (NT 5.1 and 5.2) → 2004; Windows Vista and later (NT 6+) → 2007. Windows NT 5.2 is ambiguous between XP x64 and Server 2003 and is treated as XP. Other or unrecognizable clients use `default_era` (1998 by default). A User-Agent can be absent, ambiguous, or spoofed; this does not inspect the actual machine. Wayback can return its nearest available snapshot rather than an exact-year capture.
+
+The selected year applies to the Wayback stage, not ProtoWeb; normal pipeline priority and per-domain era rules are unchanged. A virtual `:1996`–`:2026` year port explicitly requests Wayback and takes priority. For explicit year-port pages, ordinary HTML links, frames, forms and CSS asset URLs retain the selected year (including across sites), as do redirects; scripts that construct URLs dynamically may not. Attachment bodies are not rewritten. Existing explicit nonstandard ports are retained.
+
+The Studio Era selector offers Automatic or a fixed year. A saved browser `rw_era` cookie is a portal-specific override; select Automatic there if an old cookie pins the portal to a year. Set `auto_era = false` and set `default_era` for a fixed global fallback on a fresh configuration, or choose a year in Studio. Existing persisted runtime settings take precedence over configuration file values after first run; Studio changes update them.
+
+### HTTPS interception for vintage clients
+RetroWeb terminates browser-side TLS with a locally generated CA and sends intercepted requests through the same routing pipeline as HTTP. Download the public CA at `/__retroweb__/ca.cer`; import it into the vintage client’s Trusted Root store before enabling interception. SSLv3 and 40-bit SSLv3 export compatibility are enabled by default for targeted vintage clients; turn off `https_export40_enabled` to disable the 40-bit path, or turn off `https_sslv3_enabled` to disable all SSLv3. The 40-bit path uses an obsolete OpenSSL 1.0.2u library in the RetroWeb process; SSLv3 and 40-bit encryption are fundamentally insecure. The main proxy listens on `0.0.0.0:8080` by default, so bind and firewall it to an isolated retro-only network. Its private transparent PPP listener is loopback-only, but that does not isolate the main proxy. See IE5 HTTPS diagnostics for test results, configuration precedence, and limits.
+
+#### Period dial-up link simulation
+
+For PPP dial 1, dial 3 and answer mode, choose the **Shaped PPP line** in Proxy & Vintage Setup. The default is a 56k-era V.90 link (approximately 46.4 kbit/s down and 32 kbit/s up). Dial 2 is unshaped with RetroWeb routing; dial 4 is unshaped raw network access (local network and Internet), like dial 3 without simulation. The simulation models a well-connected local ISP using per-direction serialization, small timing variation, occasional corrected-error delays, and queues that can add latency or overflow during heavy traffic. It does not randomly discard 1% of packets on a healthy line. Legacy manual latency and loss settings are ignored; the line profile handles them automatically. Serial port baud is separate from line rate. The HTTP speed selector is an HTTP-response approximation; it does not shape system ping or all traffic. Avoid enabling a second bandwidth limiter in the virtual COM driver.
+
+On routed PPP (dial 1, dial 2, or answer), Browservice is also available without configuring an explicit browser proxy: visit `http://<domain>:88/` (or the configured Browservice port). Direct viewport TCP packets bypass the PPP bandwidth, delay, jitter, retry and data-queue simulation in both directions; other traffic, including DNS, continues to follow the selected profile. If the browser is configured to send all requests through an explicit HTTP proxy, those port-8080 packets remain shaped; use the routed PPP connection directly for the fast lane. Raw dial 3/4 deliberately bypass RetroWeb interception, including the viewport. HTTP response speed emulation is bypassed for Browservice viewport traffic; it continues to apply to ordinary proxy traffic. The physical or virtual serial link, guest CPU, network and server can still limit speed. Changing viewport enablement or port restarts the modem worker and disconnects an active call.
+
+Raw-live caching is bypassed for LAN/local destination addresses, local-name suffixes, domains resolving to LAN addresses, and configured LAN backend IPs. Existing raw-cache entries for those destinations are not served. DNS resolution failures for otherwise public names still allow their offline raw cache; this cannot identify a private hostname whose DNS has become unavailable. The exemption is based on the destination, not the visitor's address.
+
+For 16-bit Internet Explorer 5 on Windows 3.1/3.11, the viewport selects a separate legacy client using `document.all` rather than `document.getElementById`, plus named global callbacks, string-based timers and a same-origin action frame for installations without XMLHTTP. Win3.11 copy/cut still requires a working XMLHTTP ActiveX control; when absent the operation fails without cutting. The Win98 and Windows 2000 non-PPP routes are unchanged. Automated tests emulate absent IE5-era APIs; actual Windows 3.11 behavior still requires testing on the guest. On routed PPP (direct port 88 or the configured Browservice port), IE5 and later use an adaptive viewport: one initial full JPEG is followed by a single dynamically sized region for a small change, or one original full JPEG when the bounding area reaches 40% of the viewport or the region is not substantially smaller. The old regional overlay is covered and replaced, keeping the number of images bounded rather than sending a grid of tiles. Win3.11 uses longer idle and paint intervals and reduces background action polling to 2.5 seconds to reduce pressure on its single-threaded browser; input wakes the client earlier. Input cancels an obsolete in-flight update on a best-effort basis, and only updates confirmed visible are committed to the baseline. Regions are JPEG-encoded at quality 82 from the existing decoded screenshot, so re-encoding can introduce some additional artifacts; full updates use the original screenshot JPEG. A missing baseline falls back to full frames. This favors bandwidth and responsiveness over animation smoothness. LAN, the web portal and a browser explicitly proxying via the ordinary port 8080 listener keep their prior behavior. Actual performance and old-browser compatibility require testing on the guest.
+
+See dial-up model and historical evidence for the profile assumptions, research, and important limits, including the existing serial NAT's locally synthesized ICMP responses.
+
+#### Modem CONNECT speed
+
+The configured modem baud rate is the RetroWeb-side serial port setting; it is not necessarily the client-side rate. On Windows with a com0com-compatible driver that reports the paired-port speed, RetroWeb queries it when a call starts and reports `CONNECT <speed>`. The query does not add status bytes to the input stream. Unsupported drivers and platforms return plain `CONNECT` rather than inventing a speed. `ATO` repeats the speed reported for the current call. A VM, DOS emulator, or serial bridge may use a fixed host-side rate instead of forwarding the guest application's rate; in that case the paired-port reading is the bridge's setting, not a negotiated phone-line speed. The CONNECT number is informational, not a measured throughput or a speed limiter. Some vintage dialers may need a modem definition that accepts plain `CONNECT` when the peer speed is unavailable.
+
+#### Server-side modem dialing sound
+
+The virtual serial modem plays the supplied 18.6-second recording on the
+RetroWeb **server**, then sends `CONNECT` and starts the PPP or custom dial
+session. It does not play in the browser or on the vintage client. The WebUI's
+Virtual Hayes Modem section has a default-on **Play dial-up sound on server**
+checkbox; turn it off for immediate connections. Changes apply without dropping
+an existing data session. For a fresh installation, the same default can be set
+with `modem_dial_sound_enabled = false` in `config.toml`; saved WebUI runtime
+settings take precedence once present (older saved settings default to on).
+
+On Windows the APE uses the host's WinMM audio device. On macOS it uses
+`afplay`; on Linux/BSD it tries `pw-play`, `paplay`, `aplay`, or `aucat`.
+The server/container needs an accessible audio device and the corresponding
+player. If audio cannot be played, the modem logs a warning and connects without
+waiting for a nonexistent sound; no client-side audio is required. Disabling the
+sound or stopping the modem while it plays interrupts playback.
+
+#### Classic serial BBS
+
+Dial **5** or the fictional number **+1 (202) 555-0144** on the RetroWeb virtual modem to enter the BBS instead of PPP. These numbers are reserved for the BBS even if a custom route uses them. Callers must log in or sign up; old public handles are not automatically accounts. Password hashes are stored in `data/bbs/accounts.json`, but the serial link itself is unencrypted. Messages and caller names remain public.
+
+The BBS has CP437 ANSI screens, automatic RIPscrip detection and clickable controls, opt-in ANSI Music, bulletins, doors, XMODEM downloads, review-queued uploads and an operator-installed ANSI/ASCII/XBin gallery. Art packs can be copied as folders or ZIPs; none are downloaded automatically. See the BBS setup notes below.
+
+**DOS doors:** The portable build includes a separate DOS emulator and installs RetroWeb Action Arcade automatically; choose `D` in the BBS. Copy `data/bbs-doors/_example-door/` to install your own games. See DOS door setup and limitations. Back up game saves before testing; DOS guests are not a security sandbox.
+
+#### Windows XP: HTTPS over PPP without a browser proxy
+
+Dial profile **1** (shaped) or **2** (unshaped); profile **3** is raw networking and deliberately bypasses RetroWeb interception. Leave the dial-up connection's IE proxy unchecked. Ensure `https_interception_enabled = true`, connect, then visit `http://10.3.3.1/__retroweb__/ca` and download the CA. In IE: Tools → Internet Options → Content → Certificates → Trusted Root Certification Authorities → Import; select the certificate and confirm its fingerprint with the RetroWeb host. Restart IE. Try `https://www.example.com/` and check the RetroWeb log for an HTTPS MITM TLS established message. Check the XP clock and enable TLS 1.0 in Internet Options → Advanced if necessary. This does not require SSLv3; disable `https_sslv3_enabled` when only TLS 1.0 is needed.
+
+For clients such as IE on XP that do not send TLS SNI, intercepted PPP DNS A queries receive a session-local address in **198.18.0.0/15** so RetroWeb knows the requested name before the TLS handshake, including for hostnames sharing an upstream address. Other TCP/UDP ports use the first upstream IPv4 address when available; unresolved names still work for intercepted web traffic but cannot be forwarded to arbitrary services. This affects all A lookups on intercepted profiles, not just HTTPS. DNSSEC validation and applications needing the original A records or multiple addresses are not supported on these profiles; use profile 3 to bypass rewriting and interception (DNS port 53 is still forwarded to the configured upstream resolver). TCP DNS, externally cached DNS, and hosts-file entries cannot supply this name mapping: SNI-capable clients can still use SNI, but non-SNI clients need a fresh UDP A lookup via PPP DNS. Synthetic addresses are session-local and their DNS replies use a zero-second TTL to discourage clients from caching them across reconnects. After upgrading from a build with longer TTLs, run `ipconfig /flushdns` once on XP and restart Messenger and the browser to clear old cached entries. Some applications may still cache independently or ignore the TTL; flush DNS and restart them if stale addresses persist. HTTPS interception covers destination port 443; disabling interception rejects captured port 443 instead of tunneling it. Profile 3 bypasses that capture, but XP's old TLS typically cannot connect directly to modern HTTPS servers.
+
+The CA permits RetroWeb to impersonate sites to that client, and client-facing TLS 1.0/SSLv3 and legacy ciphers are insecure. Use a trusted, isolated retro network and protect the CA private key. This setup modernizes the upstream connection; it does not make XP or its browser safe for sensitive accounts or general Internet use.
+
+### 2. Built-In SMTP / POP3 / IMAP4rev1 Servers + Authentic 1998 Webmail & Signup
+Register a free retro e-mail address directly in the browser and use it **both** in authentic 1998 webmail UIs (with embedded archived 1998 GIF graphics) **and** in real vintage desktop mail clients (**Outlook Express**, **Eudora**, **Netscape Messenger**, **Claris Emailer**):
+- **MSN Hotmail (`@hotmail.com`)**: `http://www.hotmail.com/` & `http://lc2.law5.hotmail.passport.com/cgi-bin/login`
+- **America Online — AOL NetMail (`@aol.com`)**: `http://www.aol.com/netmail` & `http://netmail.aol.com/` (*"You've Got Mail!"*)
+- **Prodigy Internet Personal Mail (`@prodigy.net`)**: `http://www.prodigy.com/mail` & `http://mail.prodigy.net/`
+- **MindSpring PostOffice (`@mindspring.com`)**: `http://www.mindspring.com/mail` & `http://mail.mindspring.com/`
+- **Live Mail Ports**:
+  - **SMTP**: `0.0.0.0:2525` (plus `:25` when permitted) — `HELO`/`EHLO`, `AUTH PLAIN`/`LOGIN`, cross-provider local delivery, and `echo@hotmail.com` / `echo@aol.com` / `echo@prodigy.net` auto-responder bots.
+  - **POP3**: `0.0.0.0:1110` (plus `:110` when permitted) — `USER`/`PASS`, `STAT`, `LIST`, `UIDL`, `RETR`, `TOP`, `DELE`.
+  - **IMAP4rev1**: `0.0.0.0:1143` (plus `:143` when permitted) — `LOGIN`, `LIST`, `SELECT`, `FETCH`/`UID FETCH`, `STORE`, `APPEND`, `EXPUNGE`.
+
+### MSN and e-mail chatbots
+
+In Studio's **Control Panel**, enter a bot e-mail address and its **Chat Completions LLM URL**, then choose **Add / Update Bot**. The default is `http://localhost:5001` on the computer running RetroWeb, not the vintage VM. You can supply a model name if your service requires one. RetroWeb appends `/v1/chat/completions` to a base URL; you can also enter `/v1` or a full chat-completions endpoint. Configure an endpoint that accepts the standard `messages` request and returns `choices[0].message.content`. The endpoint must be reachable from the RetroWeb host; API keys are not supported in this first version.
+
+Register a normal local mail account, add the bot address as an MSN contact, and start a conversation; or send a message to that address from the local account via webmail or SMTP. Replies arrive asynchronously. Mail bots only reply to registered local senders. Existing local account addresses and built-in echo/postmaster addresses cannot be used for bots. Changes are saved in `data/bots.json` under the configured data directory. Brief conversation histories are isolated by sender, bot, and transport, kept only in memory, and cleared on restart. Messenger history is also scoped to the individual switchboard conversation: closing it resets that chat's LLM context, and reopening starts fresh without affecting email or other conversations. A lost connection or session timeout also resets it. Persistent memory is not yet implemented.
+
+Optionally upload a PNG character card in Control Panel when saving a bot, or use **Upload / replace card** on an existing bot. PNG files containing V1/V2 `chara` or V3 `ccv3` metadata are accepted (V3 takes priority when both are present), including PNG/ZIP hybrids with extra data after the PNG image. Uploads are limited to 15 MiB; extra trailing ZIP data is ignored. The character name, description, personality, scenario, example dialogue, greeting as context, character system prompt, and post-history instructions are used; the greeting is not automatically sent. `{{char}}` and `{{user}}` are expanded using the character name and sender address. A card's `{{original}}` is replaced with the transport's default instruction. MSN's format/emoticon instruction is always retained even if a card supplies its own system prompt. Creator notes are not sent to the model. The PNG artwork is not yet used as an MSN display picture.
+
+Embedded character lorebooks scan the current and recent messages (default six messages, maximum 25 available history messages). Enabled entries support constant entries, keyword matching, case sensitivity, selective secondary keys, before/after placement, priority and insertion order, regex keys, and bounded recursive matching. Token budgets are approximated as four characters per token and capped; recursive activation is limited to 16 passes. The active entries are recalculated each turn and expire as the triggering messages leave the scan window. V3 decorators, extra assets, nonbasic V3 macros, alternate-greeting selection and separate/global lorebooks are not supported; V3 imports show a warning. Character images and extensions are not sent to the LLM. A card is stored in `bots.json`; replacing or removing one clears that bot's in-memory conversations.
+
+**Privacy:** message text, temporary conversation history, character descriptions, card instructions and activated lore are sent to the configured service. Use only a trusted endpoint and network; plain HTTP is unencrypted. Protect access to Studio and set an admin token if the network is not trusted. The endpoint is not authenticated by RetroWeb, and the legacy mail/Messenger protocols are not secure for sensitive conversations.
+
+### 3. Proxy-Only Browservice Clone on Virtual Port `:88`
+- Accessible via the forward proxy or directly over routed PPP at `http://<any-domain>:88/` (never exposed as an open LAN port, analogous to ProtoWeb `:1999`).
+- Runtime auto-detection: prefers **Microsoft Edge WebView2** (`msedgewebview2.exe`) on Windows, or falls back to system **Edge / Chrome / Chromium** on Linux/macOS via pure-Rust Chrome DevTools Protocol (CDP) WebSockets — zero embedded CEF bloat.
+- **Native Browser Address Bar Sync**: Clicking links inside the rendered `:88` viewport navigates the retro browser's real address bar (`http://new-host:88/new-path`), with both XHR/Image JS event forwarding and HTML 3.2 `<img ismap>` fallback.
+- **Backend idle cleanup:** Each client window's backend target closes after approximately 30 seconds without client requests or transfer progress. Images and downloads count, including acknowledged bytes over routed PPP; the modern page's own background network activity does not. A completely stalled or disconnected transfer is not kept alive indefinitely. When *all* clients have been inactive for 10 minutes (measured from the last client activity, not the tab closure), the backend process stops. A new launch uses a fresh isolated profile, so browser cookies and sessions are reset. Other open clients prevent the browser-wide shutdown. Windows WebView2 controller cleanup is implemented but should be verified on the actual Windows host; the automated browser test uses Linux Chromium.
+
+### 4. Six Classic Emulated 1990s Startpages + Live RSS News Wire
+- **MSN.com** (`http://www.msn.com/`), **Yahoo!** (`http://www.yahoo.com/`), **Google! Beta** (`http://www.google.com/`), **Prodigy Internet** (`http://www.prodigy.com/`), **AOL.COM** (`http://www.aol.com/`), and **MindSpring** (`http://www.mindspring.com/`, `"Best ISP" -- 1998 PC World` navy & gold layout with authentic 1998 GIFs).
+- Backed by 7 live RSS/Atom/JSON feeds + Open-Meteo Weather Desk + full-text HTML 3.2 article reader.
+
+### 5. Dynamic Legacy Website & CGI Simulation Framework (`src/dynamic_sites.rs`)
+Reusable architecture for rebuilding interactive late-1990s dynamic websites (like `shoutcast.com`, stock tickers, weather CGI scripts, `.pls`/`.m3u` directory generators) backed by cached modern JSON/RSS APIs:
+1. **Rust Trait (`LegacySiteApp`)**: Implement `domains()` + `handle(&DynamicRequestContext)` using `DataFeedCache` and `LegacyResponse::{html, pls_playlist, m3u_playlist}`.
+2. **No-Recompile Manifests (`data/dynamic_sites/<site>/site.toml`)**: Define domains, cached upstream JSON endpoints, and `{{#each ...}}` HTML 3.2 / `.pls` templates on disk.
+3. Visit `http://sim.retroweb.org/` through the proxy to inspect the live reference showcase (including dynamic `.pls` Winamp playlist generation).
+
+### 6. On-Demand Legacy PHP Sites with Docker Compose
+- RetroWeb seeds `data/dockers/_example-php54/` with a PHP 5.4 + Apache + MariaDB starter Compose project. Copy it to `data/dockers/<domain>/`, put the site files in `site/`, and change the example passwords.
+- The domain panel can explicitly assign a discovered Compose project. With Auto selected, a folder whose name matches the requested domain (or its `www.` alias) is used automatically.
+- On the first request, RetroWeb publishes the configured web service on an available **loopback-only host port**, preserves the requested `Host` header, and proxies requests through it. The WebPortal forwards forms/cookies and rewrites relative links and redirects. After 10 idle minutes, RetroWeb runs `docker compose down`; the project's bind-mounted `data/` files are preserved.
+- Projects must contain `compose.yaml` (or `docker-compose.yaml` / `.yml`). Optional `retroweb.toml` selects the Compose service and its container port; defaults are service `web`, port `80`. RetroWeb overrides that service's static host-port mappings, so Compose v2.24.4 or newer is required. Docker Compose must be installed on the RetroWeb host. On Windows, RetroWeb checks `docker.exe` and Docker Desktop's standard install path; set `RETROWEB_DOCKER_CLI` to the full `docker.exe` path if it is installed elsewhere or is missing from RetroWeb's `PATH`.
+- **Security:** Compose projects are administrator-controlled host code and can request privileged Docker access or mount host paths. PHP 5.4 and MariaDB 10.1 are obsolete; use an isolated trusted network, change the sample credentials, and do not expose the stack directly to the Internet.
+
+---
+
+## Quick Start
+
+```bash
+# Build fat multi-arch (x86_64 + aarch64) Cosmopolitan APE -> bin/retroweb.com
+./build-ape.sh --release
+
+# Start proxy (:8080), Studio, Browservice (:88), and SMTP/POP3/IMAP mail servers
+./bin/retroweb.com run -c config.toml
+
+# Inspect status, pipeline order, mail accounts & Browservice backend
+./bin/retroweb.com status
+```
+
+### MSN.com, February 2000 style
+
+The MSN startpage uses a table-based layout inspired by the Internet Archive's
+a February 2000 MSN homepage.
+Headlines and article pages still come from the configured live RSS sources;
+select a category on the left to filter them. Weather remains live when the
+weather service is reachable, and reports unavailable rather than inventing a
+forecast when it is not. Your configured local sites, search and webmail links
+remain available.
+
+When a feed supplies a story image, RetroWeb attempts to download it and convert
+it to a small GIF for older browsers. Some feeds have no images; some image
+servers block requests, redirect them, or supply unsupported formats, so a
+picture is not guaranteed. Image requests are limited to public HTTP(S)
+destinations on standard ports, with no redirects, and are only available for
+IDs belonging to cached feed articles. Existing cached articles without image
+metadata continue to load and acquire image metadata on a subsequent successful
+feed refresh.
+
+**Security:** SSLv3 and 40-bit export cryptography are obsolete and insecure.
+The main proxy listens on all interfaces by default; the old TLS support is
+inside the RetroWeb process and is not an isolation boundary. Restrict access
+to a trusted network, and disable SSLv3/export support when not needed. The
+unknown-host wildcard fallback may not be accepted by all browsers, even when
+the root CA is trusted.
+
+The MSN homepage's sign-in form submits to RetroWeb's existing emulated
+Hotmail account handler (not Microsoft's real Hotmail service). Like the
+original-era HTTP webmail, passwords submitted over HTTP are unencrypted;
+use only a trusted network and do not reuse a real-world password. The date
+in the MSN masthead follows the RetroWeb server's local clock and timezone.
+
+`search.msn.com` is now an MSN-styled emulated search page. It uses RetroWeb's
+local sites, configured RSS headlines and live Wikipedia search, rather than
+claiming to query the discontinued historical MSN Search service. Shopping,
+Money and other historical channel links use searches until dedicated channel
+implementations exist. The period Amazon advertisement is an archived, static
+placeholder, not an active ad. MSN stories have their own MSN-themed reader;
+other portals retain their own existing behavior.
+
+### Windows XP and newer: MSN 2003 homepage
+
+MSN.com chooses its homepage per request from the browser's User-Agent. A
+browser identifying Windows NT 5.1 (XP) or newer receives the February 2003
+MSN layout; Windows 2000, earlier Windows versions, non-Windows systems, and
+unknown or missing User-Agents retain the 2000 layout. Detection depends on
+what the browser reports (compatibility modes or spoofed User-Agents can change
+the result); it does not inspect the RetroWeb host's operating system.
+
+Both variants use the same live RSS, image thumbnails, weather, search backend,
+emulated Hotmail login and proxy/web-portal modes. MSN Search and MSN's article
+reader use corresponding 2000 or 2003 visual layouts based on the same browser
+User-Agent detection as the homepage. The search
+index and shopping channels remain RetroWeb emulations rather than the
+original discontinued services. The 2003 banner advertisements are historical
+static placeholders, not active offers. Dates and weather are current when
+available; no live stock quote is claimed.
+The 2003 header's Hotmail tab opens the emulated Hotmail service directly;
+My MSN personalization is not implemented. The IE6 default start page at
+`www.microsoft.com/isapi/redir.dll` with `ar=msnhome` redirects to the MSN
+homepage; other Microsoft redirector targets are unaffected. Successful Hotmail
+sign-ins redirect to the inbox, with a session cookie and URL token for clients
+that do not accept cookies.
+
+Hotmail chooses its mailbox appearance per request: Windows XP and newer receive
+a recreated MSN Hotmail web mailbox inspired by the supplied screenshot; older
+and compatible older clients receive the Explorer-inspired mailbox using original
+mail.mar graphics. Very old or unrecognized browsers retain the simpler original
+1999 view. Both views use the same local accounts and messages. The
+Explorer COM-dependent original was recreated with ordinary links and forms;
+unsupported features are not simulated.
+
+The XP-and-newer Hotmail recreation uses mail icons converted from the 2003 MSN 9
+Gold disc's native MSN Mail resources. It is not an original copy of the separate
+Hotmail website. Its bulk delete, junk, move and mark-unread controls operate on
+the actual local mailbox; the unread filter uses JavaScript with plain-link
+fallback. Calendar and Contacts are not implemented.
+
+For Explorer-style mail on compatible pre-XP clients, the existing 2001-style
+`mail.mar` header/tabs and compose layout are retained; the read-message icon
+comes from the Gold disc, and the inbox's supported bulk commands follow its
+mail toolbar. This is a compatible HTML reconstruction, not the original native
+MSN 9 client or a pixel-perfect reproduction. The disc's separate Flash tour
+and theme XML were used as references. IE 2/3, Netscape 4 and unrecognized
+clients still receive the simpler fallback. Both views share the same account
+and messages.
+
+
+## BBS setup and operation
+
+```text
+RetroWeb BBS — accounts, uploads and art gallery
+
+INSTALL: Replace retroweb.com while keeping your current data directory and
+configuration. Existing messages, callers, door installations, saves and
+sysop-customized artwork are not discarded. New account records are separate:
+existing public handles are NOT automatically accounts and must sign up.
+
+Connect through RetroWeb's virtual modem and dial 5 (or +1 202 555 0144).
+Use matching 8-N-1 speeds in RetroWeb, the terminal and its dialer. Adjust
+banner_delay_ms in data/bbs/settings.toml if the dialer needs time to close.
+RIPterm may change port speed to match the modem's CONNECT result.
+
+LOGIN: Every caller chooses L to log in or N to sign up. Handles are 3-24
+ASCII letters, digits, spaces, underscores or dashes; handle comparison is
+case-insensitive. Passwords are 6-64 printable ASCII characters and are not
+host-echoed. RIP terminals get clickable controls; keyboard selection works in
+all modes. Account hashes use a random salt and PBKDF2-HMAC-SHA256. Accounts
+are stored in data/bbs/accounts.json; back this file up. There is currently no
+built-in password reset or account administration interface.
+
+SECURITY: The serial link is NOT encrypted. Anyone with access to it or to the
+host, terminal, DOSBox or terminal capture can observe passwords and uploads.
+RIPterm's local echo can also expose a password: disable local echo while
+logging in. Do not reuse sensitive passwords. Restrict access to the data
+directory, keep backups, and treat uploaded files and art as untrusted.
+
+MAIN MENU: R read, P post, D doors, F file vault, A art gallery, N news,
+C callers, V display/sound, I information (keyboard), G goodbye. RIP graphics
+are auto-detected if the terminal answers the query; late complete answers at
+the login choice are also recognized. V permits manual display selection.
+
+RIP THEME: RIP callers see the new RetroWeb desktop by default: click an app
+tile to open its window, and use its buttons (or the letter keys) to navigate.
+Door games, files, and gallery entries are full-width named buttons, with
+Previous, Next, and Close controls; message and bulletin windows are paged.
+The Message Base also has a Compose button. Unmodified DOS doors and ANSI art
+still switch to their native terminal display, and XMODEM still uses the
+terminal's transfer function.
+In RIP mode choose **V / Setup**, then toggle **RIP Classic** on or off.
+The theme is saved separately for each BBS account and restored after login;
+existing accounts default to Desktop until they choose otherwise. The login
+screen appears before the BBS knows which account is calling, so it uses the
+desktop theme. Click the username or password box to edit it; Enter moves to
+the next field and submits the last field. An unregistered username switches
+the form to account creation and adds a password confirmation; check the name
+carefully before creating the account. Some
+RIP terminals reserve Tab for their own button navigation; use Enter or the
+mouse in that case. ANSI and plain-text menus are unchanged. The existing classic
+`data/bbs/art/main.rip` and any sysop edits are preserved; the independently
+editable desktop artwork is seeded once as `data/bbs/art/desktop.rip`.
+
+UPLOADS: In the File Vault choose U, enter a filename and its exact byte size,
+then start an XMODEM CRC SEND in your terminal. XMODEM does not carry the
+original byte length; the supplied length is used to remove block padding.
+Allowed names contain letters, digits, dot, dash or underscore and have at
+most 64 characters; path separators, leading/trailing dots and Windows device
+names are rejected. Maximum file size is 16 MiB; the pending area is limited to
+100 files / 256 MiB. Incomplete/cancelled transfers are removed. Existing names
+are not intentionally overwritten. Uploads go to data/bbs/uploads-pending/ and
+are NOT public. Inspect a file, then manually move it to data/bbs/files/ to
+approve it. Downloads use XMODEM checksum or CRC.
+
+RIPterm XMODEM limitation: in the DOSBox TCP-nullmodem test setup the terminal
+reported Offline and aborted transfers with "Lost carrier during transfer".
+This affects both uploads and downloads, and its cause has not been established.
+The upload receiver and download sender passed separate automated serial
+protocol tests, but successful file transfer with this RIPterm setup is NOT
+verified. On a real or virtual COM link, check the carrier-detect (DCD) signal
+and terminal status if a transfer fails; do not assume the program is fixed by
+changing it.
+
+ART GALLERY: Manually copy downloaded, extracted art-pack directories or ZIP
+files to data/bbs/gallery/. No third-party artwork is bundled or downloaded.
+The gallery scans up to four subdirectory levels, at most 1000 artworks, and
+reads .ANS, .ASC, .NFO, .DIZ, .XB and .XBIN (max 1 MiB per artwork). ZIPs are
+read in place, not extracted. ANSI control sequences are restricted to common
+color and cursor controls; SAUCE and comment trailers are omitted from output.
+Long artwork is displayed in pages. Artwork and terminal capabilities vary;
+accurate reproduction of every art pack is not guaranteed.
+
+XBin is decoded to ANSI/CP437 for ordinary terminals. Custom XBin palettes and
+fonts are approximated using the terminal's standard colors and font; control
+character glyphs cannot be represented faithfully. Bright backgrounds may blink.
+Images wider than 80 columns are displayed as successive vertical panels. The
+viewer warns about these limitations. The terminal needs ANSI/CP437 support.
+RIP graphics are temporarily switched off while viewing art, then restored.
+
+Other files: data/bbs/bulletins.txt, data/bbs/files/, data/bbs/messages.json,
+data/bbs/callers.log, data/bbs/art/ and data/bbs/settings.toml. Initial stock
+art is installed if missing or migrated only if it exactly matches an older
+shipped default; edits are preserved. Existing settings need not be replaced.
+ANSI Music remains opt-in. DOS doors are described in the DOS doors section of the Control Panel.
+The included generated illustration and screen layouts are original to this
+project. The Blocktronics art files used in testing are not redistributed.
+
+ARTWORK UPDATE: The welcome ANSI and main RIP computer illustration are
+original pixel art drawn directly with the EGA palette in a 4:3 composition.
+Their sampling respects text-cell and EGA pixel proportions. An existing
+byte-for-byte stock image is upgraded; customized artwork is preserved.
+
+```
+
+## Phone numbers
+
+In Studio, open **Proxy & Vintage Setup → Phone Numbers** to add, edit, or delete a dial number. Select a Telnet host and optional port (default 23), an interactive console command (Windows 10 1809+ or Linux, ANSI/CP437 terminal, 80x25), or a host program using stdin/stdout pipes. On Windows console mode runs an executable with arguments directly; on Linux it runs a shell command. Commands run with RetroWeb’s user permissions. The Telnet connection is unencrypted. Changes restart the virtual modem and disconnect the current call. Built-in numbers 1–5 and the BBS aliases remain reserved. Existing custom program routes are preserved. While online, pause for at least one second, type `+++` without Enter, and pause another second to enter modem command mode; then use `ATH` or `ATZ` to hang up, or `ATO` to return online. For text/console calls a virtual null-modem can also disconnect when the caller drops DTR if its driver maps that signal to the RetroWeb port’s DSR; unsupported or permanently low DSR is ignored. PPP uses LCP termination/timeout instead because some PPP dialers toggle DTR during setup.
+
+### Searching cached pages
+
+RetroWeb builds a compact, disk-backed search index in the background for eligible cached HTML and local-site pages. Google, MSN and the other startpage search interfaces use it automatically. The Control Panel shows indexing progress and database size. See Cached-page search for coverage, privacy safeguards, storage behavior and limitations.

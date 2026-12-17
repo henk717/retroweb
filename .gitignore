@@ -1,0 +1,38 @@
+/target
+/dist
+/bin
+/ape-overrides
+/rust-toolchain.toml
+/config.toml
+
+# Per-instance state the node creates on first run: caches, the generated HTTPS
+# CA and its key, mail boxes, accounts, sessions and door installs.
+/data/cache/
+/data/https-ca/
+/data/sessions/
+/data/mail/
+/data/users/
+/data/bbs/
+/data/bbs-doors/*/
+!/data/bbs-doors/_example-door/
+/data/*.json
+
+# Scratch left behind when build.rs rebuilds a missing runtime companion: the
+# sidecar object tree, the DOSEMU2 build directory, and the provenance note that
+# describes the host that produced the binary.
+/tools/modem-dsp/build-ape/
+/tools/dosemu/build-ape/
+/target/dosemu-build/
+third_party/dosemu-runtime/REBUILT-BY-THIS-HOST.txt
+third_party/dosemu-runtime/.dosemu-companion-stamp
+
+# Every .com in this repository is a build product. The build script regenerates
+# the ones a feature needs (see tools/*/build-ape.sh and assets/retroweb-action/build.sh),
+# so a clone carries sources only.
+/assets/retroweb-action/ACTION.COM
+/tests/fixtures/MODETEST.COM
+/tests/__pycache__/
+/third_party/dosemu-runtime/dosemu2.com
+/third_party/dosemu-runtime/commands/dosemu/EXITEMU.COM
+/third_party/modem-dsp-runtime/retroweb-modem-dsp.com
+/third_party/libv90modem/x86_64-conda-linux-gnu/

@@ -1,0 +1,107 @@
+//! Standalone regression tests for serial DSR and online guard handling.
+use std::collections::VecDeque;
+use std::io::{self,Read,Write};
+use std::sync::{Arc,Mutex};
+use std::sync::atomic::{AtomicBool,AtomicU32,Ordering};
+use std::time::{Duration,Instant};
+mod modem {
+ #[derive(Debug,Clone)] pub enum ModemAction { Dial { number: String, tone: bool, return_to_command: bool }, Answer, HangUp, ReturnOnline }
+ pub struct CommandReply {pub bytes:Vec<u8>,pub action:Option<ModemAction>}
+ #[derive(Default)] pub struct HayesCommandEngine {line:Vec<u8>}
+ impl HayesCommandEngine { pub fn feed_byte(&mut self,b:u8)->Option<CommandReply>{
+  if b!=b'\r' {self.line.push(b);return None}
+  let line=std::mem::take(&mut self.line);let raw=line.to_ascii_uppercase();
+  // Same letters the real HayesCommandEngine acts on: AT is the prefix, the first
+  // character after it is the command.
+  let cmd: &[u8] = if raw.starts_with(b"AT") { &raw[2..] } else { &raw };
+  let mut action=None;
+  if let Some(rest)=cmd.strip_prefix(b"D") {
+   let parsed=String::from_utf8_lossy(rest).trim().to_string();
+   if !parsed.is_empty() {
+    let return_to_command=parsed.ends_with(';');
+    let dial=parsed.trim_end_matches(';').to_string();
+    let tone=!dial.starts_with('P');
+    let number=dial.trim_start_matches(['T','t','P','p']).chars().filter(|c|!c.is_ascii_whitespace()).collect();
+    action=Some(ModemAction::Dial{number,tone,return_to_command});
+   }
+  } else if cmd.starts_with(b"A") { action=Some(ModemAction::Answer); }
+  else if cmd.starts_with(b"H")||cmd.starts_with(b"Z") { action=Some(ModemAction::HangUp); }
+  else if cmd.starts_with(b"O") { action=Some(ModemAction::ReturnOnline); }
+  Some(CommandReply{bytes:b"\r\nOK\r\n".to_vec(),action})
+ } }
+}
+mod modem_runtime {use std::io::{self,Read,Write}; pub(crate) trait ModemPort:Read+Write+Send {fn try_clone_modem_port(&self)->io::Result<Box<dyn ModemPort>>;fn client_dsr(&mut self)->Option<bool>{None} fn client_baud(&mut self)->Option<u32>{None} fn connect_reply(&mut self)->String {match self.client_baud(){Some(n)=>format!("\r\nCONNECT {n}\r\n"),None=>"\r\nCONNECT\r\n".into()}}}}
+// The implementation logs through tracing; replace only the macro for this standalone test.
+extern crate self as tracing;
+#[macro_export] macro_rules! debug {($($x:tt)*)=>{}}
+#[macro_export] macro_rules! info {($($x:tt)*)=>{}}
+#[path="../src/modem_online.rs"] mod modem_online;
+use modem_runtime::ModemPort;
+#[derive(Clone)] struct Fake {input:Arc<Mutex<VecDeque<u8>>>,output:Arc<Mutex<Vec<u8>>>,dsr:Arc<AtomicBool>,baud:Arc<AtomicU32>}
+impl Fake {fn new(high:bool)->Self{Self{input:Arc::new(Mutex::new(VecDeque::new())),output:Arc::new(Mutex::new(vec![])),dsr:Arc::new(AtomicBool::new(high)),baud:Arc::new(AtomicU32::new(0))}}fn send(&self,b:&[u8]){self.input.lock().unwrap().extend(b);}}
+impl Read for Fake {fn read(&mut self,b:&mut[u8])->io::Result<usize>{let mut q=self.input.lock().unwrap();if q.is_empty(){drop(q);std::thread::sleep(Duration::from_millis(20));return Err(io::Error::new(io::ErrorKind::TimedOut,"idle"))}let n=b.len().min(q.len());for x in &mut b[..n]{*x=q.pop_front().unwrap()}Ok(n)}}
+impl Write for Fake {fn write(&mut self,b:&[u8])->io::Result<usize>{self.output.lock().unwrap().extend_from_slice(b);Ok(b.len())}fn flush(&mut self)->io::Result<()>{Ok(())}}
+impl ModemPort for Fake {fn try_clone_modem_port(&self)->io::Result<Box<dyn ModemPort>>{Ok(Box::new(self.clone()))}fn client_dsr(&mut self)->Option<bool>{Some(self.dsr.load(Ordering::Acquire))} fn client_baud(&mut self)->Option<u32>{match self.baud.load(Ordering::Acquire){0=>None,n=>Some(n)}}}
+#[test] fn falling_dsr_disconnects_but_low_initial_does_not(){
+ let mut port=Fake::new(false);let dsr=port.dsr.clone();let mut engine=modem::HayesCommandEngine::default();let mut online=modem_online::OnlinePort::new(&mut port,&mut engine,9600,true);let mut b=[0;10];
+ for _ in 0..10 {assert_eq!(online.read(&mut b).unwrap_err().kind(),io::ErrorKind::TimedOut)}
+ dsr.store(true,Ordering::Release);assert_eq!(online.read(&mut b).unwrap_err().kind(),io::ErrorKind::TimedOut);dsr.store(false,Ordering::Release);
+ let start=Instant::now();loop {let e=online.read(&mut b).unwrap_err();if e.kind()==io::ErrorKind::ConnectionAborted{break}assert_eq!(e.kind(),io::ErrorKind::TimedOut);assert!(start.elapsed()<Duration::from_secs(2))}
+}
+#[test] fn unguarded_pluses_remain_data(){
+ let mut port=Fake::new(false);port.send(b"x+++hello");let mut engine=modem::HayesCommandEngine::default();let mut online=modem_online::OnlinePort::new(&mut port,&mut engine,9600,true);let mut b=[0;32];let n=online.read(&mut b).unwrap();assert_eq!(&b[..n],b"x+++hello");
+}
+#[test] fn output_pauses_during_command_mode_and_ato_resumes(){
+ let mut port=Fake::new(false);let client=port.clone();let mut engine=modem::HayesCommandEngine::default();let mut online=modem_online::OnlinePort::new(&mut port,&mut engine,9600,true);let mut b=[0;32];
+ std::thread::sleep(Duration::from_millis(1050));client.send(b"+++");assert_eq!(online.read(&mut b).unwrap_err().kind(),io::ErrorKind::TimedOut);
+ let end=Instant::now()+Duration::from_secs(3);while !client.output.lock().unwrap().ends_with(b"OK\r\n"){assert!(Instant::now()<end);let _=online.read(&mut b);}
+ let before=client.output.lock().unwrap().len();let mut writer=online.try_clone_modem_port().unwrap();writer.write_all(b"DEFERRED").unwrap();assert_eq!(client.output.lock().unwrap().len(),before);
+ client.send(b"ATO\r");let _=online.read(&mut b);let output=client.output.lock().unwrap().clone();assert!(output.windows(8).any(|x|x==b"DEFERRED"));assert!(output.windows(7).any(|x|x==b"CONNECT"));
+}
+
+#[test] fn ppp_ignores_falling_dsr_and_keeps_binary_input() {
+ let mut port=Fake::new(true);let client=port.clone();let mut engine=modem::HayesCommandEngine::default();let mut online=modem_online::OnlinePort::new(&mut port,&mut engine,9600,false);let mut b=[0;32];
+ client.dsr.store(false,Ordering::Release);let start=Instant::now();
+ while start.elapsed()<Duration::from_millis(400) {assert_eq!(online.read(&mut b).unwrap_err().kind(),io::ErrorKind::TimedOut);}
+ client.send(b"\x7e\xff\x03\xc0\x21\x01\x01\x00\x04\x7e");let n=online.read(&mut b).unwrap();assert_eq!(&b[..n],b"\x7e\xff\x03\xc0\x21\x01\x01\x00\x04\x7e");
+}
+
+#[test] fn connect_uses_peer_speed_and_ato_keeps_session_speed(){
+ let mut port=Fake::new(false);port.baud.store(57600,Ordering::Release);let client=port.clone();let mut engine=modem::HayesCommandEngine::default();
+ let mut online=modem_online::OnlinePort::new(&mut port,&mut engine,115200,false);
+ assert_eq!(online.connect_reply(),"\r\nCONNECT 57600\r\n");client.baud.store(9600,Ordering::Release);
+ std::thread::sleep(Duration::from_millis(1050));client.send(b"+++");let mut buf=[0;32];let _=online.read(&mut buf);
+ let end=Instant::now()+Duration::from_secs(3);while !client.output.lock().unwrap().ends_with(b"OK\r\n"){assert!(Instant::now()<end);let _=online.read(&mut buf);}
+ client.send(b"ATO\r");let _=online.read(&mut buf);assert!(client.output.lock().unwrap().windows(15).any(|x|x==b"CONNECT 57600\r\n"));
+ drop(online);let mut engine=modem::HayesCommandEngine::default();let mut next=modem_online::OnlinePort::new(&mut port,&mut engine,115200,false);assert_eq!(next.connect_reply(),"\r\nCONNECT 9600\r\n");
+}
+#[test] fn unknown_peer_speed_is_not_claimed(){let mut port=Fake::new(false);let mut engine=modem::HayesCommandEngine::default();let mut online=modem_online::OnlinePort::new(&mut port,&mut engine,115200,false);assert_eq!(online.connect_reply(),"\r\nCONNECT\r\n");}
+
+#[test]
+fn engine_parses_dial_and_answer_like_the_real_one() {
+ let mut e=modem::HayesCommandEngine::default();
+ let r=b"ATDT555-1234;\r".iter().filter_map(|&x|e.feed_byte(x)).next().expect("ATD must complete on CR");
+ assert!(matches!(&r.action,Some(modem::ModemAction::Dial{number,tone:true,return_to_command:true}) if number=="555-1234"),"ATDT555-1234; parsed as {:?}",r.action);
+ let mut e2=modem::HayesCommandEngine::default();
+ let r2=b"ATDP1212\r".iter().map(|&x|e2.feed_byte(x)).last().unwrap().unwrap();
+ assert!(matches!(&r2.action,Some(modem::ModemAction::Dial{number,tone:false,..}) if number=="1212"),"ATDP must dial pulse: {:?}",r2.action);
+ let mut e3=modem::HayesCommandEngine::default();
+ let r3=b"ATA\r".iter().map(|&x|e3.feed_byte(x)).last().unwrap().unwrap();
+ assert!(matches!(r3.action,Some(modem::ModemAction::Answer)),"ATA parsed as {:?}",r3.action);
+}
+
+#[test]
+fn dial_or_answer_while_online_is_refused_without_dropping_carrier() {
+ // modem_online.rs answers Dial/Answer with ERROR because the port is already
+ // carrying a session; the guard has to refuse them and stay usable afterwards.
+ let mut port=Fake::new(false);let client=port.clone();let mut engine=modem::HayesCommandEngine::default();
+ let mut online=modem_online::OnlinePort::new(&mut port,&mut engine,9600,true);let mut b=[0;64];
+ std::thread::sleep(Duration::from_millis(1050));client.send(b"+++");let _=online.read(&mut b);
+ let end=Instant::now()+Duration::from_secs(3);while !client.output.lock().unwrap().ends_with(b"OK\r\n"){assert!(Instant::now()<end,"never entered command mode");let _=online.read(&mut b);}
+ client.send(b"ATD5551234\r");let _=online.read(&mut b);
+ client.send(b"ATA\r");let _=online.read(&mut b);
+ let out=client.output.lock().unwrap().clone();
+ assert_eq!(out.windows(9).filter(|w|*w==b"\r\nERROR\r\n").count(),2,"both refused commands must answer ERROR: {out:?}");
+ client.send(b"ATO\r");let _=online.read(&mut b);
+ assert!(client.output.lock().unwrap().windows(7).any(|w|w==b"CONNECT"),"the session must survive a refused dial");
+}

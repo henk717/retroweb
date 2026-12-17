@@ -1,0 +1,1787 @@
+//! The SIP modem: RetroWeb's modem on a SIP leg.
+//!
+//! A dial-up caller reaches RetroWeb in one of two ways:
+//!
+//! * over the serial port, with a real modem on the other end (the classic
+//!   setup), or
+//! * over SIP, with an analog line terminal such as a Linksys PAP2T-NA
+//!   turning the analog line into SIP. The modem behind the terminal then
+//!   dials a number and RetroWeb's modem answers it.
+//!
+//! For the SIP path RetroWeb runs a real modem: the DSP in
+//! `crate::modem_dsp` answers the tones, demodulates the caller's data and
+//! hands the octets to the same PPP, proxy and BBS services the serial path
+//! uses. Nothing about the data path is duplicated.
+//!
+//! The SIP transaction state and the modem line state are kept apart on
+//! purpose. A call can be confirmed while the modem is still negotiating,
+//! the modem can be retraining while the SIP call is perfectly healthy, and
+//! only the modem knows that the far end cleared down.
+
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::{PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::config::{AppState, ModemDspSettings, RuntimeSettings, SipLineSettings, SipServerSettings};
+use crate::dial_plan::{DialKind, DialPlan, PppProfile};
+use crate::modem_dsp::{ModemDsp, ModemDspConfig, ModemLineState, ModemRole};
+use crate::modem_runtime::{run_ppp_service, ModemPort};
+use crate::sip::server::{SipCall, SipCallHandler, SipUser};
+use crate::sip::{SipClient, SipClientConfig, SipServer, SipServerConfig};
+
+/// G.711 samples in one 20 millisecond frame.
+const FRAME_SAMPLES: usize = 160;
+
+/// The bytes that travel between the modem and the data services.
+#[derive(Default)]
+pub struct BytePipe {
+    to_modem: Mutex<VecDeque<u8>>,
+    from_modem: Mutex<VecDeque<u8>>,
+    closed: AtomicBool,
+}
+
+impl BytePipe {
+    fn push_to_modem(&self, bytes: &[u8]) {
+        if let Ok(mut queue) = self.to_modem.lock() {
+            queue.extend(bytes.iter().copied());
+        }
+    }
+
+    fn push_from_modem(&self, bytes: &[u8]) {
+        if let Ok(mut queue) = self.from_modem.lock() {
+            queue.extend(bytes.iter().copied());
+        }
+    }
+
+    fn take_to_modem(&self, limit: usize) -> Vec<u8> {
+        let mut queue = match self.to_modem.lock() {
+            Ok(queue) => queue,
+            Err(_) => return Vec::new(),
+        };
+        let count = limit.min(queue.len());
+        queue.drain(..count).collect()
+    }
+}
+
+/// The serial port the PPP, proxy and BBS services see.
+///
+/// This is the same `ModemPort` the serial path uses, so every service that
+/// works over the serial modem works over SIP without changes.
+struct DspPort {
+    pipe: Arc<BytePipe>,
+    /// True once the modem reached data mode.
+    connected: Arc<AtomicBool>,
+}
+
+impl Read for DspPort {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        loop {
+            let taken = {
+                let mut queue = self
+                    .pipe
+                    .from_modem
+                    .lock()
+                    .map_err(|_| io::Error::other("the modem pipe lock is poisoned"))?;
+                let count = buffer.len().min(queue.len());
+                let mut taken = Vec::with_capacity(count);
+                for _ in 0..count {
+                    taken.push(queue.pop_front().unwrap_or(0));
+                }
+                taken
+            };
+            if !taken.is_empty() {
+                buffer[..taken.len()].copy_from_slice(&taken);
+                return Ok(taken.len());
+            }
+            if self.pipe.closed.load(Ordering::Acquire) {
+                return Ok(0);
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+impl Write for DspPort {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.pipe.push_to_modem(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ModemPort for DspPort {
+    fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>> {
+        Ok(Box::new(Self {
+            pipe: Arc::clone(&self.pipe),
+            connected: Arc::clone(&self.connected),
+        }))
+    }
+
+    fn client_baud(&mut self) -> Option<u32> {
+        // The far end's modem speed is not visible over SIP.
+        None
+    }
+}
+
+/// The settings the SIP modem service watches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SipServiceKey {
+    server: SipServerSettings,
+    dsp: ModemDspSettings,
+    dial_plan: DialPlan,
+}
+
+impl From<&RuntimeSettings> for SipServiceKey {
+    fn from(settings: &RuntimeSettings) -> Self {
+        Self {
+            server: settings.sip_server.clone(),
+            dsp: settings.modem_dsp.clone(),
+            dial_plan: settings.dial_plan.clone(),
+        }
+    }
+}
+
+/// Watch the live settings so enabling SIP in the WebUI takes effect without
+/// a RetroWeb restart. The pattern is the one the serial modem manager uses:
+/// a change to the watched settings restarts the service, which disconnects
+/// any active call.
+pub fn spawn_sip_service(state: Arc<AppState>, transparent_http_proxy: SocketAddrV4) {
+    let spawn_result = std::thread::Builder::new()
+        .name("retroweb-sip-manager".into())
+        .spawn(move || {
+            let mut active: Option<SipServer> = None;
+            let mut previous: Option<SipServiceKey> = None;
+            let mut last_status = Instant::now();
+            // A bind clash is expected to clear on its own, so it is reported
+            // once rather than on every 250 ms pass of this loop.
+            let mut dead_reported = false;
+            loop {
+                if let Ok(settings) = state.settings.try_read() {
+                    let key = SipServiceKey::from(&*settings);
+                    if previous.as_ref() != Some(&key) {
+                        if let Some(mut server) = active.take() {
+                            server.hangup_all();
+                            server.shutdown();
+                        }
+                        let mut bind_failed = false;
+                        let mut bind_attempts = 0u8;
+                        if key.server.enabled {
+                            // A call session may outlive the service - the line
+                            // stays up until the far end hangs up - and it shares
+                            // the same `Arc<UdpSocket>` as the server we just
+                            // stopped, so the descriptor can still be held when we
+                            // try to bind it again. That is a momentary clash, but
+                            // it was being treated as fatal: the port was recorded
+                            // as satisfied and never retried, which a user would
+                            // only notice as nobody being able to dial in any more,
+                            // forever, after a single outbound call. Retry briefly.
+                            let started = loop {
+                                match start_server(&state, &key, transparent_http_proxy) {
+                                    Err(err)
+                                        if err.kind() == std::io::ErrorKind::AddrInUse
+                                            && bind_attempts < 20 =>
+                                    {
+                                        bind_attempts += 1;
+                                        crate::modem_runtime::modem_pause(
+                                            Duration::from_millis(150),
+                                        );
+                                    }
+                                    other => break other,
+                                }
+                            };
+                            match started {
+                                Ok(server) => {
+                                    let listening = format!(
+                                        "{}:{}",
+                                        server.config().bind_address.ip(),
+                                        server.local_port()
+                                    );
+                                    tracing::info!(port = server.local_port(), "the SIP modem server is listening");
+                                    dead_reported = false;
+                                    write_server_status(
+                                        &state,
+                                        true,
+                                        true,
+                                        listening,
+                                        String::new(),
+                                    );
+                                    active = Some(server);
+                                }
+                                Err(err) => {
+                                    bind_failed = true;
+                                    if !dead_reported {
+                                        dead_reported = true;
+                                        tracing::warn!(%err, bind_attempts,
+                                            "the SIP modem server could not start, the settings manager will try again");
+                                    }
+                                    write_server_status(
+                                        &state,
+                                        true,
+                                        false,
+                                        String::new(),
+                                        err.to_string(),
+                                    );
+                                }
+                            }
+                        } else {
+                            tracing::info!("the SIP modem server is disabled");
+                            dead_reported = false;
+                            write_server_status(&state, false, false, String::new(), String::new());
+                        }
+                        // Only treat the desired state as satisfied once a socket
+                        // is genuinely listening. Recording the key after a failed
+                        // bind is what turned a momentary clash into a permanent
+                        // outage: nothing else in this loop would ever bind again.
+                        if !bind_failed {
+                            previous = Some(key);
+                        }
+                    }
+                }
+                if last_status.elapsed() >= Duration::from_secs(2) {
+                    last_status = Instant::now();
+                    if let Some(server) = &active {
+                        refresh_server_status(&state, server);
+                    }
+                }
+                crate::modem_runtime::modem_pause(Duration::from_millis(250));
+            }
+        });
+    if let Err(err) = spawn_result {
+        tracing::error!(%err, "failed to start the SIP modem settings manager");
+    }
+}
+
+/// Bind and start the inbound SIP server for one settings key.
+pub(crate) fn start_server(
+    state: &Arc<AppState>,
+    key: &SipServiceKey,
+    transparent_http_proxy: SocketAddrV4,
+) -> io::Result<SipServer> {
+    let config = server_config(&key.server).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the SIP bind address is not a valid socket address",
+        )
+    })?;
+    let handler = SipModemHandler::new(
+        Arc::clone(state),
+        key.dsp.clone(),
+        state.data_dir.clone(),
+        transparent_http_proxy,
+        None,
+    );
+    SipServer::start(config, Arc::new(handler))
+}
+
+/// Build the SIP server configuration from the settings.
+pub(crate) fn server_config(settings: &SipServerSettings) -> Option<SipServerConfig> {
+    let bind: SocketAddr = settings.bind_address.parse().ok()?;
+    let advertise = settings
+        .advertise_address
+        .parse::<Ipv4Addr>()
+        .map(|ip| SocketAddrV4::new(ip, 0))
+        .unwrap_or_else(|_| SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+    Some(SipServerConfig {
+        bind_address: bind,
+        rtp_port_start: settings.rtp_port_start,
+        rtp_port_end: settings.rtp_port_end,
+        advertise_address: advertise,
+        realm: settings.realm.clone(),
+        enable_tcp: settings.enable_tcp,
+        accounts: settings
+            .accounts
+            .iter()
+            .filter(|account| !account.username.trim().is_empty())
+            .map(|account| SipUser {
+                username: account.username.trim().to_string(),
+                password: account.password.clone(),
+            })
+            .collect(),
+        contact_user: None,
+    })
+}
+
+fn write_server_status(
+    state: &Arc<AppState>,
+    enabled: bool,
+    running: bool,
+    listening: String,
+    detail: String,
+) {
+    if let Ok(mut status) = state.sip_status.lock() {
+        status.server = crate::config::SipServerStatus {
+            enabled,
+            running,
+            listening,
+            detail,
+            ..Default::default()
+        };
+    }
+}
+
+fn refresh_server_status(state: &Arc<AppState>, server: &SipServer) {
+    if let Ok(mut status) = state.sip_status.lock() {
+        status.server.calls = server.active_calls();
+        status.server.registered = server
+            .registrations()
+            .iter()
+            .map(|binding| binding.aor.clone())
+            .collect();
+    }
+}
+
+/// Handles the inbound calls.
+pub(crate) struct SipModemHandler {
+    state: Arc<AppState>,
+    dsp_settings: ModemDspSettings,
+    data_dir: PathBuf,
+    transparent_http_proxy: SocketAddrV4,
+    /// When set (an external SIP line), every call on this handler serves
+    /// the attached number instead of the number the caller dialled.
+    fixed_number: Option<String>,
+}
+
+impl SipModemHandler {
+    /// Build a handler. `fixed_number` is `None` on the built-in SIP server
+    /// (the caller dials the number) and `Some` on an external line (the
+    /// line is attached to one number).
+    pub(crate) fn new(
+        state: Arc<AppState>,
+        dsp_settings: ModemDspSettings,
+        data_dir: PathBuf,
+        transparent_http_proxy: SocketAddrV4,
+        fixed_number: Option<String>,
+    ) -> Self {
+        SipModemHandler {
+            state,
+            dsp_settings,
+            data_dir,
+            transparent_http_proxy,
+            fixed_number,
+        }
+    }
+}
+
+impl SipCallHandler for SipModemHandler {
+    fn handle_invite(&self, call: &mut SipCall) {
+        let number = match &self.fixed_number {
+            Some(fixed) => fixed.clone(),
+            None => dialled_number(call),
+        };
+        tracing::info!(
+            call_id = %call.call_id,
+            number = %number,
+            attached = self.fixed_number.is_some(),
+            transport = ?call.transport,
+            "an inbound SIP call arrived"
+        );
+
+        // The call is offered first, so the terminal knows somebody is there.
+        if call.respond(100).is_err() {
+            return;
+        }
+        if call.respond(180).is_err() {
+            return;
+        }
+
+        let Some(program) = self.dsp_program() else {
+            tracing::warn!(
+                call_id = %call.call_id,
+                "the modem DSP is unavailable; the call cannot be answered"
+            );
+            let _ = call.respond(503);
+            return;
+        };
+
+        // The modem answers the tones. The DSP is the answering modem here:
+        // the caller's modem is the one that dials.
+        let mut answer_config = dsp_config(&self.dsp_settings, program, ModemRole::Answer);
+        // Codec: follow the law the offer carried (already negotiated into
+        // call.payload_type). The wire, the answer SDP and the DSP must all
+        // speak the same law; a mismatch garbles every tone into noise and
+        // the far end drops the call within seconds.
+        answer_config.alaw = leg_is_alaw(call.payload_type, "answer");
+        let mut dsp = match ModemDsp::spawn(answer_config)
+        {
+            Ok(dsp) => dsp,
+            Err(err) => {
+                tracing::warn!(%err, "the modem DSP could not be started");
+                let _ = call.respond(503);
+                return;
+            }
+        };
+
+        // The line goes off-hook now, so the terminal lets the caller's
+        // modem start dialling.
+        if call.answer().is_err() {
+            let _ = dsp.shutdown();
+            return;
+        }
+
+        let pipe = Arc::new(BytePipe::default());
+        let connected = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+
+        // The data services run on their own thread; the media loop stays on
+        // this one so the modem keeps its timing.
+        let service = self.spawn_data_service(
+            &number,
+            Arc::clone(&pipe),
+            Arc::clone(&connected),
+            Arc::clone(&finished),
+        );
+
+        let payload_type = call.payload_type;
+        let alaw = leg_is_alaw(payload_type, "answer");
+        // G.711 silence: 0xFF for mu-law, 0xD5 for A-law. Zero is a loud
+        // step, not silence, and upsets the modem's gain control.
+        let silence_byte = if alaw { 0xD5 } else { 0xFF };
+        let silence = vec![silence_byte; FRAME_SAMPLES];
+        let mut hangup = false;
+        let mut rx_seen = false;
+        let mut tx_seen = false;
+        let mut stream_started = false;
+        let mut last_rx = Instant::now();
+
+        // Modem audio over VoIP runs on a fixed 20 ms playout clock with a
+        // small jitter queue and continuous transmit: the tones must cross
+        // the line in real time, whatever the network does. Silence
+        // suppression or a drifting clock breaks modem training. The queue
+        // is a safety valve for network jitter only; frames are dropped
+        // just past five seconds of backlog, never before.
+        // Five seconds of backlog is the ceiling, not five packets: the old
+        // limit of five (100 ms) silently threw away the oldest audio in every
+        // burst, and a burst is exactly what a gateway sends when it answers.
+        // Overflow drops are what punched holes in the carrier during training;
+        // a deep queue is harmless because the loop fast-forwards it below.
+        const JITTER_MAX: usize = BACKLOG_PACKETS;
+        // Five frames bounds the playout delay at ~100 ms whatever the
+        // network bursts at us: a backlog the DSP cannot drain would
+        // otherwise run the modem seconds behind the line and its
+        // timers would expire waiting for tones already on the wire.
+        // A far end that vanishes without a BYE (a dropped VPN, a crashed
+        // softphone) leaves no RTP and no hangup request; the line counts as
+        // dead after this long without a packet, so the call and its sidecar
+        // cannot outlive it.
+        const NO_MEDIA_TIMEOUT: Duration = Duration::from_secs(60);
+        let tick = Duration::from_millis(20);
+        let mut next_tick = Instant::now();
+        let latency_ms = self
+            .state
+            .settings
+            .try_read()
+            .map(|settings| settings.modem_latency_ms)
+            .unwrap_or(DEFAULT_MODEM_LATENCY_MS);
+        let prefetch = prefetch_packets(latency_ms);
+        let mut jitter = crate::sip::rtp::JitterBuffer::with_prefetch(JITTER_MAX, prefetch);
+        let mut starved: u64 = 0;
+        let fill_open = Instant::now();
+        call.media.set_read_timeout(Duration::from_millis(1));
+
+        loop {
+            if call.control.hangup_requested() || finished.load(Ordering::Acquire) {
+                hangup = true;
+                break;
+            }
+            if last_rx.elapsed() > NO_MEDIA_TIMEOUT {
+                tracing::info!(
+                    call_id = %call.call_id,
+                    "no RTP has arrived for {} s; ending the call",
+                    NO_MEDIA_TIMEOUT.as_secs()
+                );
+                hangup = true;
+                break;
+            }
+            // Drain whatever arrived into the jitter queue.
+            let mut dead = false;
+            loop {
+                match call.media.recv() {
+                    Ok(Some(packet)) => {
+                        last_rx = Instant::now();
+                        if !rx_seen {
+                            rx_seen = true;
+                            tracing::info!(call_id = %call.call_id, "RTP audio is arriving from the far end");
+                        }
+                        if !packet.payload.is_empty() {
+                            jitter.push(&packet);
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        tracing::debug!(%err, "the RTP receive failed");
+                        dead = true;
+                        break;
+                    }
+                }
+            }
+            if dead {
+                break;
+            }
+
+            // Feed the DSP only real line audio. The sidecar free-runs on
+            // silence until the far end's stream starts, so the answering
+            // modem can put its tone on the line; once frames are flowing,
+            // a tick with nothing new SKIPS the DSP instead of inventing a
+            // silence block. An inserted block shifts the sample stream and
+            // derails the one-shot handshake; a skipped tick just lets this
+            // side self-clock with the far end's arrival rate and keeps the
+            // two modems in a fixed, gapless pairing.
+            // Play-out gate: while the standing delay is still filling, hold
+            // the packets instead of playing them the moment they land. That
+            // delay is what turns a late packet into a reordered one; without
+            // it the cursor races the arrivals and every late frame is lost.
+            let feed = if !stream_started && jitter.len() > 0 && !jitter.ready() && fill_open.elapsed() < FILL_LIMIT {
+                starved += 1;
+                None
+            } else {
+                match jitter.pop() {
+                    Some(payload) => {
+                        stream_started = true;
+                        Some(payload)
+                    }
+                    None if !stream_started => {
+                        stream_started = true;
+                        Some(silence.clone())
+                    }
+                    None => {
+                        starved += 1;
+                        None
+                    }
+                }
+            };
+            let mut rx_data: Vec<u8> = Vec::new();
+            if let Some(payload) = feed {
+                let mut samples = silence.clone();
+                let count = payload.len().min(samples.len());
+                samples[..count].copy_from_slice(&payload[..count]);
+                let audio = match dsp.process_audio(&samples) {
+                    Ok(audio) => audio,
+                    Err(err) => {
+                        tracing::warn!(%err, "the modem DSP stopped");
+                        break;
+                    }
+                };
+                if !audio.events.is_empty() {
+                    tracing::info!(call_id = %call.call_id, events = ?audio.events, "dsp events");
+                }
+                // Per-block audio diagnostics: debug only. This runs 50 times
+                // a second per call, so at info level it buries every other
+                // line in the terminal.
+                tracing::debug!(
+                    call_id = %call.call_id,
+                    jittered = jitter.len(),
+                    rx_len = payload.len(),
+                    rx_fnv = fnv64(&samples),
+                    tx_fnv = fnv64(&audio.tx_samples),
+                    "dsp io"
+                );
+                let mut frame = audio.tx_samples;
+                frame.resize(FRAME_SAMPLES, silence_byte);
+                match call.media.send_samples(payload_type, &frame, false) {
+                    Ok(()) => {
+                        if !tx_seen {
+                            tx_seen = true;
+                            tracing::info!(call_id = %call.call_id, "RTP audio is going out to the far end");
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotConnected => {
+                        // No peer media address yet; keep the line going.
+                    }
+                    Err(_) => {
+                        tracing::debug!("the RTP send failed");
+                        break;
+                    }
+                }
+                rx_data = audio.rx_data;
+            }
+            if !rx_data.is_empty() {
+                pipe.push_from_modem(&rx_data);
+            }
+            let outbound = pipe.take_to_modem(4096);
+            if !outbound.is_empty() && dsp.queue_data(&outbound).is_err() {
+                tracing::debug!("the modem DSP stopped accepting data");
+                break;
+            }
+
+            // The modem state and the SIP state stay separate: the call is
+            // confirmed long before the modem is in data mode.
+            if dsp.line_state() == ModemLineState::Connected
+                && !connected.swap(true, Ordering::AcqRel)
+            {
+                let (got, late, overflow, depth) = jitter.quality();
+                match dsp.status() {
+                    Ok(status) => tracing::info!(
+                        call_id = %call.call_id,
+                        rx_bps = status.rx_bps,
+                        tx_bps = status.tx_bps,
+                        modulation = status.modulation,
+                        used_v8 = status.used_v8,
+                        rtp_packets = got,
+            rtp_late_dropped = late,
+                        rtp_overflow_dropped = overflow,
+                        rtp_max_depth_pkts = depth,
+                        rtp_starved_ticks = starved,
+                        prefetch_pkts = prefetch,
+                        "the modem reached data mode"
+                    ),
+                    Err(err) => {
+                        tracing::info!(call_id = %call.call_id, %err, "the modem reached data mode")
+                    }
+                }
+            }
+            if dsp.line_state() == ModemLineState::Hangup {
+                tracing::info!(call_id = %call.call_id, "the far end cleared down");
+                break;
+            }
+
+            // Pace the loop on the wall clock: one modem block every 20 ms.
+            next_tick += tick;
+            let now = Instant::now();
+            if jitter.len() > jitter.prefetch() + 2 {
+                // A deep backlog (an SBC flushing its queue at answer)
+                // is fast-forwarded on the next iteration instead of
+                // slept off: the DSP clocks on samples, so catching up
+                // is a fast-forward, not a drop, and the modem never
+                // runs seconds behind the line with its timers.
+                next_tick = now;
+            } else if next_tick > now {
+                std::thread::sleep(next_tick - now);
+            } else {
+                next_tick = now;
+            }
+        }
+
+        // The modem is hung up first, so the far end sees a clean clear down.
+        // shutdown() kills the sidecar whatever it answers, so the process
+        // cannot outlive the call.
+        let (got, late, overflow, depth) = jitter.quality();
+        tracing::info!(
+            call_id = %call.call_id,
+            latency_ms,
+            prefetch_pkts = prefetch,
+            rtp_packets = got,
+            rtp_late_dropped = late,
+            rtp_overflow_dropped = overflow,
+            rtp_max_depth_pkts = depth,
+            rtp_starved_ticks = starved,
+            "media quality of the inbound leg"
+        );
+        let _ = dsp.cleardown();
+        let _ = dsp.shutdown();
+        pipe.closed.store(true, Ordering::Release);
+        finished.store(true, Ordering::Release);
+        let _ = service.join();
+        if hangup {
+            let _ = call.send_bye();
+        }
+    }
+
+    fn handle_bye(&self, _call_id: &str) {}
+}
+
+impl SipModemHandler {
+    /// The path of the modem DSP sidecar, if one is available.
+    fn dsp_program(&self) -> Option<PathBuf> {
+        if !self.dsp_settings.enabled {
+            return None;
+        }
+        let configured = self.dsp_settings.program.trim();
+        if !configured.is_empty() {
+            let path = PathBuf::from(configured);
+            if path.is_file() {
+                return Some(path);
+            }
+            tracing::warn!(
+                program = %configured,
+                "the configured modem DSP program does not exist"
+            );
+            return None;
+        }
+        match crate::modem_dsp_runtime::executable(&self.data_dir) {
+            Ok(path) => Some(path),
+            Err(err) => {
+                tracing::warn!(%err, "the modem DSP sidecar is unavailable");
+                None
+            }
+        }
+    }
+
+    /// Start the service that answers the caller once the modem is up.
+    fn spawn_data_service(
+        &self,
+        number: &str,
+        pipe: Arc<BytePipe>,
+        connected: Arc<AtomicBool>,
+        finished: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        let state = Arc::clone(&self.state);
+        let transparent_http_proxy = self.transparent_http_proxy;
+        let number = number.to_string();
+        std::thread::Builder::new()
+            .name("retroweb-sip-modem-data".into())
+            .spawn(move || {
+                // Wait for the modem to reach data mode. The bytes the far
+                // end already sent wait in the pipe.
+                let deadline = Instant::now() + Duration::from_secs(120);
+                while !connected.load(Ordering::Acquire) && Instant::now() < deadline {
+                    if finished.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if !connected.load(Ordering::Acquire) {
+                    tracing::warn!(number = %number, "the modem never reached data mode");
+                    return;
+                }
+
+                let mut port = DspPort {
+                    pipe,
+                    connected,
+                };
+                // The service session ending does not end the call: the line
+                // stays up until the far end hangs up, the modem clears down
+                // or the media watchdog fires, exactly like a real modem
+                // whose terminal program has exited. `finished` is for the
+                // other direction — call teardown stopping the service.
+                serve_caller(&state, &mut port, &number, transparent_http_proxy);
+            })
+            .unwrap_or_else(|_| std::thread::spawn(|| {}))
+    }
+}
+
+/// Everything an outbound SIP call needs from the settings snapshot. Both
+/// entry points — the serial Hayes modem and an inbound SIP caller dialling
+/// on — hand one of these to `run_sip_dial`.
+#[derive(Clone)]
+pub(crate) struct SipDialContext {
+    pub data_dir: PathBuf,
+    pub dsp: ModemDspSettings,
+    pub sip: SipServerSettings,
+    pub lines: Vec<SipLineSettings>,
+    /// The speaker level and mode latched from `ATL`/`ATM` for this dial.
+    pub speaker: std::sync::Arc<crate::modem_sound::SpeakerSettings>,
+    pub sound: bool,
+    /// RTP play-out delay in milliseconds (`modem_latency_ms`): how much audio
+    /// to hold back before the modem starts seeing it.
+    pub latency_ms: u32,
+}
+
+/// Turn a millisecond delay into a count of 20 ms RTP packets.
+///
+/// The lower bound of one packet is what the code did before this existed: the
+/// play-out cursor sat right behind the arrivals, so any late packet was already
+/// behind the cursor and was discarded, turning network jitter into packet loss
+/// and the modem's carrier into swiss cheese. The upper bound is not
+/// arbitrary - gateways that detect a modem switch to a *fixed* buffer of about
+/// 200 ms, and past roughly 400 ms the handshake tones arrive so late that
+/// training fails outright, so a bigger number is worse, not safer.
+fn prefetch_packets(latency_ms: u32) -> usize {
+    ((latency_ms as usize) / 20).clamp(1, 20)
+}
+
+/// The play-out delay used when the settings cannot be read (a call that starts
+/// while a settings write is in flight).
+const DEFAULT_MODEM_LATENCY_MS: u32 = 80;
+
+/// 250 packets of 20 ms: the backlog a leg may hold before frames are dropped,
+/// i.e. five seconds, which is what the playout loop was always documented to do.
+const BACKLOG_PACKETS: usize = 250;
+
+/// How long the play-out gate may hold audio back while the standing delay
+/// fills. A handful of 20 ms packets, not seconds: the modem's own timers are
+/// the constraint, and the answering side has to get its tone on the line.
+const FILL_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Tell the dialler the call is gone, the way a modem does.
+fn write_cleared(port: &mut dyn ModemPort) {
+    let _ = port
+        .write_all(b"\r\nNO CARRIER\r\n")
+        .and_then(|()| port.flush());
+}
+
+/// The domain of a trunk: the configured realm, else the server host.
+fn trunk_domain(trunk: &crate::config::SipTrunkSettings) -> String {
+    let realm = trunk.realm.trim();
+    if !realm.is_empty() {
+        return realm.to_string();
+    }
+    let cleaned = trunk
+        .server
+        .trim()
+        .trim_start_matches("sip:")
+        .trim_start_matches("sips:")
+        .trim_end_matches('>');
+    let host = match cleaned.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => host,
+        _ => cleaned,
+    };
+    host.to_string()
+}
+
+/// Dial a phone number or SIP address over VoIP and bridge the dialler's
+/// serial octets to the call through the modem DSP: a genuine dial-up call
+/// out over VoIP. One path serves both entry points, so a RetroWeb can dial
+/// another RetroWeb, an external BBS or an ISP over its SIP line, and every
+/// call passes through the same modem stack in both directions.
+///
+/// A number that carries its own `trunk` (provider server, account and
+/// password) is dialled through that provider — each number can use
+/// whichever provider is cheapest for its destination. Without one, a bare
+/// number (digits only) is dialled through the first enabled SIP line. A
+/// `sip:` URI or a `user@host` address is dialled directly, using the
+/// trunk's or the line's credentials when configured so registered servers
+/// can recognize the caller.
+pub(crate) fn run_sip_dial(
+    port: &mut dyn ModemPort,
+    context: &SipDialContext,
+    target: &str,
+    number: &str,
+    trunk: Option<&crate::config::SipTrunkSettings>,
+    modem_mode: &str,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    // Without the DSP there are no tones to dial with.
+    if !context.dsp.enabled {
+        write_cleared(port);
+        anyhow::bail!("the modem DSP is disabled in the settings");
+    }
+    let configured = context.dsp.program.trim();
+    let program = if !configured.is_empty() {
+        let path = PathBuf::from(configured);
+        if path.is_file() {
+            Some(path)
+        } else {
+            tracing::warn!(
+                program = %configured,
+                "the configured modem DSP program does not exist"
+            );
+            None
+        }
+    } else {
+        None
+    };
+    let Some(program) =
+        program.or_else(|| crate::modem_dsp_runtime::executable(&context.data_dir).ok())
+    else {
+        write_cleared(port);
+        anyhow::bail!("the modem DSP is not installed; build it with build-ape.sh");
+    };
+
+    let raw = target.trim();
+    let without_scheme = raw
+        .strip_prefix("sip:")
+        .or_else(|| raw.strip_prefix("sips:"))
+        .unwrap_or(raw);
+    let creds = context
+        .lines
+        .iter()
+        .find(|line| line.enabled && !line.username.is_empty());
+    let (dial_target, config) = if let Some(trunk) = trunk.filter(|trunk| trunk.is_set()) {
+        // This number's own provider: the cheapest route to its
+        // destination. The INVITE goes to the trunk's server whatever the
+        // target looks like.
+        let username = trunk.username.trim();
+        if username.is_empty() {
+            write_cleared(port);
+            anyhow::bail!("the SIP account configured for this number has no user name");
+        }
+        let server = crate::sip_line::resolve_server(trunk.server.trim())?;
+        let config = SipClientConfig {
+            server,
+            domain: trunk_domain(trunk),
+            username: username.to_string(),
+            from_user: None,
+            password: Some(trunk.password.clone()),
+            user_agent: "RetroWeb SIP Modem Gateway".to_string(),
+            register_expires: 0,
+            response_timeout: Duration::from_secs(60),
+            rtp_port_start: context.sip.rtp_port_start,
+            rtp_port_end: context.sip.rtp_port_end,
+            advertise_address: creds
+                .and_then(|line| line.advertise_address.parse().ok())
+                .unwrap_or_else(|| SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+            alaw: context.dsp.alaw,
+        };
+        let dial_target = if without_scheme.contains('@') {
+            format!("sip:{without_scheme}")
+        } else {
+            // call() builds sip:number@domain from the bare number.
+            without_scheme.to_string()
+        };
+        (dial_target, config)
+    } else if let Some((user, host)) = without_scheme.rsplit_once('@') {
+        // Direct call to a SIP address: user@host[:port].
+        let server = crate::sip_line::resolve_server(host)?;
+        let host_name = match host.rsplit_once(':') {
+            Some((name, port)) if port.chars().all(|c| c.is_ascii_digit()) => name.to_string(),
+            _ => host.to_string(),
+        };
+        let config = SipClientConfig {
+            server,
+            domain: host_name,
+            username: creds
+                .map(|line| line.username.clone())
+                .unwrap_or_else(|| "retroweb".to_string()),
+            from_user: None,
+            password: creds.map(|line| line.password.clone()),
+            user_agent: "RetroWeb SIP Modem Gateway".to_string(),
+            register_expires: 0,
+            response_timeout: Duration::from_secs(60),
+            rtp_port_start: context.sip.rtp_port_start,
+            rtp_port_end: context.sip.rtp_port_end,
+            advertise_address: creds
+                .and_then(|line| line.advertise_address.parse().ok())
+                .unwrap_or_else(|| SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+            alaw: context.dsp.alaw,
+        };
+        (format!("sip:{user}@{host}"), config)
+    } else {
+        // A phone number: dial it through the configured SIP line.
+        let Some(line) = context
+            .lines
+            .iter()
+            .find(|line| line.enabled && !line.server.is_empty())
+        else {
+            write_cleared(port);
+            anyhow::bail!(
+                "no provider is configured for this number and no SIP line is available to dial through"
+            );
+        };
+        let server = crate::sip_line::resolve_server(&line.server)?;
+        let config = SipClientConfig {
+            server,
+            domain: crate::sip_line::line_domain(line),
+            username: line.username.clone(),
+            from_user: None,
+            password: Some(line.password.clone()),
+            user_agent: "RetroWeb SIP Modem Gateway".to_string(),
+            register_expires: 0,
+            response_timeout: Duration::from_secs(60),
+            rtp_port_start: context.sip.rtp_port_start,
+            rtp_port_end: context.sip.rtp_port_end,
+            advertise_address: line
+                .advertise_address
+                .parse()
+                .unwrap_or_else(|_| SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+            alaw: context.dsp.alaw,
+        };
+        (without_scheme.to_string(), config)
+    };
+
+    let mut client = SipClient::new(config)?;
+    let mut call = match client.call(&dial_target, stop) {
+        Ok(call) => call,
+        Err(err) => {
+            write_cleared(port);
+            return Err(err.into());
+        }
+    };
+    tracing::info!(
+        number,
+        target = %dial_target,
+        call_id = %call.call_id,
+        media = ?call.media.advertised(),
+        "the SIP dial is up"
+    );
+
+    // Codec: follow the law the peer answered (call.payload_type comes from
+    // the SDP answer). The DSP and the wire must agree with it.
+    let alaw = leg_is_alaw(call.payload_type, "originate");
+    let mut dsp_config = dsp_config(&context.dsp, program, ModemRole::Originate);
+    dsp_config.alaw = alaw;
+    // A number may cap the modulations it offers, because 56k is a claim about
+    // the path rather than a speed: through a hop that re-compands the audio the
+    // 56k modes cannot train at all, and offering them costs the handshake the
+    // time the fallback needs. Unknown names keep the configured set and say so.
+    if let Some(plan) = crate::modem_dsp::modulations::plan_for_mode(modem_mode) {
+        dsp_config.modulations =
+            crate::modem_dsp::modulations::sanitize(plan.modulations, ModemRole::Originate);
+        dsp_config.max_down_bps = plan.max_down_bps;
+        dsp_config.max_up_bps = plan.max_up_bps;
+        tracing::info!(
+            number = %number,
+            mode = %modem_mode,
+            modulations = dsp_config.modulations,
+            max_down_bps = plan.max_down_bps,
+            max_up_bps = plan.max_up_bps,
+            "this number caps the modem modes it offers"
+        );
+    } else if modem_mode.trim().eq_ignore_ascii_case("retroweb") {
+        // The option exists in the directory already so a deployment can set it,
+        // but the private payload type it stands for is not negotiated yet.
+        tracing::info!(
+            number = %number,
+            "the RetroWeb passthrough codec is not in use yet, dialling with the configured modulations"
+        );
+    } else if !crate::modem_dsp::modulations::is_known_mode(modem_mode) {
+        tracing::warn!(
+            number = %number,
+            mode = %modem_mode,
+            "this number names an unknown modem mode, dialling with the configured modulations"
+        );
+    }
+    let mut dsp = match ModemDsp::spawn(dsp_config) {
+        Ok(dsp) => dsp,
+        Err(err) => {
+            let _ = client.hangup(&call);
+            write_cleared(port);
+            return Err(err.into());
+        }
+    };
+
+    // Media over VoIP runs on the same fixed 20 ms playout clock with a
+    // small jitter queue and continuous transmit as the answering side:
+    // whatever the network does, the tones cross the line in real time.
+    // Frames are dropped just past five seconds of backlog, never before.
+    const JITTER_MAX: usize = BACKLOG_PACKETS;
+        // Five frames bounds the playout delay at ~100 ms whatever the
+        // network bursts at us: a backlog the DSP cannot drain would
+        // otherwise run the modem seconds behind the line and its
+        // timers would expire waiting for tones already on the wire.
+    // A far end that vanishes without a BYE leaves no RTP at all; the call
+    // counts as dead after this long without a packet so the dial and its
+    // sidecar cannot outlive it.
+    const NO_MEDIA_TIMEOUT: Duration = Duration::from_secs(60);
+    // How long to hold the engine's silence prime when no inbound packet
+    // ever arrives: long enough for a slow provider to open the path, short
+    // enough that a genuinely dead one still gets a real NO CARRIER.
+    // Observed on live ITSP traffic: the far end's first RTP packet lands
+    // 0.04 s after the answer on a clean call and 4 s+ when the carrier is
+    // busy, so the grace has to clear that range to be an anchor at all.
+    // Still far inside the 60 s no-media watchdog, so a dead path reports
+    // NO CARRIER rather than hanging.
+    const PICKUP_GRACE: Duration = Duration::from_secs(5);
+    // The modem speaker plays the real line — the far end's tones and the
+    // training sequence, not the canned recording — and mutes at CONNECT
+    // like a real modem.
+    let mut monitor = if context.sound {
+        crate::modem_sound::LineMonitor::start(context.speaker.gain())
+    } else {
+        None
+    };
+    // A modem lifting the handset does not beep the destination "2": it dials a
+    // phone number. Play the DTMF the destination would plausibly have made, on
+    // the speakers only - never into the RTP, where a real answering machine
+    // would hear it - while the network sets the call up.
+    let mut dialpad = monitor.as_ref().map(|_| {
+        // Which digits get played follows the dial: the dialled string if it is
+        // a phone number, else the destination the phone book entry resolved
+        // to, else a synthetic number for a route that reaches no phone at all.
+        // The number itself is not logged - these logs get pasted around, and a
+        // destination line is somebody's property.
+        let digits = crate::modem_sound::dialpad_digits(number, Some(target));
+        tracing::info!(
+            number,
+            digits_source = crate::modem_sound::dialpad_digits_source(number, Some(target)),
+            digits = digits.len(),
+            "the dialpad is dialling the destination as a phone number"
+        );
+        crate::modem_sound::Dialpad::with_digits(digits)
+    });
+    // G.711 silence: 0xFF for mu-law, 0xD5 for A-law. Zero is a loud step,
+    // not silence, and upsets the modem's gain control.
+    let silence_byte = if alaw { 0xD5 } else { 0xFF };
+    let silence = vec![silence_byte; FRAME_SAMPLES];
+    let prefetch = prefetch_packets(context.latency_ms);
+    let mut jitter = crate::sip::rtp::JitterBuffer::with_prefetch(JITTER_MAX, prefetch);
+    let mut starved: u64 = 0;
+    call.media.set_read_timeout(Duration::from_millis(1));
+    let mut last_rx = Instant::now();
+    let mut connected = false;
+    let mut hangup = false;
+    let mut rx_seen = false;
+    let mut stream_started = false;
+    let mut input = [0u8; 1024];
+    let mut tick = Instant::now();
+    // When the media loop began, i.e. when this side answered: the pickup
+    // grace is measured from here so the engine clock starts on real audio.
+    let media_open = Instant::now();
+
+    while !stop.load(Ordering::Acquire) && !hangup {
+        // The peer can clear the call down at any time.
+        if client.poll_hangup(&call) {
+            tracing::info!(number, "the peer cleared the SIP dial down");
+            break;
+        }
+        if last_rx.elapsed() > NO_MEDIA_TIMEOUT {
+            tracing::info!(
+                number,
+                "no RTP has arrived for {} s; ending the dialled call",
+                NO_MEDIA_TIMEOUT.as_secs()
+            );
+            break;
+        }
+
+        // The dialpad runs on the wall clock, one 20 ms block per due moment, so
+        // it keeps its cadence whether the peer answers in 16 ms or rings for
+        // six seconds.
+        if let (Some(pad), Some(monitor)) = (dialpad.as_mut(), monitor.as_mut()) {
+            if let Some(tone) = pad.due(Instant::now()) {
+                if context.speaker.audible(connected) {
+                    monitor.play_pcm(&tone);
+                }
+            }
+        }
+
+        // Everything the dialler sends goes into the modem DSP …
+        loop {
+            match port.read(&mut input) {
+                Ok(0) => {
+                    // The dialler's side is gone.
+                    hangup = true;
+                    break;
+                }
+                Ok(count) => {
+                    if dsp.queue_data(&input[..count]).is_err() {
+                        tracing::debug!(number, "the modem DSP stopped accepting data");
+                        hangup = true;
+                        break;
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    break
+                }
+                Err(err) => {
+                    tracing::debug!(%err, number, "the dialler's serial input ended");
+                    hangup = true;
+                    break;
+                }
+            }
+        }
+        if hangup {
+            break;
+        }
+
+        // … and the line audio crosses the call, jittered and continuous.
+        loop {
+            match call.media.recv() {
+                Ok(Some(packet)) => {
+                    last_rx = Instant::now();
+                    if !rx_seen {
+                        rx_seen = true;
+                        tracing::info!(number, "RTP audio is arriving from the far end");
+                    }
+                    if !packet.payload.is_empty() {
+                        jitter.push(&packet);
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::debug!(%err, "the RTP receive failed while dialling out");
+                    hangup = true;
+                    break;
+                }
+            }
+        }
+        if hangup {
+            break;
+        }
+
+        // Feed the DSP only real line audio: free-run on silence until the
+        // far end's stream starts, then SKIP ticks with nothing new rather
+        // than inventing a silence block. An inserted block shifts the
+        // sample stream and derails the one-shot handshake; a skipped tick
+        // just lets this side self-clock with the far end's arrival rate.
+        //
+        // The silence prime waits for actual media pickup. The engine's
+        // clocks are tick counters, so priming it at our own 200 OK would
+        // spend the origination tone window (and the far end's whole
+        // answer-tone budget) on a carrier path that is not carrying audio
+        // yet: a crowded or slow provider would then look exactly like a
+        // modem that never answered. Start on the first inbound packet, or
+        // after a short grace so a one-way path cannot hang the dial.
+        // Play-out gate, as on the inbound leg: fill the standing delay before
+        // the modem sees anything, so jitter is absorbed rather than turned into
+        // lost packets. The pickup grace still bounds the wait.
+        let feed = if !stream_started && jitter.len() > 0 && !jitter.ready() && media_open.elapsed() <= PICKUP_GRACE {
+            starved += 1;
+            None
+        } else {
+        match jitter.pop() {
+            Some(payload) => {
+                if !stream_started {
+                    // Media was already flowing when the loop first ran: the
+                    // engine starts on this real block, not on a silence
+                    // prime. Log it so every dial reports its pickup time.
+                    tracing::info!(
+                        number,
+                        pickup_ms = media_open.elapsed().as_millis() as u64,
+                        on_pickup = true,
+                        "the modem engine starts at media pickup"
+                    );
+                }
+                stream_started = true;
+                Some(payload)
+            }
+            None if !stream_started => {
+                let waited = media_open.elapsed();
+                if rx_seen || waited > PICKUP_GRACE {
+                    stream_started = true;
+                    tracing::info!(
+                        number,
+                        pickup_ms = waited.as_millis() as u64,
+                        on_pickup = rx_seen,
+                        "the modem engine starts at media pickup"
+                    );
+                    Some(silence.clone())
+                } else {
+                    None
+                }
+            }
+            None => {
+                starved += 1;
+                None
+            }
+        }
+        };
+        let mut rx_data: Vec<u8> = Vec::new();
+        if let Some(payload) = feed {
+            let mut samples = silence.clone();
+            let count = payload.len().min(samples.len());
+            samples[..count].copy_from_slice(&payload[..count]);
+            let audio = match dsp.process_audio(&samples) {
+                Ok(audio) => audio,
+                Err(err) => {
+                    tracing::warn!(%err, "the modem DSP stopped");
+                    break;
+                }
+            };
+
+            // The modem speaker: this engine's own transmitted audio, mixed
+            // with what the far end sent, at the gain the host commanded with
+            // ATL. A real modem plays both sides, so the handshake is audible
+            // even before the answering side emits anything.
+            if let Some(monitor) = monitor.as_mut() {
+                monitor.set_gain(context.speaker.gain());
+                // While the dialpad is playing it owns the speaker: two streams
+                // would otherwise queue twice the real time of audio and starve
+                // the device. Only while it is actually audible, though - a
+                // speakerphone muted with ATM2 must not lose the modem audio it
+                // would have heard had the pad never existed. The DSP never
+                // sees this: the line still gets every sample it was sent,
+                // dialpad or not.
+                let audible = context.speaker.audible(connected);
+                let dialling = audible
+                    && dialpad
+                        .as_ref()
+                        .is_some_and(|pad| pad.playing());
+                if !dialling && audible {
+                    monitor.push(&samples, &audio.tx_samples, alaw);
+                }
+            }
+            if !audio.events.is_empty() {
+                tracing::info!(number, events = ?audio.events, "dsp events");
+            }
+            // Per-block audio diagnostics: debug only (50 blocks a second).
+            tracing::debug!(
+                number,
+                jittered = jitter.len(),
+                rx_len = payload.len(),
+                rx_fnv = fnv64(&samples),
+                tx_fnv = fnv64(&audio.tx_samples),
+                "dsp io"
+            );
+            // Transmit every block, padded with line silence: gaps break
+            // modem training and idle NAT bindings.
+            let mut frame = audio.tx_samples;
+            frame.resize(FRAME_SAMPLES, silence_byte);
+            if let Err(err) = call.media.send_samples(call.payload_type, &frame, false) {
+                if err.kind() != std::io::ErrorKind::NotConnected {
+                    tracing::debug!(number, "the RTP send failed while dialling out");
+                    break;
+                }
+                // No peer media address yet; keep the line going.
+            }
+            rx_data = audio.rx_data;
+        } else if !stream_started {
+            // Still awaiting pickup, so the engine got no block this tick -
+            // but keep transmitting line silence regardless. The carrier
+            // only opens the return path once it sees our RTP (idle NAT
+            // bindings), so withholding TX here would mean waiting for
+            // media that our own silence is what triggers.
+            let frame = silence.clone();
+            if let Err(err) = call.media.send_samples(call.payload_type, &frame, false) {
+                if err.kind() != std::io::ErrorKind::NotConnected {
+                    tracing::debug!(
+                        number,
+                        "the RTP silence send failed while awaiting pickup"
+                    );
+                    break;
+                }
+            }
+        }
+        if !rx_data.is_empty() {
+            if let Err(err) = port
+                .write_all(&rx_data)
+                .and_then(|()| port.flush())
+            {
+                tracing::debug!(%err, "writing the dialled call's data failed");
+                break;
+            }
+        }
+
+        // The modem state and the call state stay separate: the call is up
+        // long before the modem reaches data mode, and the dialler only
+        // learns the call is usable when the modem says CONNECT.
+        if dsp.line_state() == ModemLineState::Connected && !connected {
+            connected = true;
+            // Speaker off at carrier, like a real modem.
+            // ATM0 (and no command) closes the speaker when the link trains;
+            // ATM1 leaves it open for the whole call.
+            if !context.speaker.audible(true) {
+                monitor = None;
+            }
+            let reply = port.connect_reply();
+            let _ = port.write_all(reply.as_bytes()).and_then(|()| port.flush());
+            // The number an operator actually wants: what the link trained at,
+            // whether V.8 was used, and what the network cost us getting there.
+            // Logged here rather than only at teardown, because a call that is
+            // still up when the process exits never reaches teardown.
+            let (got, late, overflow, depth) = jitter.quality();
+            match dsp.status() {
+                Ok(status) => tracing::info!(
+                    number,
+                    rx_bps = status.rx_bps,
+                    tx_bps = status.tx_bps,
+                    modulation = status.modulation,
+                    used_v8 = status.used_v8,
+                    rtp_packets = got,
+            rtp_late_dropped = late,
+                    rtp_overflow_dropped = overflow,
+                    rtp_max_depth_pkts = depth,
+                    rtp_starved_ticks = starved,
+                    prefetch_pkts = prefetch,
+                    "the dialled call reached data mode"
+                ),
+                Err(err) => {
+                    tracing::info!(number, %err, "the dialled call reached data mode")
+                }
+            }
+        }
+        if dsp.line_state() == ModemLineState::Hangup {
+            tracing::info!(number, "the dialled call cleared down");
+            break;
+        }
+
+        // Fixed 20 ms playout clock. A deep backlog is fast-forwarded
+        // on the next iteration instead of slept off: the DSP clocks
+        // on samples, so catching up is a fast-forward, not a drop.
+        tick += Duration::from_millis(20);
+        let now = Instant::now();
+        if jitter.len() > jitter.prefetch() + 2 {
+            tick = now;
+        } else if tick > now {
+            std::thread::sleep(tick - now);
+        } else {
+            tick = now;
+        }
+    }
+
+    let (got, late, overflow, depth) = jitter.quality();
+    tracing::info!(
+        number,
+        prefetch_pkts = prefetch,
+        rtp_packets = got,
+        rtp_late_dropped = late,
+        rtp_overflow_dropped = overflow,
+        rtp_max_depth_pkts = depth,
+        rtp_starved_ticks = starved,
+        "media quality of the dialled leg"
+    );
+    let _ = dsp.cleardown();
+    let _ = dsp.shutdown();
+    let _ = client.hangup(&call);
+    write_cleared(port);
+    tracing::info!(number, "the SIP dial finished");
+    Ok(())
+}
+
+
+/// Cheap content digest for the audio-block diagnostics: full-stream
+/// identity without logging 160 bytes per block.
+fn fnv64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Build the modem DSP configuration for a call.
+fn dsp_config(
+    settings: &ModemDspSettings,
+    program: PathBuf,
+    role: ModemRole,
+) -> ModemDspConfig {
+    ModemDspConfig {
+        program,
+        role,
+        alaw: settings.alaw,
+        tx_level: settings.tx_level,
+        max_down_bps: settings.max_down_bps,
+        max_up_bps: settings.max_up_bps,
+        modulations: settings.modulations,
+        rx_gain_permille: settings.rx_gain_permille,
+    }
+}
+
+/// Serve a caller that is on the line, using the services RetroWeb already
+/// has.
+///
+/// The dialled number is resolved exactly the way the serial modem resolves
+/// it: an explicit dial-plan route wins, then the phone-book routes, then
+/// the built-in table. A SIP caller and a serial caller reach the same
+/// services for the same number.
+pub(crate) fn serve_caller(
+    state: &Arc<AppState>,
+    port: &mut dyn ModemPort,
+    number: &str,
+    transparent_http_proxy: SocketAddrV4,
+) {
+    let settings = match state.settings.try_read() {
+        Ok(settings) => settings.clone(),
+        Err(_) => return,
+    };
+    let bbs_data_dir = state.data_dir.join("bbs");
+    let mail_proxy = state
+        .mail_store
+        .active_ports
+        .try_read()
+        .ok()
+        .map(|ports| serial_nat::tcp::MailProxyPorts {
+            smtp: ports.smtp.first().copied(),
+            pop3: ports.pop3.first().copied(),
+            imap: ports.imap.first().copied(),
+        })
+        .filter(|ports| ports.smtp.is_some() || ports.pop3.is_some() || ports.imap.is_some());
+    let dial_plan = &settings.dial_plan;
+    let routes = &settings.modem_custom_dials;
+    let stop = AtomicBool::new(false);
+
+    let planned = dial_plan.resolve(number);
+    let explicit = dial_plan.explicit_route(number);
+    let explicit_program = explicit.and_then(|route| {
+        (route.action == crate::dial_plan::DialAction::Program && !route.command.trim().is_empty())
+            .then(|| crate::config::DialProgramRoute {
+                label: route.label.clone(),
+                route_type: route.route_type.clone(),
+                dial_number: route.number.clone(),
+                command: route.command.clone(),
+                sip_trunk: route.sip_trunk.clone(),
+                modem_mode: route.modem_mode.clone(),
+            })
+    });
+    let legacy_program = if explicit_program.is_some() {
+        None
+    } else {
+        crate::modem_runtime::find_program_route(routes, number).cloned()
+    };
+
+    if let Some(route) = explicit_program.or(legacy_program) {
+        tracing::info!(number = %number, "serving the SIP caller with a program");
+        if route.route_type == "sip" {
+            // A phone-book entry that dials out over VoIP.
+            let context = SipDialContext {
+                data_dir: state.data_dir.clone(),
+                dsp: settings.modem_dsp.clone(),
+                sip: settings.sip_server.clone(),
+                lines: settings.sip_lines.clone(),
+                speaker: std::sync::Arc::new(crate::modem_sound::SpeakerSettings::default()),
+                sound: settings.modem_dial_sound_enabled,
+                latency_ms: settings.modem_latency_ms,
+            };
+            match run_sip_dial(
+                port,
+                &context,
+                &route.command,
+                number,
+                Some(&route.sip_trunk),
+                &route.modem_mode,
+                &stop,
+            )
+            {
+                Ok(()) => {}
+                Err(err) => tracing::warn!(number = %number, %err, "the SIP dial failed"),
+            }
+            return;
+        }
+        let result = if route.route_type == "telnet" {
+            crate::modem_telnet::run_telnet_dial(port, &route.command, 115_200, &stop)
+        } else if route.route_type == "console" {
+            crate::modem_runtime::run_console_dial(port, &route, 115_200, &stop)
+        } else {
+            crate::modem_runtime::run_program_dial(port, &route, 115_200, &stop)
+        };
+        if let Err(err) = result {
+            tracing::warn!(number = %number, %err, "custom modem dial failed");
+        }
+        return;
+    }
+
+    if matches!(planned, Some(DialKind::Bbs)) {
+        tracing::info!("serving the SIP caller with the bulletin board system");
+        if let Err(err) = crate::bbs::run(port, 115_200, &bbs_data_dir, &stop) {
+            tracing::warn!(%err, "the BBS session ended with an error");
+        }
+        return;
+    }
+
+    if let Some(DialKind::Sip { target, .. }) = &planned {
+        // Outbound SIP origination: the caller dials a phone number (or a
+        // SIP address) and this call becomes the dialler's line to it. The
+        // modem DSP bridges the two legs, exactly like the serial modem's
+        // dial-out over VoIP.
+        tracing::info!(
+            number = %number,
+            target = %target,
+            "serving the SIP caller with an outbound SIP dial"
+        );
+        let context = SipDialContext {
+            data_dir: state.data_dir.clone(),
+            dsp: settings.modem_dsp.clone(),
+            sip: settings.sip_server.clone(),
+            lines: settings.sip_lines.clone(),
+            speaker: std::sync::Arc::new(crate::modem_sound::SpeakerSettings::default()),
+            sound: settings.modem_dial_sound_enabled,
+            latency_ms: settings.modem_latency_ms,
+        };
+        let trunk = explicit.and_then(|route| {
+            route.sip_trunk.is_set().then_some(&route.sip_trunk)
+        });
+        let modem_mode = explicit.map(|route| route.modem_mode.as_str()).unwrap_or("");
+        match run_sip_dial(port, &context, target, number, trunk, modem_mode, &stop) {
+            Ok(()) => {}
+            Err(err) => tracing::warn!(number = %number, %err, "the SIP dial failed"),
+        }
+        return;
+    }
+
+    // Every other route is a PPP session, the same one the serial modem
+    // gives.
+    let profile = match planned {
+        Some(DialKind::Ppp(profile)) => profile,
+        _ => PppProfile::full_shaped(),
+    };
+    let link_profile = crate::modem_link::LinkProfile::for_modem(settings.modem_link_profile);
+    let shaped = if profile.shaped { link_profile } else { None };
+    let result = run_ppp_service(
+        port,
+        115_200,
+        shaped,
+        profile
+            .transparent_http_proxy
+            .then_some(transparent_http_proxy),
+        profile.proxy_8080,
+        profile.transparent_mail_proxy.then_some(mail_proxy).flatten(),
+        profile.direct_network,
+        if profile.direct_network {
+            None
+        } else if settings.browservice_enabled {
+            Some(settings.browservice_port)
+        } else {
+            None
+        },
+        &stop,
+    );
+    if let Err(err) = result {
+        tracing::warn!(%err, "the SIP PPP session ended with an error");
+    }
+}
+
+/// The number the caller dialled, taken from the request URI.
+fn dialled_number(call: &SipCall) -> String {
+    let uri = call.request_uri.clone();
+    if let Some(parsed) = crate::sip::SipUri::parse(&uri) {
+        if let Some(user) = parsed.user {
+            return user;
+        }
+    }
+    // Fall back to the `To` header.
+    let to = call.to.clone();
+    if let Some(start) = to.find('<') {
+        if let Some(end) = to[start..].find('>') {
+            let inner = &to[start + 1..start + end];
+            if let Some(parsed) = crate::sip::SipUri::parse(inner) {
+                if let Some(user) = parsed.user {
+                    return user;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// Keep the settings honest: the SIP server needs a port and the DSP needs
+/// to be reachable.
+pub fn apply_settings(settings: &mut RuntimeSettings) {
+    if settings.sip_server.rtp_port_start > settings.sip_server.rtp_port_end {
+        std::mem::swap(
+            &mut settings.sip_server.rtp_port_start,
+            &mut settings.sip_server.rtp_port_end,
+        );
+    }
+    if settings.sip_server.ring_timeout_seconds == 0 {
+        settings.sip_server.ring_timeout_seconds = 30;
+    }
+    for line in &mut settings.sip_lines {
+        line.label = line.label.trim().chars().take(120).collect();
+        line.server = line.server.trim().chars().take(256).collect();
+        line.username = line.username.trim().chars().take(120).collect();
+        line.realm = line.realm.trim().chars().take(256).collect();
+        line.advertise_address = line.advertise_address.trim().chars().take(64).collect();
+        line.attached_number = line.attached_number.trim().chars().take(64).collect();
+        line.registration_seconds = line.registration_seconds.clamp(60, 86_400);
+        line.refresh_seconds = line
+            .refresh_seconds
+            .clamp(30, line.registration_seconds);
+    }
+    for account in &mut settings.sip_server.accounts {
+        account.username = account.username.trim().chars().take(120).collect();
+        account.realm = account.realm.trim().chars().take(120).collect();
+    }
+    settings.sip_server.rtp_port_start = settings.sip_server.rtp_port_start.max(1024);
+    settings.sip_server.rtp_port_end = settings
+        .sip_server
+        .rtp_port_end
+        .max(settings.sip_server.rtp_port_start);
+    settings.modem_dsp.tx_level = settings.modem_dsp.tx_level.clamp(0, 32_767);
+    settings.modem_dsp.rx_gain_permille = settings.modem_dsp.rx_gain_permille.clamp(100, 4_000);
+    settings.modem_dsp.max_down_bps = settings.modem_dsp.max_down_bps.clamp(0, 33_600);
+    settings.modem_dsp.max_up_bps = settings.modem_dsp.max_up_bps.clamp(0, 33_600);
+}
+
+/// The G.711 law one leg must use, from the payload type its SDP negotiated.
+///
+/// `RETROWEB_FORCE_LAW` overrides the negotiation and says so at WARN level. The
+/// value is `alaw` or `mulaw`, optionally with `@orig` or `@answer` to hit one
+/// leg only, because a *consistent* wrong law still trains: what kills a modem
+/// is the two ends disagreeing. This exists so a codec mismatch can be
+/// reproduced on the loopback link instead of inferred from a paid call - a
+/// provider bridging two dialogues can leave each leg on a different law and
+/// forward the payload untranscoded, which turns every tone into periodic noise.
+/// Unset, this is exactly the negotiation it always was.
+fn forced_law(side: &str) -> Option<bool> {
+    let value = std::env::var("RETROWEB_FORCE_LAW").ok()?;
+    let (law, target) = match value.split_once('@') {
+        Some((law, target)) => (law, Some(target)),
+        None => (value.as_str(), None),
+    };
+    // `@orig` and `@originate` both name the originating leg: the whole point is
+    // to break one leg, so typing the target has to be low-friction.
+    if target.is_some_and(|want| !side.to_ascii_lowercase().starts_with(&want.to_ascii_lowercase())) {
+        return None;
+    }
+    if law.eq_ignore_ascii_case("alaw") {
+        Some(true)
+    } else if law.eq_ignore_ascii_case("mulaw") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn leg_is_alaw(payload_type: u8, side: &str) -> bool {
+    let negotiated = payload_type == 8;
+    match forced_law(side) {
+        Some(forced) => {
+            tracing::warn!(
+                side,
+                payload_type,
+                negotiated = if negotiated { "A-law" } else { "mu-law" },
+                forced = if forced { "A-law" } else { "mu-law" },
+                "RETROWEB_FORCE_LAW is overriding the negotiated codec"
+            );
+            forced
+        }
+        None => negotiated,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `RETROWEB_FORCE_LAW` is process-wide, so these must not run next to any
+    /// other test that reads the environment.
+    static LAW_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn the_law_follows_the_negotiated_payload_type() {
+        let _serial = LAW_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        std::env::remove_var("RETROWEB_FORCE_LAW");
+        assert!(!leg_is_alaw(0, "originate"), "PT 0 is mu-law");
+        assert!(leg_is_alaw(8, "answer"), "PT 8 is A-law");
+        // G.729 or anything else we cannot decode: stay on the offered mu-law.
+        assert!(!leg_is_alaw(18, "originate"));
+    }
+
+    #[test]
+    fn the_codec_override_wins_and_a_bad_value_does_nothing() {
+        let _serial = LAW_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        std::env::set_var("RETROWEB_FORCE_LAW", "alaw");
+        assert!(leg_is_alaw(0, "originate"), "the override must beat the SDP");
+        assert!(leg_is_alaw(8, "answer"), "and it must apply to both legs");
+        std::env::set_var("RETROWEB_FORCE_LAW", "MULAW");
+        assert!(!leg_is_alaw(8, "answer"), "and it must be case-insensitive");
+        std::env::set_var("RETROWEB_FORCE_LAW", "g729");
+        assert!(leg_is_alaw(8, "answer"), "an unknown value changes nothing");
+        assert!(!leg_is_alaw(0, "originate"), "an unknown value changes nothing");
+        std::env::remove_var("RETROWEB_FORCE_LAW");
+    }
+
+    #[test]
+    fn the_codec_override_can_hit_one_leg_only() {
+        // Two ends agreeing on the wrong law still trains; the failure mode is
+        // the disagreement, so a reproduction has to break exactly one leg.
+        let _serial = LAW_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        std::env::set_var("RETROWEB_FORCE_LAW", "alaw@answer");
+        assert!(leg_is_alaw(0, "answer"), "the named leg obeys the override");
+        assert!(!leg_is_alaw(0, "originate"), "the other leg is untouched");
+        assert!(leg_is_alaw(8, "originate"), "and still follows its SDP");
+        std::env::set_var("RETROWEB_FORCE_LAW", "mulaw@ORIG");
+        assert!(!leg_is_alaw(8, "originate"), "a short target names its leg");
+        assert!(leg_is_alaw(8, "answer"), "and the other leg still follows its SDP");
+        std::env::set_var("RETROWEB_FORCE_LAW", "alaw@originate");
+        assert!(leg_is_alaw(0, "originate"), "the long target works too");
+        assert!(!leg_is_alaw(0, "answer"), "and leaves the answer leg alone");
+        std::env::remove_var("RETROWEB_FORCE_LAW");
+    }
+
+    #[test]
+    fn the_dsp_settings_build_a_configuration() {
+        let settings = ModemDspSettings::default();
+        let config = dsp_config(
+            &settings,
+            PathBuf::from("/tmp/retroweb-modem-dsp"),
+            ModemRole::Answer,
+        );
+        assert_eq!(config.role, ModemRole::Answer);
+        assert_eq!(config.rx_gain_permille, 1000);
+    }
+
+    #[test]
+    fn the_byte_pipe_moves_bytes_in_both_directions() {
+        let pipe = BytePipe::default();
+        pipe.push_to_modem(b"out");
+        pipe.push_from_modem(b"in");
+        assert_eq!(pipe.take_to_modem(16), b"out".to_vec());
+        assert_eq!(pipe.take_to_modem(16), Vec::<u8>::new());
+    }
+}

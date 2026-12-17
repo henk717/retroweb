@@ -1,0 +1,14 @@
+[Unit]
+Description=RetroWeb Self-Hosted 1990s Web Proxy, Startpage Emulator & RSS Studio
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/retroweb
+ExecStart=/opt/retroweb/bin/retroweb.com run -c /opt/retroweb/config.toml
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

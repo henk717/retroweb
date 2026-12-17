@@ -1,0 +1,29 @@
+# RetroWeb DOS door example (no game is included).
+#
+# Copy the _example-door folder to a new folder, e.g. data/bbs-doors/my-game/.
+# Copy the installed DOS game's files into that new folder, next to door.toml.
+# Edit the fields below to match the game's own setup instructions.
+# The executable must be a .EXE, .COM or .BAT file directly in the game folder;
+# use its exact filename, including capitalization on Linux.
+#
+# The experimental portable door runner is built in; no DOSBox installation
+# or second physical COM port is needed. Do not use the folder name
+# _example-door for your game; that folder is not listed.
+
+# Name displayed in the BBS door menu:
+name = "My DOS Door"
+
+# The game's installed DOS program, not a Windows program or a ZIP archive:
+executable = "GAME.EXE"
+
+# Optional DOS command-line arguments, each in its own quoted string.
+# For example, a game requiring a node argument might use ["/NODE=1"].
+arguments = []
+
+# Choose the drop file your game is configured to read. The door runner supports
+# "DOOR.SYS" or "DORINFO1.DEF" and generates it for each call.
+drop_file = "DOOR.SYS"
+
+# Configure the game itself for COM1 and the same drop file. Some games need
+# extra drivers such as FOSSIL; those are not yet supported or verified here.
+# Game data may be updated during play. Back up your game files and saves.
