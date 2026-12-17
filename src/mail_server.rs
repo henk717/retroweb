@@ -23,6 +23,7 @@ pub enum MailProvider {
     Aol,
     Prodigy,
     MindSpring,
+    Yahoo,
 }
 
 impl MailProvider {
@@ -32,6 +33,7 @@ impl MailProvider {
             Self::Aol => "aol.com",
             Self::Prodigy => "prodigy.net",
             Self::MindSpring => "mindspring.com",
+            Self::Yahoo => "yahoo.com",
         }
     }
 
@@ -41,6 +43,7 @@ impl MailProvider {
             Self::Aol => "America Online (AOL NetMail)",
             Self::Prodigy => "Prodigy Internet Mail",
             Self::MindSpring => "MindSpring PostOffice",
+            Self::Yahoo => "Yahoo! Mail",
         }
     }
 
@@ -286,6 +289,25 @@ and via Netscape Communicator, Eudora Light, or Outlook Express:\r\n\r\n\
   IMAP4 Port  : {imap_p}\r\n\r\n\
 Send a test memo anytime to echo@prodigy.net!\r\n\r\n\
 -- Prodigy Internet Member Services (White Plains, NY)\r\n"
+                ),
+            ),
+            MailProvider::Yahoo => (
+                "The Yahoo! Mail Team <mail-feedback@yahoo.com>",
+                "Welcome to Yahoo! Mail - The best web-based e-mail!",
+                format!(
+                    "Hi {disp_name},\r\n\r\n\
+Welcome to Yahoo! Mail! Your address {email} is ready to use right away, both \
+from any web browser (http://mail.yahoo.com/) and from ordinary mail programs:\r\n\r\n\
+=== DESKTOP MAIL CLIENT SETTINGS ===\r\n\
+  Account / Login : {email}\r\n\
+  POP3 Server     : <RetroWeb-Host-IP> (Port {pop_p})\r\n\
+  SMTP Server     : <RetroWeb-Host-IP> (Port {smtp_p})\r\n\
+  IMAP4 Server    : <RetroWeb-Host-IP> (Port {imap_p})\r\n\r\n\
+You have 100 MB of storage and a 10 MB message limit. Send yourself a test letter \
+from the web mailbox!\r\n\r\n\
+The Yahoo! Mail Team\r\n\r\n\
+Do not respond to e-mail asking for your password. Yahoo! will never ask for \
+it by e-mail.\r\n"
                 ),
             ),
             MailProvider::MindSpring => (

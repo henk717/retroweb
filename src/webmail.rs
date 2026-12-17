@@ -16,6 +16,10 @@ mod aol_mail_2004;
 mod hotmail_explorer;
 #[path = "hotmail_2003.rs"]
 mod hotmail_2003;
+#[path = "yahoo_mail.rs"]
+mod yahoo_mail;
+#[path = "yahoo_mail_2004.rs"]
+mod yahoo_mail_2004;
 
 use crate::http_wire::{html_escape, parse_query_params, HttpResponse, ParsedRequest};
 use crate::mail_server::{MailAccount, MailMessage, MailProvider, MailStore};
@@ -28,6 +32,9 @@ struct BrandTheme {
     hotmail_unread_only: bool,
     aol_old_mail: bool,
     aol_2004: bool,
+    /// Yahoo! Mail 2004: the tabbed "Mail Beta" chrome instead of the 1999 frame.
+    yahoo_2004: bool,
+    yahoo_old_mail: bool,
     base_url: &'static str,
     portal_url: &'static str,
     cookie_name: &'static str,
@@ -43,6 +50,8 @@ impl BrandTheme {
     fn for_provider(p: MailProvider) -> Self {
         match p {
             MailProvider::Hotmail => Self {
+                yahoo_2004: false,
+                yahoo_old_mail: false,
                 provider: MailProvider::Hotmail,
                 hotmail_2003: false,
                 hotmail_explorer: false,
@@ -60,6 +69,8 @@ impl BrandTheme {
                 tagline: "The World's FREE Web-Based E-Mail",
             },
             MailProvider::Aol => Self {
+                yahoo_2004: false,
+                yahoo_old_mail: false,
                 provider: MailProvider::Aol,
                 hotmail_2003: false,
                 hotmail_explorer: false,
@@ -77,6 +88,8 @@ impl BrandTheme {
                 tagline: "AOL NetMail -- Read Your AOL Mail Anywhere on the Web!",
             },
             MailProvider::Prodigy => Self {
+                yahoo_2004: false,
+                yahoo_old_mail: false,
                 provider: MailProvider::Prodigy,
                 hotmail_2003: false,
                 hotmail_explorer: false,
@@ -94,6 +107,8 @@ impl BrandTheme {
                 tagline: "Prodigy Internet Personal Mail & Messaging",
             },
             MailProvider::MindSpring => Self {
+                yahoo_2004: false,
+                yahoo_old_mail: false,
                 provider: MailProvider::MindSpring,
                 hotmail_2003: false,
                 hotmail_explorer: false,
@@ -109,6 +124,25 @@ impl BrandTheme {
                 accent_fg: "#FFFFFF",
                 logo_asset: "/__retroweb__/asset/mindspring_logo.gif",
                 tagline: "MindSpring PostOffice WebMail",
+            },
+            MailProvider::Yahoo => Self {
+                provider: MailProvider::Yahoo,
+                yahoo_2004: false,
+                yahoo_old_mail: false,
+                hotmail_2003: false,
+                hotmail_explorer: false,
+                hotmail_unread_only: false,
+                aol_old_mail: false,
+                aol_2004: false,
+                base_url: "http://mail.yahoo.com",
+                portal_url: "http://www.yahoo.com/",
+                cookie_name: "rw_yahoo_sid",
+                banner_bg: "#7A75C9",
+                sidebar_bg: "#E1E6F5",
+                accent_bg: "#FF9900",
+                accent_fg: "#FFFFFF",
+                logo_asset: "/__retroweb__/asset/99_logo.gif",
+                tagline: "Yahoo! Mail - The best web-based email!",
             },
         }
     }
@@ -171,6 +205,21 @@ pub fn match_webmail_route(host: &str, path_and_query: &str) -> Option<(MailProv
         }
     }
 
+    // 5. Yahoo! Mail. `mail.yahoo.com` answered with the archived
+    //    `login.yahoo.com/config/mail` page until you signed in, so both hosts
+    //    (and the subdomains that page links to) share one mailbox handler.
+    //    `www.yahoo.com` is deliberately *not* matched here: its `/Mail/` page is
+    //    a portal page and belongs to `yahoo_home`.
+    if h == "mail.yahoo.com"
+        || h == "login.yahoo.com"
+        || h == "compose.mail.yahoo.com"
+        || h == "edit.yahoo.com"
+        || h == "billing.mail.yahoo.com"
+        || h.ends_with(".mail.yahoo.com")
+    {
+        return Some((MailProvider::Yahoo, path_and_query.to_string()));
+    }
+
     None
 }
 
@@ -214,7 +263,7 @@ pub async fn handle_webmail_http(
     provider: MailProvider, sub_path_and_query: &str, req: &ParsedRequest, store: &MailStore, studio_prefix_override: Option<&str>,
 ) -> HttpResponse {
     let r = handle_webmail_http_inner(provider, sub_path_and_query, req, store, studio_prefix_override).await;
-    if provider == MailProvider::Hotmail || provider == MailProvider::Aol { r.with_header("Vary", "User-Agent").with_header("Cache-Control", "no-store") } else { r }
+    if provider == MailProvider::Hotmail || provider == MailProvider::Aol || provider == MailProvider::Yahoo { r.with_header("Vary", "User-Agent").with_header("Cache-Control", "no-store") } else { r }
 }
 
 async fn handle_webmail_http_inner(
@@ -246,6 +295,11 @@ async fn handle_webmail_http_inner(
     theme.aol_2004 = provider == MailProvider::Aol && crate::startpages::windows_xp_or_newer(req.header("user-agent").unwrap_or(""));
     theme.aol_old_mail = provider == MailProvider::Aol && params.get("show").is_some_and(|s| s.eq_ignore_ascii_case("old"));
     theme.hotmail_unread_only = theme.hotmail_2003 && params.get("show").map(|s| s == "unread").unwrap_or(false);
+    // Yahoo: era from the client, exactly like the portal; "Old Mail" from ?show=.
+    theme.yahoo_2004 = provider == MailProvider::Yahoo
+        && crate::startpages::windows_xp_or_newer(req.header("user-agent").unwrap_or(""));
+    theme.yahoo_old_mail = provider == MailProvider::Yahoo
+        && params.get("show").is_some_and(|s| s.eq_ignore_ascii_case("old"));
 
     let sid_opt = params
         .get("sid")
@@ -539,6 +593,12 @@ fn render_landing_or_login(
 ) -> HttpResponse {
     let flash_html = build_flash_banner(info_flash, err_flash);
 
+    // Yahoo! Mail's sign-in page is the real archived capture, retargeted.
+    if theme.provider == MailProvider::Yahoo {
+        return crate::startpages::yahoo_home::mail_login(base_href, &flash_html, theme.yahoo_2004)
+            .with_header("Cache-Control", "no-store");
+    }
+
     let html = match theme.provider {
         MailProvider::Hotmail => format!(
             "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">\r\n\
@@ -710,6 +770,14 @@ async fn render_mailbox_ui(
     let mut msgs = store.list_folder_messages(&acc.email, folder).await;
     msgs.reverse(); // newest first
     let unread_cnt = msgs.iter().filter(|m| !m.seen).count();
+    if theme.provider == MailProvider::Yahoo {
+        let view = if theme.yahoo_old_mail { "old" } else { "new" };
+        return if theme.yahoo_2004 {
+            yahoo_mail_2004::mailbox(base_href, acc, sid, folder, &msgs, view, flash_info)
+        } else {
+            yahoo_mail::mailbox(base_href, acc, sid, folder, &msgs, view, flash_info)
+        };
+    }
     if theme.hotmail_explorer {
         return hotmail_explorer::mailbox(base_href, acc, sid, folder, &msgs, flash_info);
     }

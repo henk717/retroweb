@@ -807,6 +807,17 @@ fn try_serve_internal_asset(path_and_query: &str) -> Option<HttpResponse> {
             return Some(HttpResponse::ok("image/gif", gif, "retroweb-asset"));
         }
     }
+    // Archived artwork from the Yahoo! captures (portal and webmail pages alike).
+    if let Some(name) = path.strip_prefix("/__retroweb__/asset/") {
+        if let Some(bytes) = crate::startpages::yahoo_asset(name) {
+            let ty = if name.ends_with(".jpg") || name.ends_with(".jpeg") {
+                "image/jpeg"
+            } else {
+                "image/gif"
+            };
+            return Some(HttpResponse::ok(ty, bytes, "yahoo-archive-asset"));
+        }
+    }
     if let Some(name) = path
         .strip_prefix("/__retroweb__/icon/")
         .and_then(|s| s.strip_suffix(".gif"))
@@ -831,6 +842,7 @@ fn parse_studio_webmail_path(path_and_query: &str) -> Option<(MailProvider, Stri
         "aol" | "netmail" => MailProvider::Aol,
         "prodigy" => MailProvider::Prodigy,
         "mindspring" => MailProvider::MindSpring,
+        "yahoo" | "ymail" => MailProvider::Yahoo,
         _ => return None,
     };
     let sub_pq = if tail.starts_with('?') {
@@ -848,6 +860,7 @@ fn provider_slug(p: MailProvider) -> &'static str {
         MailProvider::Aol => "aol",
         MailProvider::Prodigy => "prodigy",
         MailProvider::MindSpring => "mindspring",
+        MailProvider::Yahoo => "yahoo",
     }
 }
 

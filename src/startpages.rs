@@ -27,6 +27,8 @@ mod aol_home;
 mod aol_sections;
 #[path = "netscape_home.rs"]
 mod netscape_home;
+#[path = "yahoo_home.rs"]
+pub(crate) mod yahoo_home;
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -69,12 +71,23 @@ impl StartpageKind {
     }
 }
 
+/// Serve one image from the archived Yahoo! captures, by file name.
+///
+/// The portal pages reference their artwork as `/assets/<name>` on the Yahoo!
+/// hosts; `yahoo_home` answers those itself. The webmail pages run on
+/// `mail.yahoo.com`, which the webmail handler owns, so they go through
+/// `/__retroweb__/asset/` and `proxy::try_serve_internal_asset` ends up here.
+pub(crate) fn yahoo_asset(name: &str) -> Option<&'static [u8]> {
+    yahoo_home::asset(name)
+}
+
 /// Match a host to one of the 6 emulated startpages (or `retroweb.org` shared utility host).
 pub fn classify_host(host: &str) -> Option<StartpageKind> {
     let h = host.trim().to_ascii_lowercase();
     match h.as_str() {
         "google.com" | "www.google.com" => Some(StartpageKind::Google),
-        "yahoo.com" | "www.yahoo.com" | "my.yahoo.com" | "news.yahoo.com" => {
+        "yahoo.com" | "www.yahoo.com" | "my.yahoo.com" | "news.yahoo.com" | "search.yahoo.com"
+        | "dir.yahoo.com" | "help.yahoo.com" | "weather.yahoo.com" => {
             Some(StartpageKind::Yahoo)
         }
         "msn.com" | "www.msn.com" | "home.microsoft.com" | "msnbc.com" | "www.msnbc.com" | "search.msn.com" | "www.search.msn.com" | "auto.search.msn.com" | "ie.search.msn.com" => {
@@ -207,7 +220,16 @@ pub async fn serve_emulated_startpage(
 
     match kind {
         StartpageKind::Google => render_google(state, path, &params, link_mode).await,
-        StartpageKind::Yahoo => render_yahoo(state, path, &params, link_mode).await,
+        StartpageKind::Yahoo => yahoo_home::route(
+            state,
+            host,
+            path,
+            &params,
+            link_mode,
+            req.header("user-agent"),
+        )
+        .await
+        .with_header("Vary", "User-Agent"),
         StartpageKind::Msn if host.eq_ignore_ascii_case("search.msn.com") || host.eq_ignore_ascii_case("www.search.msn.com") || host.eq_ignore_ascii_case("auto.search.msn.com") => {
             // IE address-bar AutoSearch supplies its text as MT, not q.
             // Normalize only for this host, leaving regular MSN search unchanged.
@@ -388,340 +410,6 @@ async fn render_google_pane(
 // ═════════════════════════════════════════════════════════════════════════════
 // 2. YAHOO! (1996/1997) — yahoo.com / www.yahoo.com
 // ═════════════════════════════════════════════════════════════════════════════
-
-async fn render_yahoo(
-    state: &AppState,
-    path: &str,
-    params: &HashMap<String, String>,
-    mode: LinkMode,
-) -> HttpResponse {
-    let articles = ensure_feeds_fresh(state).await;
-
-    // Yahoo! Search delegates or renders Yahoo-styled search
-    if let Some(q) = params
-        .get("p")
-        .or_else(|| params.get("q"))
-        .filter(|s| !s.trim().is_empty())
-    {
-        let hits = run_unified_search(state, q, mode).await;
-        let mut list = String::new();
-        for h in hits.iter().take(20) {
-            list.push_str(&format!(
-                "<li><a href=\"{href}\"><b>{title}</b></a> -- {desc} <font size=\"1\" color=\"#006600\">[{badge}]</font></li>\r\n",
-                href = html_escape(&h.href),
-                title = html_escape(&h.title),
-                desc = html_escape(&h.snippet),
-                badge = html_escape(&h.badge),
-            ));
-        }
-        let (action, hidden) = form_target("http://www.yahoo.com/search", mode);
-        let html = format!(
-            r##"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 3.2 Final//EN">
-<html><head><title>Yahoo! Search Results for {q_esc}</title></head>
-<body bgcolor="#FFFFFF" text="#000000" link="#0000EE" vlink="#551A8B">
-<center><a href="{home}"><img src="{logo}" width="256" height="68" border="0" alt="Yahoo!"></a>
-<form method="GET" action="{action}">{hidden}
-<input type="text" name="p" size="34" value="{q_esc}"> <input type="submit" value="Yahoo! Search">
-</form></center>
-<hr size="1" noshade>
-<font face="Arial, Helvetica" size="3"><b>Yahoo! Matches for "<u>{q_esc}</u>" ({cnt} found):</b></font>
-<ul><font face="Times New Roman, Times" size="3">{list}</font></ul>
-{bar}
-</body></html>"##,
-            q_esc = html_escape(q),
-            home = href("http://www.yahoo.com/", mode),
-            logo = href("http://www.yahoo.com/logos/yahoo.gif", mode),
-            action = action,
-            hidden = hidden,
-            cnt = hits.len(),
-            list = list,
-            bar = startpage_footer_bar(mode),
-        );
-        return HttpResponse::ok(
-            "text/html; charset=utf-8",
-            html.into_bytes(),
-            "startpage-yahoo",
-        );
-    }
-
-    // Yahoo! News Reader (`/news?id=...` or `/news`)
-    if path.starts_with("/news") {
-        if let Some(id) = params.get("id") {
-            if let Some(art) = articles.iter().find(|a| &a.id == id) {
-                return render_portal_article_page(
-                    state,
-                    art,
-                    "Yahoo! News",
-                    "#990000",
-                    "#FFFFCC",
-                    "http://www.yahoo.com/",
-                    "http://www.yahoo.com/news",
-                    "http://www.yahoo.com/logos/yahoo.gif",
-                    mode,
-                    "startpage-yahoo",
-                )
-                .await;
-            }
-        }
-        let cat_filter = params.get("cat").map(|s| s.as_str()).unwrap_or("");
-        let mut rows = String::new();
-        for art in articles
-            .iter()
-            .filter(|a| cat_filter.is_empty() || a.category.eq_ignore_ascii_case(cat_filter))
-            .take(30)
-        {
-            let art_href = href(&format!("http://www.yahoo.com/news?id={}", art.id), mode);
-            rows.push_str(&format!(
-                "<p>&bull; <a href=\"{art_href}\"><b>{title}</b></a> <font size=\"2\" color=\"#666666\">({src} - {pubd})</font><br>\r\n\
-                <font size=\"2\">{sum}</font></p>\r\n",
-                title = html_escape(&art.title),
-                src = html_escape(&art.source_name),
-                pubd = html_escape(&art.published),
-                sum = html_escape(&art.summary),
-            ));
-        }
-        let html = format!(
-            r##"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 3.2 Final//EN">
-<html><head><title>Yahoo! News -- Top Headlines</title></head>
-<body bgcolor="#FFFFFF" text="#000000" link="#0000EE" vlink="#551A8B">
-<center><a href="{home}"><img src="{logo}" width="256" height="68" border="0" alt="Yahoo!"></a><br>
-<font face="Arial, Helvetica" size="4" color="#990000"><b>Yahoo! News &amp; Live RSS Wire</b></font></center>
-<hr size="1" noshade>
-<blockquote><font face="Times New Roman, Times" size="3">{rows}</font></blockquote>
-{bar}
-</body></html>"##,
-            home = href("http://www.yahoo.com/", mode),
-            logo = href("http://www.yahoo.com/logos/yahoo.gif", mode),
-            rows = rows,
-            bar = startpage_footer_bar(mode),
-        );
-        return HttpResponse::ok(
-            "text/html; charset=utf-8",
-            html.into_bytes(),
-            "startpage-yahoo",
-        );
-    }
-
-    // Yahoo! Directory Category Drill-Down (`/dir?cat=...`)
-    if path == "/dir" {
-        let cat = params.get("cat").map(|s| s.as_str()).unwrap_or("Computers");
-        let settings = state.settings.read().await.clone();
-        let local_sites = list_local_sites(&state.data_dir).await;
-        let mut items = String::new();
-        for r in &settings.domain_rules {
-            if r.mode != DomainMode::Block
-                && (cat == "All"
-                    || r.category
-                        .to_ascii_lowercase()
-                        .contains(&cat.to_ascii_lowercase()))
-            {
-                let u = href(&format!("http://{}/", r.domain), mode);
-                let label = if r.title.is_empty() {
-                    &r.domain
-                } else {
-                    &r.title
-                };
-                items.push_str(&format!(
-                    "<li><a href=\"{u}\"><b>{}</b></a> -- <code>http://{}/</code> <i>({} archive)</i></li>\r\n",
-                    html_escape(label),
-                    html_escape(&r.domain),
-                    html_escape(&r.era)
-                ));
-            }
-        }
-        if cat == "Homesteads" || cat == "All" {
-            for s in &local_sites {
-                let u = href(&format!("http://{}/", s.domain), mode);
-                items.push_str(&format!(
-                    "<li><a href=\"{u}\"><b>{}</b></a> -- Locally hosted site ({} files)</li>\r\n",
-                    html_escape(&s.domain),
-                    s.file_count
-                ));
-            }
-        }
-        if items.is_empty() {
-            items.push_str(
-                "<li>No sites listed in this subcategory yet. Add one in RetroWeb Studio!</li>",
-            );
-        }
-        let html = format!(
-            r##"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 3.2 Final//EN">
-<html><head><title>Yahoo! - {cat}</title></head>
-<body bgcolor="#FFFFFF" text="#000000" link="#0000EE" vlink="#551A8B">
-<center><a href="{home}"><img src="{logo}" width="256" height="68" border="0" alt="Yahoo!"></a></center>
-<hr size="1" noshade>
-<font face="Arial, Helvetica" size="3"><a href="{home}">Top</a> : <b>{cat}</b></font>
-<ul><font face="Times New Roman, Times" size="3">{items}</font></ul>
-{bar}
-</body></html>"##,
-            cat = html_escape(cat),
-            home = href("http://www.yahoo.com/", mode),
-            logo = href("http://www.yahoo.com/logos/yahoo.gif", mode),
-            items = items,
-            bar = startpage_footer_bar(mode),
-        );
-        return HttpResponse::ok(
-            "text/html; charset=utf-8",
-            html.into_bytes(),
-            "startpage-yahoo",
-        );
-    }
-
-    // Main 1996/1997 Yahoo! Directory Homepage
-    let mut news_bullets = String::new();
-    for art in articles.iter().take(6) {
-        let u = href(&format!("http://www.yahoo.com/news?id={}", art.id), mode);
-        news_bullets.push_str(&format!(
-            "&bull; <a href=\"{u}\">{}</a> <font size=\"1\" color=\"#666666\">[{}]</font><br>\r\n",
-            html_escape(&art.title),
-            html_escape(&art.source_name)
-        ));
-    }
-    let (action, hidden) = form_target("http://www.yahoo.com/search", mode);
-
-    let html = format!(
-        r##"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 3.2 Final//EN">
-<html>
-<head><title>Yahoo!</title></head>
-<body bgcolor="#FFFFFF" text="#000000" link="#0000EE" vlink="#551A8B" alink="#FF0000">
-<center>
-<img src="{logo}" width="256" height="68" border="0" alt="Yahoo!"><br>
-<table width="600" border="0" cellpadding="3" cellspacing="0" bgcolor="#FFEEAA">
-<tr><td align="center">
-<font face="Arial, Helvetica" size="2">
-[ <a href="{whats_new}"><b>What's New</b></a> |
-<a href="{cool}"><b>What's Cool</b></a> |
-<a href="{news}"><b>Today's News</b></a> |
-<a href="{rand}"><b>Random Yahoo! Link</b></a> |
-<a href="{gb}"><b>Guestbook</b></a> ]
-</font>
-</td></tr>
-</table>
-<form method="GET" action="{action}">
-{hidden}
-<input type="text" name="p" size="34" value="">
-<input type="submit" value="Search">
-<font face="Arial, Helvetica" size="2"><a href="{google}">Google! Search</a></font>
-</form>
-</center>
-
-<center>
-<table width="620" border="0" cellpadding="6" cellspacing="0">
-<tr valign="top">
-<td width="64%">
-<table width="100%" border="0" cellpadding="4" cellspacing="0">
-<tr valign="top">
-<td width="50%">
-<font face="Times New Roman, Times" size="3">
-<p>&bull; <a href="{c_comp}"><b>Computers and Internet</b></a><br>
-<font size="2"><a href="{w3}">W3C</a>, <a href="{slashdot}">Slashdot</a>, <a href="{mozilla}">Mozilla</a>, <a href="{linux}">Linux</a>, <a href="{ftp}">Shareware FTP</a>...</font></p>
-
-<p>&bull; <a href="{c_ent}"><b>Entertainment &amp; Games</b></a><br>
-<font size="2"><a href="{idsoft}">id Software</a>, <a href="{bnet}">Battle.net</a>, <a href="{gamespot}">GameSpot</a>, <a href="{spacejam}">Space Jam</a>...</font></p>
-
-<p>&bull; <a href="{c_news}"><b>News and Media</b></a><br>
-<font size="2"><a href="{news}">Yahoo! Headlines</a>, <a href="{msn}">MSN News</a>, <a href="{cnn}">CNN '98</a>, <a href="{wired}">Wired</a>...</font></p>
-
-<p>&bull; <a href="{c_portals}"><b>Startpages, ISPs &amp; Free Webmail</b></a><br>
-<font size="2"><a href="{msn}">MSN.com</a>, <a href="{hotmail}">Hotmail</a>, <a href="{aol}">AOL.com</a>, <a href="{prodigy}">Prodigy</a>, <a href="{mindspring}">MindSpring</a>...</font></p>
-</font>
-</td>
-<td width="50%">
-<font face="Times New Roman, Times" size="3">
-<p>&bull; <a href="{c_sci}"><b>Science &amp; Space</b></a><br>
-<font size="2"><a href="{nasa}">NASA</a>, <a href="{mind_ref}">Reference Desk</a>, <a href="{wiki}">Encyclopedia</a>...</font></p>
-
-<p>&bull; <a href="{c_home}"><b>Society &amp; Local Homesteads</b></a><br>
-<font size="2"><a href="{cyber}">CyberCafe '96</a>, <a href="{geocities}">GeoCities</a>, <a href="{prodigy_bbs}">Prodigy BBS</a>...</font></p>
-
-<p>&bull; <a href="{c_all}"><b>Complete A-Z Retro Directory</b></a><br>
-<font size="2">Browse every archived &amp; locally hosted domain...</font></p>
-
-<p>&bull; <a href="{status}"><b>RetroWeb Proxy &amp; Bookmarks</b></a><br>
-<font size="2"><a href="{bm}">Download BOOKMARK.HTM</a>, <a href="{status}">Win95 Setup</a>...</font></p>
-</font>
-</td>
-</tr>
-</table>
-</td>
-
-<td width="36%" bgcolor="#F7F7EE">
-<table width="100%" border="1" cellpadding="5" cellspacing="0" bgcolor="#FFFFFF">
-<tr bgcolor="#990000"><td><font face="Arial, Helvetica" size="2" color="#FFFFFF"><b>In the News (Live RSS)</b></font></td></tr>
-<tr><td>
-<font face="Arial, Helvetica" size="2">
-{news_bullets}
-<hr size="1">
-<div align="right"><a href="{news}"><b>More Headlines...</b></a></div>
-</font>
-</td></tr>
-</table>
-<br>
-<center>
-<img src="{counter}" width="86" height="22" alt="[Counter]"><br><br>
-<img src="{b_ns}" width="88" height="31" border="0" alt="Netscape">
-<img src="{b_rss}" width="88" height="31" border="0" alt="RSS">
-</center>
-</td>
-</tr>
-</table>
-</center>
-{bar}
-</body>
-</html>
-"##,
-        logo = href("http://www.yahoo.com/logos/yahoo.gif", mode),
-        whats_new = href("http://www.yahoo.com/news", mode),
-        cool = href("http://www.mindspring.com/", mode),
-        news = href("http://www.yahoo.com/news", mode),
-        rand = href("http://www.retroweb.org/random", mode),
-        gb = href("http://www.retroweb.org/guestbook.html", mode),
-        action = action,
-        hidden = hidden,
-        google = href("http://www.google.com/", mode),
-        c_comp = href("http://www.yahoo.com/dir?cat=Computers", mode),
-        w3 = href("http://www.w3.org/", mode),
-        slashdot = href("http://slashdot.org/", mode),
-        mozilla = href("http://www.mozilla.org/", mode),
-        linux = href("http://www.kernel.org/", mode),
-        ftp = href("ftp://ftp.retroweb.org/pub/", mode),
-        c_ent = href("http://www.yahoo.com/dir?cat=Gaming", mode),
-        spacejam = href("http://www.spacejam.com/", mode),
-        idsoft = href("http://www.idsoftware.com/", mode),
-        bnet = href("http://www.battle.net/", mode),
-        gamespot = href("http://www.gamespot.com/", mode),
-        c_news = href("http://www.yahoo.com/dir?cat=News", mode),
-        msn = href("http://www.msn.com/", mode),
-        cnn = href("http://www.cnn.com/", mode),
-        wired = href("http://www.wired.com/", mode),
-        c_portals = href("http://www.yahoo.com/dir?cat=All", mode),
-        hotmail = webmail_href("hotmail", "http://www.hotmail.com/", mode),
-        aol = href("http://www.aol.com/", mode),
-        prodigy = href("http://www.prodigy.com/", mode),
-        mindspring = href("http://www.mindspring.com/", mode),
-        c_sci = href("http://www.yahoo.com/dir?cat=Science", mode),
-        nasa = href("http://www.nasa.gov/", mode),
-        mind_ref = href("http://www.mindspring.com/reference.html", mode),
-        wiki = href("http://en.wikipedia.org/wiki/World_Wide_Web", mode),
-        c_home = href("http://www.yahoo.com/dir?cat=Homesteads", mode),
-        cyber = href("http://www.cybercafe96.org/", mode),
-        geocities = href("http://www.geocities.com/", mode),
-        prodigy_bbs = href("http://www.prodigy.com/bbs", mode),
-        c_all = href("http://www.yahoo.com/dir?cat=All", mode),
-        status = href("http://www.retroweb.org/status.html", mode),
-        bm = href("http://www.retroweb.org/bookmarks.htm", mode),
-        news_bullets = news_bullets,
-        counter = href("http://www.yahoo.com/cgi-bin/counter.gif?site=yahoo", mode),
-        b_ns = href("http://www.yahoo.com/badges/netscape.gif", mode),
-        b_rss = href("http://www.yahoo.com/badges/rss.gif", mode),
-        bar = startpage_footer_bar(mode),
-    );
-    HttpResponse::ok(
-        "text/html; charset=utf-8",
-        html.into_bytes(),
-        "startpage-yahoo",
-    )
-}
 
 // ═════════════════════════════════════════════════════════════════════════════
 // 3. MSN.COM (1998/1999) — msn.com / www.msn.com (Lead RSS News Portal!)
