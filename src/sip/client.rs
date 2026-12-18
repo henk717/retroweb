@@ -84,6 +84,7 @@ pub struct SipClient {
     /// which the line-status tests call; the modem path asks the proxy instead.
     #[cfg_attr(not(test), allow(dead_code))]
     registered: bool,
+    cancelled_invite: bool,
     local_contact: String,
 }
 
@@ -118,6 +119,7 @@ impl SipClient {
             from_tag: unique_token(),
             cseq: 1,
             registered: false,
+            cancelled_invite: false,
             local_contact,
         })
     }
@@ -335,7 +337,7 @@ impl SipClient {
         if self.socket.set_nonblocking(true).is_err() {
             self.socket.set_read_timeout(Some(Duration::from_millis(1)))?;
         }
-        Ok(OutboundCall {
+        let call = OutboundCall {
             call_id: self.call_id.clone(),
             media,
             payload_type,
@@ -345,7 +347,12 @@ impl SipClient {
             routes,
             ack,
             invite_cseq,
-        })
+        };
+        if self.cancelled_invite || stop.load(Ordering::Acquire) {
+            self.hangup(&call)?;
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled SIP dialog cleared"));
+        }
+        Ok(call)
     }
 
     fn build_invite(&mut self, invite_uri: &str, sdp_body: Vec<u8>) -> SipMessage {
@@ -411,9 +418,38 @@ impl SipClient {
                 }
                 Ok(response)
             }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                // The caller gave up while the line was ringing.
-                let _ = send_udp(&self.socket, &self.config.server, &cancel.to_bytes());
+            Err(err) if matches!(err.kind(), io::ErrorKind::Interrupted | io::ErrorKind::TimedOut) => {
+                // Keep the INVITE transaction alive during cancellation:
+                // a successful final response can cross our CANCEL.
+                let deadline = Instant::now() + Duration::from_secs(32);
+                let mut next = Instant::now();
+                let mut cancel_final = false;
+                let mut buffer = vec![0u8; 65536];
+                self.socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+                while Instant::now() < deadline {
+                    if !cancel_final && Instant::now() >= next {
+                        let _ = send_udp(&self.socket, &self.config.server, &cancel.to_bytes());
+                        next = Instant::now() + Duration::from_secs(1);
+                    }
+                    let Ok(n) = self.socket.recv(&mut buffer) else { continue; };
+                    let Ok(response) = SipMessage::parse(&buffer[..n]) else { continue; };
+                    if !response.is_response() || response.header("Call-ID") != invite.header("Call-ID") { continue; }
+                    let status = response.status.unwrap_or(0);
+                    if matches_cseq(&response, cancel.header("CSeq").unwrap_or_default()) {
+                        cancel_final = status >= 200;
+                        continue;
+                    }
+                    if !matches_cseq(&response, invite.header("CSeq").unwrap_or_default()) || status < 200 { continue; }
+                    if status < 300 { self.cancelled_invite = true; return Ok(response); }
+                    let mut ack = cancel.clone();
+                    ack.method = Some("ACK".into());
+                    if let Some(to) = response.header("To") { ack.set_header("To", to); }
+                    if let Some(cseq) = invite.header("CSeq") { ack.set_header("CSeq", &cseq.replace("INVITE", "ACK")); }
+                    send_udp(&self.socket, &self.config.server, &ack.to_bytes())?;
+                    tracing::info!(status, "outbound SIP cancellation confirmed");
+                    return Err(err);
+                }
+                tracing::warn!("outbound SIP cancellation unconfirmed");
                 Err(err)
             }
             Err(err) => Err(err),
@@ -501,9 +537,6 @@ impl SipClient {
             };
             let mut response = match in_dialog_reply(method) {
                 InDialog::Answer { code, reason, allow } => {
-                    if method == "BYE" {
-                        ended = true;
-                    }
                     let mut response = SipMessage::response(code, reason);
                     if !allow.is_empty() {
                         response.set_header("Allow", allow);
@@ -512,9 +545,7 @@ impl SipClient {
                 }
                 InDialog::Silent => continue,
             };
-            if let Some(via) = message.header("Via") {
-                response.set_header("Via", via);
-            }
+            for via in message.headers_all("Via") { response.add_header("Via", via); }
             if let Some(from) = message.header("From") {
                 response.set_header("From", from);
             }
@@ -525,9 +556,41 @@ impl SipClient {
             if let Some(cseq) = message.header("CSeq") {
                 response.set_header("CSeq", cseq);
             }
-            let _ = send_udp(&self.socket, &self.config.server, &response.to_bytes());
+            if send_udp(&self.socket, &self.config.server, &response.to_bytes()).is_ok() && method == "BYE" { ended = true; }
         }
         ended
+    }
+
+    /// Retain signaling only, so a lost BYE response can be recovered
+    /// without keeping the modem or serial session alive.
+    pub fn retain_bye_responder(&self, call: &OutboundCall) -> io::Result<()> {
+        let socket = self.socket.try_clone()?;
+        let call_id = call.call_id.clone();
+        let remote_to = call.remote_to.clone();
+        let local_from = self.from_header();
+        let server = self.config.server;
+        std::thread::Builder::new().name("sip-bye-responder".into()).spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(32);
+            let mut buffer = vec![0u8; 65536];
+            while Instant::now() < deadline {
+                match socket.recv(&mut buffer) {
+                    Ok(n) => {
+                        let Ok(message) = SipMessage::parse(&buffer[..n]) else { continue; };
+                        if message.method.as_deref() != Some("BYE") || message.header("Call-ID") != Some(call_id.as_str()) { continue; }
+                        let tag = |v: &str| v.split(';').find_map(|p| p.trim().strip_prefix("tag=")).map(str::to_owned);
+                        if message.header("From").and_then(tag) != tag(&remote_to) || message.header("To").and_then(tag) != tag(&local_from) { continue; }
+                        let mut reply = SipMessage::response(200, "OK");
+                        for via in message.headers_all("Via") { reply.add_header("Via", via); }
+                        for name in ["From", "To", "Call-ID", "CSeq"] {
+                            if let Some(value) = message.header(name) { reply.set_header(name, value); }
+                        }
+                        let _ = send_udp(&socket, &server, &reply.to_bytes());
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        })?;
+        Ok(())
     }
 
     /// Send a BYE for the current call.
@@ -544,9 +607,29 @@ impl SipClient {
         bye.set_header("Call-ID", &call.call_id);
         bye.set_header("CSeq", &format!("{} BYE", self.cseq));
         bye.set_header("Contact", &call.local_contact);
-        send_udp(&self.socket, &self.config.server, &bye.to_bytes())?;
         self.cseq += 1;
-        Ok(())
+        let response: io::Result<SipMessage> = (|| {
+            for attempt in 0..3 {
+                let response = self.send_request_cancellable(&mut bye, "BYE", None)?;
+                if !matches!(response.status, Some(401 | 407)) || attempt == 2 {
+                    return Ok(response);
+                }
+                self.authorize(&mut bye, "BYE", &response)?;
+                self.branch = format!("z9hG4bK{}", unique_token());
+                bye.set_header("Via", &self.via_header());
+                bye.set_header("CSeq", &format!("{} BYE", self.cseq));
+                self.cseq += 1;
+            }
+            unreachable!()
+        })();
+        self.socket.set_nonblocking(true)?;
+        let status = response?.status.unwrap_or(0);
+        if (200..300).contains(&status) || status == 481 {
+            tracing::info!(status, "outbound SIP termination confirmed");
+            Ok(())
+        } else {
+            Err(io::Error::new(io::ErrorKind::Other, format!("SIP BYE rejected: {status}")))
+        }
     }
 
     #[cfg(test)]
@@ -612,7 +695,7 @@ impl SipClient {
     ) -> io::Result<SipMessage> {
         self.socket.set_nonblocking(false)?;
         send_udp(&self.socket, &self.config.server, &request.to_bytes())?;
-        let deadline = Instant::now() + self.config.response_timeout;
+        let deadline = Instant::now() + if method == "BYE" { self.config.response_timeout.min(Duration::from_secs(32)) } else { self.config.response_timeout };
         let mut buffer = vec![0u8; 64 * 1024];
         let mut sent_at = Instant::now();
         let mut provisional = false;
@@ -630,7 +713,7 @@ impl SipClient {
                     format!("no SIP response to {method}"),
                 ));
             }
-            if !provisional && sent_at.elapsed() >= Duration::from_secs(1) {
+            if (!provisional || method == "BYE") && sent_at.elapsed() >= Duration::from_secs(1) {
                 let _ = send_udp(&self.socket, &self.config.server, &request.to_bytes());
                 sent_at = Instant::now();
             }
@@ -654,6 +737,20 @@ impl SipClient {
                     continue;
                 }
             };
+            if method == "BYE" && message.method.as_deref() == Some("BYE") && message.header("Call-ID") == request.header("Call-ID") {
+                let mut reply = SipMessage::response(200, "OK");
+                for via in message.headers_all("Via") { reply.add_header("Via", via); }
+                for name in ["From", "To", "Call-ID", "CSeq"] {
+                    if let Some(value) = message.header(name) { reply.set_header(name, value); }
+                }
+                send_udp(&self.socket, &self.config.server, &reply.to_bytes())?;
+                continue;
+            }
+            if method == "BYE" && message.is_response() {
+                let branch = |v: &str| v.split(';').find_map(|p| p.trim().strip_prefix("branch=")).map(str::to_owned);
+                let expected = request.header("Via").and_then(branch);
+                if expected.is_none() || message.header("Via").and_then(branch) != expected { continue; }
+            }
             // Ignore responses for other transactions.
             let call_id = message.header("Call-ID").unwrap_or_default();
             if !message.is_response() || call_id != self.call_id
@@ -865,13 +962,187 @@ mod tests {
         let ack = task.join().unwrap();
         assert!(!client.poll_hangup(&call));
         assert_eq!(receive(&proxy), ack);
+        let responder = proxy.try_clone().unwrap();
+        let task = thread::spawn(move || {
+            let first = receive(&responder);
+            let retry = receive(&responder);
+            assert_eq!(first, retry);
+            let mut challenge = SipMessage::response(407, "Proxy Authentication Required");
+            for name in ["Via", "From", "To", "Call-ID", "CSeq"] {
+                challenge.set_header(name, retry.header(name).unwrap());
+            }
+            challenge.set_header("Proxy-Authenticate", r#"Digest realm="example.org", nonce="bye-test""#);
+            responder.send_to(&challenge.to_bytes(), peer).unwrap();
+            let bye = receive(&responder);
+            assert_eq!(bye.method.as_deref(), Some("BYE"));
+            assert_ne!(bye.header("Via"), retry.header("Via"));
+            assert_ne!(bye.header("CSeq"), retry.header("CSeq"));
+            assert!(bye.header("Proxy-Authorization").is_some());
+            assert_eq!(bye.uri, retry.uri);
+            for name in ["From", "To", "Call-ID", "Route"] {
+                assert_eq!(bye.header(name), retry.header(name));
+            }
+            responder.send_to(&challenge.to_bytes(), peer).unwrap();
+            let mut response = SipMessage::response(200, "OK");
+            for name in ["Via", "From", "To", "Call-ID", "CSeq"] {
+                response.set_header(name, bye.header(name).unwrap());
+            }
+            responder.send_to(&response.to_bytes(), peer).unwrap();
+            bye
+        });
         client.hangup(&call).unwrap();
-        let bye = receive(&proxy);
+        let bye = task.join().unwrap();
         assert_eq!(bye.method.as_deref(), Some("BYE"));
         assert_eq!(bye.uri, ack.uri);
         for name in ["From", "To", "Call-ID", "Route"] {
             assert_eq!(bye.header(name), ack.header(name));
         }
+    }
+
+    #[test]
+    fn remote_bye_responder_survives_client_drop() {
+        let proxy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        proxy.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut client = SipClient::new(SipClientConfig {
+            server: proxy.local_addr().unwrap(),
+            domain: "example.org".into(),
+            username: "alice".into(),
+            password: Some("example".into()),
+            response_timeout: Duration::from_secs(3),
+            ..Default::default()
+        }).unwrap();
+        let peer = client.socket.local_addr().unwrap();
+        let receive = |socket: &UdpSocket| {
+            let mut buf = [0; 8192];
+            let n = socket.recv(&mut buf).unwrap();
+            SipMessage::parse(&buf[..n]).unwrap()
+        };
+        let provider = proxy.try_clone().unwrap();
+        let task = thread::spawn(move || {
+            let reply = |request: &SipMessage, status| {
+                let mut msg = SipMessage::response(status, reason_phrase(status));
+                for name in ["Via", "From", "Call-ID", "CSeq"] {
+                    msg.set_header(name, request.header(name).unwrap());
+                }
+                msg.set_header("To", "<sip:bob@example.org>;tag=remote");
+                msg
+            };
+            let first = receive(&provider);
+            let mut challenge = reply(&first, 407);
+            challenge.set_header("Proxy-Authenticate", r#"Digest realm="example.org", nonce="test""#);
+            provider.send_to(&challenge.to_bytes(), peer).unwrap();
+            let ack = receive(&provider);
+            assert_eq!(ack.method.as_deref(), Some("ACK"));
+            assert_eq!(first.header("Via"), ack.header("Via"));
+            let second = receive(&provider);
+            assert_eq!(first.header("From"), second.header("From"));
+            assert_ne!(first.header("Via"), second.header("Via"));
+            assert!(second.header("Proxy-Authorization").is_some());
+            provider.send_to(&challenge.to_bytes(), peer).unwrap();
+            let mut ok = reply(&second, 200);
+            ok.set_header("m", "<sip:bob@127.0.0.1:5080>");
+            ok.set_header("CSeq", "2  INVITE");
+            ok.add_header("Record-Route", "<sip:proxy.example.org;lr>");
+            ok.set_body(SdpSession::audio_dual(8, 9000, "127.0.0.1").to_text().into_bytes());
+            provider.send_to(&ok.to_bytes(), peer).unwrap();
+            let ack = receive(&provider);
+            assert_ne!(ack.header("Via"), second.header("Via"));
+            assert_eq!(ack.header("From"), first.header("From"));
+            assert_eq!(ack.header("To"), ok.header("To"));
+            assert_eq!(ack.uri.as_deref(), Some("sip:bob@127.0.0.1:5080"));
+            assert_eq!(ack.header("Route"), ok.header("Record-Route"));
+            provider.send_to(&ok.to_bytes(), peer).unwrap();
+            ack
+        });
+        let call = client.call("bob", &AtomicBool::new(false)).unwrap();
+        let ack = task.join().unwrap();
+        assert!(!client.poll_hangup(&call));
+        assert_eq!(receive(&proxy), ack);
+        let mut bye = SipMessage::request("BYE", "sip:alice@example.org");
+        bye.set_header("From", ack.header("To").unwrap());
+        bye.set_header("To", ack.header("From").unwrap());
+        bye.set_header("Call-ID", &call.call_id);
+        bye.set_header("CSeq", "42 BYE");
+        bye.set_header("Via", "SIP/2.0/UDP localhost;branch=z9hG4bKremote");
+        proxy.send_to(&bye.to_bytes(), peer).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !client.poll_hangup(&call) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let first = receive(&proxy);
+        assert_eq!(first.status, Some(200));
+        client.retain_bye_responder(&call).unwrap();
+        drop(client);
+        drop(call);
+        proxy.send_to(&bye.to_bytes(), peer).unwrap();
+        assert_eq!(receive(&proxy), first);
+    }
+
+    #[test]
+    fn timed_out_invite_clears_late_answer_without_stopping_modem() {
+        cancellation_case(true);
+    }
+
+    #[test]
+    fn timed_out_invite_retries_cancel_and_acks_rejection() {
+        cancellation_case(false);
+    }
+
+    fn cancellation_case(late_answer: bool) {
+        let proxy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        proxy.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut client = SipClient::new(SipClientConfig {
+            server: proxy.local_addr().unwrap(),
+            domain: "example.org".into(),
+            username: "alice".into(),
+            response_timeout: Duration::from_millis(300),
+            ..Default::default()
+        }).unwrap();
+        let peer = client.socket.local_addr().unwrap();
+        let task = thread::spawn(move || {
+            let receive = || {
+                let mut buf = [0; 8192];
+                let n = proxy.recv(&mut buf).unwrap();
+                SipMessage::parse(&buf[..n]).unwrap()
+            };
+            let reply = |request: &SipMessage, status| {
+                let mut response = SipMessage::response(status, reason_phrase(status));
+                for name in ["Via", "From", "Call-ID", "CSeq"] {
+                    response.set_header(name, request.header(name).unwrap());
+                }
+                response.set_header("To", "<sip:bob@example.org>;tag=remote");
+                response
+            };
+            let invite = receive();
+            proxy.send_to(&reply(&invite, 180).to_bytes(), peer).unwrap();
+            let cancel = receive();
+            assert_eq!(cancel.method.as_deref(), Some("CANCEL"));
+            assert_eq!(cancel.header("Via"), invite.header("Via"));
+            if !late_answer {
+                assert_eq!(receive(), cancel);
+                proxy.send_to(&reply(&cancel, 200).to_bytes(), peer).unwrap();
+                proxy.send_to(&reply(&invite, 487).to_bytes(), peer).unwrap();
+                let ack = receive();
+                assert_eq!(ack.method.as_deref(), Some("ACK"));
+                assert_eq!(ack.header("Via"), invite.header("Via"));
+            } else {
+                let mut ok = reply(&invite, 200);
+                ok.set_header("Contact", "<sip:bob@127.0.0.1:5080>");
+                ok.set_body(SdpSession::audio_dual(8, 9000, "127.0.0.1").to_text().into_bytes());
+                proxy.send_to(&ok.to_bytes(), peer).unwrap();
+                let ack = receive();
+                assert_eq!(ack.method.as_deref(), Some("ACK"));
+                let bye = receive();
+                assert_eq!(bye.method.as_deref(), Some("BYE"));
+                assert_eq!(bye.uri, ack.uri);
+                proxy.send_to(&reply(&bye, 200).to_bytes(), peer).unwrap();
+            }
+        });
+        let stop = AtomicBool::new(false);
+        assert!(client.call("bob", &stop).is_err());
+        assert!(!stop.load(Ordering::Acquire));
+        task.join().unwrap();
     }
 
     /// A tiny provider that answers REGISTER with a digest challenge and

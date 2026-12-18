@@ -76,6 +76,7 @@ mod news_images;
 mod startpages;
 mod dial_plan;
 mod modem_dsp;
+mod modem_native;
 mod modem_dsp_runtime;
 mod modem_sip;
 mod sip_line;

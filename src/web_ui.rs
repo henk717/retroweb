@@ -665,7 +665,7 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
             <label>Password<br><input id="phoneTrunkPass" type="text" maxlength="256" style="width:100%"></label>
             <label>Domain (empty = from server)<br><input id="phoneTrunkRealm" type="text" maxlength="256" style="width:100%"></label>
             <label>Modem mode for this number<br><select id="phoneModemMode" style="width:100%">
-              <option value="auto">Automatic - V.34 and below (never offers V.90)</option>
+              <option value="auto">Automatic - RetroWeb Native, then V.34 and below</option>
               <option value="v90_56k">Up to 56000 (V.90) - only for a digital path, never through a provider</option>
               <option value="v34_33600">Up to 33600 (V.34) - needs a clean, low-loss path</option>
               <option value="v34_28800">Up to 28800 (V.34)</option>
@@ -673,8 +673,9 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
               <option value="v32_14400">Up to 14400 (V.32bis)</option>
               <option value="v22_9600">Up to 9600 (V.32)</option>
               <option value="v22_4800">Up to 4800 (V.22)</option>
-            </select></label>
-            <div style="font-size:10px;color:#555;grid-column:1/-1;">56k V.90 hides its bits in the mu-law codewords, so any hop that re-encodes the audio erases them: pick it only for a destination you know is digital end to end (two RetroWeb instances, a passthrough codec), never for a provider dial. Automatic never offers V.90 at all. Capping the rate trains fewer constellation points and survives jitter far better &mdash; if a number keeps failing to connect, try 19200, then 14400. The ceiling applies to the calling side; inbound calls use the global settings.</div>
+            <option value="retroweb">RetroWeb Native</option>
+</select></label>
+            <div style="font-size:10px;color:#555;grid-column:1/-1;">56k V.90 hides its bits in the mu-law codewords, so any hop that re-encodes the audio erases them: pick it only for a destination you know is digital end to end (two RetroWeb instances, a passthrough codec), never for a provider dial. Automatic detects RetroWeb Native over audio before conventional negotiation and never offers V.90. Capping the rate trains fewer constellation points and survives jitter far better &mdash; if a number keeps failing to connect, try 19200, then 14400. The ceiling applies to the calling side; inbound calls use the global settings.</div>
           </div>
         </div>
         <div id="phoneHelp" style="font-size:11px;color:#333;margin:8px 0;"></div>
@@ -1748,7 +1749,7 @@ function clearPhoneForm() {
   document.getElementById('phoneModemMode').value = 'auto';
   updatePhoneType();
 }
-const PHONE_MODES = {auto:'Automatic', v34_33600:'up to 33600', v34_28800:'up to 28800', v34_19200:'up to 19200', v32_14400:'up to 14400', v22_9600:'up to 9600', v22_4800:'up to 4800', retroweb:'RetroWeb passthrough'};
+const PHONE_MODES = {auto:'Automatic', v34_33600:'up to 33600', v34_28800:'up to 28800', v34_19200:'up to 19200', v32_14400:'up to 14400', v22_9600:'up to 9600', v22_4800:'up to 4800', retroweb:'RetroWeb Native'};
 function phoneModeTag(mode) {
   if (!mode || mode === 'auto' || !PHONE_MODES[mode]) return '';
   return ' <span style="color:#666;">&middot; ' + PHONE_MODES[mode] + '</span>';

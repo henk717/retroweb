@@ -165,6 +165,8 @@ pub struct CallControl {
     /// The last response sent for this call, replayed when the caller
     /// retransmits its INVITE (the original response was lost).
     last_response: Arc<Mutex<Option<SipMessage>>>,
+    bye_response: Arc<Mutex<Option<SipMessage>>>,
+    remote_bye: Arc<AtomicBool>,
 }
 
 impl CallControl {
@@ -282,6 +284,11 @@ impl SipCall {
 
     /// End an answered call.
     pub fn send_bye(&mut self) -> io::Result<()> {
+        if self.control.remote_bye.load(Ordering::Acquire) {
+            self.state = SipCallState::Terminated;
+            tracing::info!("inbound SIP termination confirmed by remote BYE");
+            return Ok(());
+        }
         if self.state == SipCallState::Terminated {
             return Ok(());
         }
@@ -308,9 +315,40 @@ impl SipCall {
         bye.set_header("To", &self.from);
         bye.set_header("Call-ID", &self.call_id);
         bye.set_header("CSeq", &format!("{} BYE", self.cseq + 1));
-        self.control.send(&bye)?;
         self.state = SipCallState::Terminating;
-        Ok(())
+        let deadline = Instant::now() + Duration::from_secs(32);
+        let mut interval = Duration::from_millis(500);
+        let mut next = Instant::now();
+        loop {
+            if self.control.remote_bye.load(Ordering::Acquire) {
+                self.state = SipCallState::Terminated;
+                tracing::info!("inbound SIP termination confirmed by remote BYE");
+                return Ok(());
+            }
+            if let Some(response) = self.control.bye_response.lock().ok().and_then(|mut slot| slot.take()) {
+                let same_branch = |value: &str| value.split(';').find_map(|part| part.trim().strip_prefix("branch=")).map(str::to_owned);
+                if response.header("CSeq") == bye.header("CSeq") && response.header("Via").and_then(same_branch) == bye.header("Via").and_then(same_branch) {
+                    let status = response.status.unwrap_or(0);
+                    if status >= 200 {
+                        self.state = SipCallState::Terminated;
+                        if status < 300 || status == 481 {
+                            tracing::info!(status, "inbound SIP termination confirmed");
+                            return Ok(());
+                        }
+                        return Err(io::Error::new(io::ErrorKind::Other, format!("SIP BYE rejected: {status}")));
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "inbound SIP BYE unconfirmed"));
+            }
+            if Instant::now() >= next {
+                self.control.send(&bye)?;
+                next = Instant::now() + if transport == "UDP" { interval } else { Duration::from_secs(32) };
+                interval = (interval * 2).min(Duration::from_secs(4));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The INVITE's `To` URI with our dialog tag, the identity we answer as.
@@ -513,6 +551,16 @@ impl SipServer {
 
     /// Ask the signalling loops to stop.
     pub fn shutdown(&mut self) {
+        self.hangup_all();
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while Instant::now() < deadline {
+            if self.calls.lock().map(|calls| calls.is_empty()).unwrap_or(true) { break; }
+            self.hangup_all();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if self.calls.lock().map(|calls| !calls.is_empty()).unwrap_or(false) {
+            tracing::warn!("SIP shutdown deadline expired with active calls");
+        }
         self.stop.store(true, Ordering::Release);
         // Wake the UDP loop up.
         let _ = self.socket.set_read_timeout(Some(Duration::from_millis(100)));
@@ -678,6 +726,14 @@ fn dispatch(
         None => {
             // A response: forwarded to a client sharing this socket, when
             // there is one (the registration client of an external line).
+            if message.header("CSeq").is_some_and(|v| v.split_ascii_whitespace().last() == Some("BYE")) {
+                if let Some(control) = calls.lock().ok().and_then(|registry| registry.get(message.header("Call-ID").unwrap_or_default()).cloned()) {
+                    if let Ok(mut slot) = control.bye_response.lock() {
+                        *slot = Some(message);
+                    }
+                }
+                return;
+            }
             if let Some(sink) = &context.responses {
                 let _ = sink.send((message, peer));
             }
@@ -1076,6 +1132,8 @@ fn handle_invite(
         hangup: Arc::new(AtomicBool::new(false)),
         sender: sender.clone(),
         last_response: Arc::new(Mutex::new(None)),
+        bye_response: Arc::new(Mutex::new(None)),
+        remote_bye: Arc::new(AtomicBool::new(false)),
     };
     let local_contact = contact_for(context, &peer, &sender);
 
@@ -1139,8 +1197,9 @@ fn handle_bye(
     let control = calls.lock().ok().and_then(|c| c.get(&call_id).cloned());
     let mut response = SipMessage::response(200, reason_phrase(200));
     copy_headers(&message, &mut response, &["Via", "From", "To", "Call-ID", "CSeq"]);
-    let _ = sender.send(&response);
+    let acknowledged = sender.send(&response).is_ok();
     if let Some(control) = control {
+        if acknowledged { control.remote_bye.store(true, Ordering::Release); }
         control.request_hangup();
     }
     handler.handle_bye(&call_id);
@@ -1275,6 +1334,84 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(handler.invites.load(Ordering::SeqCst), 1);
+        server.shutdown();
+    }
+
+    struct TerminatingHandler {
+        invites: AtomicUsize,
+        byes: AtomicUsize,
+    }
+    impl SipCallHandler for TerminatingHandler {
+        fn handle_invite(&self, call: &mut SipCall) {
+            self.invites.fetch_add(1, Ordering::SeqCst);
+            call.respond(100).unwrap();
+            call.answer().unwrap();
+            if call.send_bye().is_ok() { self.byes.fetch_add(1, Ordering::SeqCst); }
+        }
+        fn handle_bye(&self, _: &str) {}
+    }
+
+    #[test]
+    fn retransmits_bye_until_matching_response() {
+        let port = free_udp_port();
+        let config = SipServerConfig {
+            bind_address: SocketAddr::from(([127, 0, 0, 1], port)),
+            enable_tcp: false,
+            rtp_port_start: 46100,
+            rtp_port_end: 46150,
+            ..Default::default()
+        };
+        let handler = Arc::new(TerminatingHandler {
+            invites: AtomicUsize::new(0),
+            byes: AtomicUsize::new(0),
+        });
+        let mut server = SipServer::start(config, handler.clone()).unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let target = SocketAddr::from(([127, 0, 0, 1], port));
+
+        let mut invite = SipMessage::request("INVITE", "sip:5551234@127.0.0.1");
+        invite.set_header("Via", "SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK1");
+        invite.add_header("Via", "SIP/2.0/UDP proxy.example.org;branch=z9hG4bK2");
+        invite.add_header("Record-Route", "<sip:proxy.example.org;lr>");
+        invite.set_header("From", "<sip:1000@127.0.0.1>;tag=1");
+        invite.set_header("To", "<sip:5551234@127.0.0.1>");
+        invite.set_header("Call-ID", "call-1");
+        invite.set_header("CSeq", "1 INVITE");
+        let sdp = SdpSession::audio(0, 4000, "127.0.0.1");
+        invite.set_body(sdp.to_text().into_bytes());
+        client.send_to(&invite.to_bytes(), target).unwrap();
+
+        let mut buffer = vec![0u8; 8192];
+        let (len, _) = client.recv_from(&mut buffer).unwrap();
+        let response = SipMessage::parse(&buffer[..len]).unwrap();
+        assert_eq!(response.status, Some(100));
+
+        let (len, _) = client.recv_from(&mut buffer).unwrap();
+        let response = SipMessage::parse(&buffer[..len]).unwrap();
+        assert_eq!(response.status, Some(200));
+        assert_eq!(response.header("Call-ID"), Some("call-1"));
+        assert_eq!(response.headers_all("Via"), invite.headers_all("Via"));
+        assert_eq!(response.headers_all("Record-Route"), invite.headers_all("Record-Route"));
+        assert!(response.body_text().contains("m=audio"));
+
+        let (len, _) = client.recv_from(&mut buffer).unwrap();
+        let first = buffer[..len].to_vec();
+        let bye = SipMessage::parse(&first).unwrap();
+        assert_eq!(bye.method.as_deref(), Some("BYE"));
+        let mut reply = SipMessage::response(200, "OK");
+        copy_headers(&bye, &mut reply, &["Via", "From", "To", "Call-ID", "CSeq"]);
+        let mut wrong = reply.clone();
+        wrong.set_header("Via", "SIP/2.0/UDP localhost;branch=z9hG4bKwrong");
+        client.send_to(&wrong.to_bytes(), target).unwrap();
+        let (len, _) = client.recv_from(&mut buffer).unwrap();
+        assert_eq!(&buffer[..len], first.as_slice());
+        client.send_to(&reply.to_bytes(), target).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while handler.byes.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(handler.byes.load(Ordering::SeqCst), 1);
         server.shutdown();
     }
 

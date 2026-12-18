@@ -28,7 +28,8 @@ use std::time::{Duration, Instant};
 
 use crate::config::{AppState, ModemDspSettings, RuntimeSettings, SipLineSettings, SipServerSettings};
 use crate::dial_plan::{DialKind, DialPlan, PppProfile};
-use crate::modem_dsp::{ModemDsp, ModemDspConfig, ModemLineState, ModemRole};
+use crate::modem_native::adapter::SipModem;
+use crate::modem_dsp::{ ModemDspConfig, ModemLineState, ModemRole};
 use crate::modem_runtime::{run_ppp_service, ModemPort};
 use crate::sip::server::{SipCall, SipCallHandler, SipUser};
 use crate::sip::{SipClient, SipClientConfig, SipServer, SipServerConfig};
@@ -420,7 +421,7 @@ impl SipCallHandler for SipModemHandler {
         // speak the same law; a mismatch garbles every tone into noise and
         // the far end drops the call within seconds.
         answer_config.alaw = leg_is_alaw(call.payload_type, "answer");
-        let mut dsp = match ModemDsp::spawn(answer_config)
+        let mut dsp = match SipModem::spawn(answer_config,"auto")
         {
             Ok(dsp) => dsp,
             Err(err) => {
@@ -456,7 +457,7 @@ impl SipCallHandler for SipModemHandler {
         // step, not silence, and upsets the modem's gain control.
         let silence_byte = if alaw { 0xD5 } else { 0xFF };
         let silence = vec![silence_byte; FRAME_SAMPLES];
-        let mut hangup = false;
+
         let mut rx_seen = false;
         let mut tx_seen = false;
         let mut stream_started = false;
@@ -494,11 +495,21 @@ impl SipCallHandler for SipModemHandler {
         call.media.set_receive_payload(call.payload_type);
         call.media.start_playout();
 
+        let mut service_done_at = None;
         loop {
             let tick_start = Instant::now();
             if call.control.hangup_requested() || finished.load(Ordering::Acquire) {
-                hangup = true;
+
                 break;
+            }
+            // A completed service must release the line. Allow its final
+            // queued bytes to cross the modem before bounded teardown.
+            if service.is_finished() {
+                let done = service_done_at.get_or_insert_with(Instant::now);
+                if done.elapsed() >= Duration::from_secs(5) {
+                    tracing::info!("SIP service completion grace expired");
+                    break;
+                }
             }
             if last_rx.elapsed() > NO_MEDIA_TIMEOUT {
                 tracing::info!(
@@ -506,7 +517,7 @@ impl SipCallHandler for SipModemHandler {
                     "no RTP has arrived for {} s; ending the call",
                     NO_MEDIA_TIMEOUT.as_secs()
                 );
-                hangup = true;
+
                 break;
             }
             // Drain whatever arrived into the jitter queue.
@@ -543,7 +554,17 @@ impl SipCallHandler for SipModemHandler {
             // after that single packet deadlocks symmetric media and ATAs
             // which wait for an answer tone. Once live, never splice synthetic
             // samples into the middle of a carrier.
-            let feed = match jitter.pop_frame(FRAME_SAMPLES) {
+            let feed = if dsp.is_native() {
+    let mut samples = Vec::new();
+    for _ in 0..16 {
+        match jitter.pop_frame(FRAME_SAMPLES) {
+            Some(frame) => samples.extend(frame),
+            None => break,
+        }
+    }
+    if !samples.is_empty() { stream_started = true; }
+    Some(samples)
+} else { match jitter.pop_frame(FRAME_SAMPLES) {
                 Some(payload) => {
                     stream_started = true;
                     Some(payload)
@@ -563,8 +584,8 @@ impl SipCallHandler for SipModemHandler {
                     starved += 1;
                     None
                 }
-            };
-            let mut rx_data: Vec<u8> = Vec::new();
+            }};
+        let mut rx_data: Vec<u8> = Vec::new();
             if let Some(samples) = feed {
                 let dsp_start = Instant::now();
                 let result = dsp.process_audio(&samples);
@@ -684,9 +705,7 @@ impl SipCallHandler for SipModemHandler {
         pipe.closed.store(true, Ordering::Release);
         finished.store(true, Ordering::Release);
         let _ = service.join();
-        if hangup {
-            let _ = call.send_bye();
-        }
+        if let Err(err) = call.send_bye() { tracing::warn!(%err, "inbound SIP termination unconfirmed"); }
     }
 
     fn handle_bye(&self, _call_id: &str) {}
@@ -751,12 +770,8 @@ impl SipModemHandler {
                     pipe,
                     connected,
                 };
-                // The service session ending does not end the call: the line
-                // stays up until the far end hangs up, the modem clears down
-                // or the media watchdog fires, exactly like a real modem
-                // whose terminal program has exited. `finished` is for the
-                // other direction — call teardown stopping the service.
                 serve_caller(&state, &mut port, &number, transparent_http_proxy);
+                tracing::info!(number = %number, "SIP data service completed");
             })
             .unwrap_or_else(|_| std::thread::spawn(|| {}))
     }
@@ -1067,13 +1082,6 @@ pub(crate) fn run_sip_dial(
             max_up_bps = plan.max_up_bps,
             "this number caps the modem modes it offers"
         );
-    } else if modem_mode.trim().eq_ignore_ascii_case("retroweb") {
-        // The option exists in the directory already so a deployment can set it,
-        // but the private payload type it stands for is not negotiated yet.
-        tracing::info!(
-            number = %number,
-            "the RetroWeb passthrough codec is not in use yet, dialling with the configured modulations"
-        );
     } else if !crate::modem_dsp::modulations::is_known_mode(modem_mode) {
         tracing::warn!(
             number = %number,
@@ -1081,10 +1089,10 @@ pub(crate) fn run_sip_dial(
             "this number names an unknown modem mode, dialling with the configured modulations"
         );
     }
-    let mut dsp = match ModemDsp::spawn(dsp_config) {
+    let mut dsp = match SipModem::spawn(dsp_config,modem_mode) {
         Ok(dsp) => dsp,
         Err(err) => {
-            let _ = client.hangup(&call);
+            if let Err(err) = client.hangup(&call) { tracing::warn!(%err, "outbound SIP termination unconfirmed"); }
             write_cleared(port);
             return Err(err.into());
         }
@@ -1158,10 +1166,12 @@ pub(crate) fn run_sip_dial(
     // grace is measured from here so the engine clock starts on real audio.
     let media_open = Instant::now();
 
+    let mut remote_ended = false;
     while !stop.load(Ordering::Acquire) && !hangup {
         let tick_start = Instant::now();
         // The peer can clear the call down at any time.
         if client.poll_hangup(&call) {
+            remote_ended = true;
             tracing::info!(number, "the peer cleared the SIP dial down");
             break;
         }
@@ -1275,7 +1285,17 @@ pub(crate) fn run_sip_dial(
         // Play-out gate, as on the inbound leg: fill the standing delay before
         // the modem sees anything, so jitter is absorbed rather than turned into
         // lost packets. The pickup grace still bounds the wait.
-        let feed = match jitter.pop_frame(FRAME_SAMPLES) {
+        let feed = if dsp.is_native() {
+    let mut samples = Vec::new();
+    for _ in 0..16 {
+        match jitter.pop_frame(FRAME_SAMPLES) {
+            Some(frame) => samples.extend(frame),
+            None => break,
+        }
+    }
+    if !samples.is_empty() { stream_started = true; }
+    Some(samples)
+} else { match jitter.pop_frame(FRAME_SAMPLES) {
             Some(payload) => {
                 if !stream_started {
                     tracing::info!(
@@ -1296,7 +1316,7 @@ pub(crate) fn run_sip_dial(
                 }
                 None
             }
-        };
+        }};
         let mut rx_data: Vec<u8> = Vec::new();
         if let Some(samples) = feed {
             let dsp_start = Instant::now();
@@ -1449,7 +1469,10 @@ pub(crate) fn run_sip_dial(
     );
     let _ = dsp.cleardown();
     let _ = dsp.shutdown();
-    let _ = client.hangup(&call);
+    if remote_ended {
+        if let Err(err) = client.retain_bye_responder(&call) { tracing::warn!(%err, "could not retain SIP BYE responder"); }
+        tracing::info!("outbound SIP termination confirmed by remote BYE");
+    } else if let Err(err) = client.hangup(&call) { tracing::warn!(%err, "outbound SIP termination unconfirmed"); }
     write_cleared(port);
     tracing::info!(number, "the SIP dial finished");
     Ok(())
