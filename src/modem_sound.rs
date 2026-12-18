@@ -335,8 +335,10 @@ impl LineMonitor {
     /// Feed already-decoded 8 kHz mono PCM16 straight to the sink. Only the
     /// speaker test uses this; the call path always goes through push().
     pub fn play_pcm(&mut self, pcm: &[u8]) {
+        if self.gain <= 0.0 { return; }
         if let Some(sink) = self.sink.as_mut() {
-            sink.write(pcm);
+            let scaled: Vec<u8> = pcm.chunks_exact(2).flat_map(|b| ((i16::from_le_bytes([b[0], b[1]]) as f32 * self.gain).clamp(-32768.0, 32767.0) as i16).to_le_bytes()).collect();
+            sink.write(&scaled);
         }
     }
 }
@@ -718,6 +720,21 @@ impl Dialpad {
     /// line's own audio waits for it so the two never double-feed the device.
     pub fn playing(&self) -> bool {
         !self.blocks.is_empty()
+    }
+}
+
+/// Local North American ringback, clocked in 20 ms speaker-only blocks.
+#[derive(Default)]
+pub struct Ringback {
+    block: usize,
+    phase: f64,
+}
+
+impl Ringback {
+    pub fn next_block(&mut self) -> Vec<u8> {
+        let pair = if self.block < 100 { Some((440.0, 480.0)) } else { None };
+        self.block = (self.block + 1) % 300;
+        dtmf_block(pair, &mut self.phase, DIAL_BLOCK_SAMPLES)
     }
 }
 
@@ -1822,4 +1839,26 @@ mod dialpad_tests {
             "pacing is simulated by the test clock, not slept (took {took} ms)"
         );
     }
+}
+
+/// Ignore silent G.711 keepalive audio until genuine early media begins.
+pub(crate) fn early_audio_audible(samples: &[u8], alaw: bool) -> bool {
+    samples.iter().any(|&b| {
+        let sample = if alaw { alaw_to_i16(b) } else { ulaw_to_i16(b) };
+        i32::from(sample).abs() > 128
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn ringback_full_cadence() {
+    let mut ring = Ringback::default();
+    for i in 0..600 {
+        let pcm = ring.next_block();
+        assert_eq!(pcm.len(), 320);
+        assert_eq!(pcm.iter().any(|&b| b != 0), i % 300 < 100);
+    }
+    assert!(!early_audio_audible(&[255;160], false));
+    assert!(!early_audio_audible(&[213;160], true));
+    assert!(early_audio_audible(&[0;160], false));
 }

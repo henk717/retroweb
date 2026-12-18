@@ -618,12 +618,16 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
           <label>Bot e-mail:<br><input id="botEmail" type="email" placeholder="bot@hotmail.com" size="26"></label>
           <label>Chat Completions LLM URL:<br><input id="botUrl" type="text" value="http://localhost:5001" size="34"></label>
           <label>Model (optional):<br><input id="botModel" type="text" placeholder="leave blank if not required" size="25"></label>
+          <label>API key (optional):<br><input id="botApiKey" type="password" autocomplete="new-password" size="20" placeholder="No key configured"></label>
+          <button type="button" class="win-btn" onclick="openBotAdvanced()">Advanced...</button>
+          <label><input id="botClearKey" type="checkbox"> Clear API key on save</label>
           <button class="win-btn primary" onclick="saveBot()">Add / Update Bot</button>
           <button class="win-btn" onclick="loadBots()">Refresh</button>
         </div>
         <div style="font-size:11px;margin:6px 0;"><b>AIM:</b> Bots can also be messaged from AIM. An AOL bot such as <code>alice@aol.com</code> normally uses <code>alice</code> (also <code>alice@aim.com</code>). A Hotmail/MSN bot such as <code>helper@hotmail.com</code> normally uses <code>helperMSN</code>; <code>helper-msn</code> also works if the AIM client accepts hyphens. The built-in echo bot is <code>echo</code>. Existing aliases are kept, and name collisions may require a different alias. Run <code>aim-names</code> with your RetroWeb configuration to see the exact names.</div>
         <div style="margin:8px 0;"><label>Optional character card (PNG): <input id="botCard" type="file" accept=".png,image/png"></label> <span style="font-size:11px;">Choose a card before saving, or upload one to an existing bot below.</span></div>
         <div style="font-size:11px;margin:5px 0;">The URL is reached from the RetroWeb host. Messages and character context are sent to that service. PNG cards include character details and their embedded lorebook; greetings are context, not sent automatically. Histories are temporary. Card images are not MSN display pictures.</div>
+        <div id="botAdvanced" class="lock-screen" role="dialog" aria-modal="true" aria-labelledby="botAdvancedTitle" style="display:none;background:rgba(0,0,0,.35);z-index:490"><div class="lock-card" style="width:540px;max-height:90vh;display:flex;flex-direction:column"><div class="lock-bar" id="botAdvancedTitle" style="display:flex;justify-content:space-between;align-items:center">Advanced chatbot settings<button class="win-btn" onclick="closeBotAdvanced(false)">X</button></div><div class="lock-body" style="overflow:auto"><p style="margin-top:0">Leave fields blank to use provider defaults. Only populated fields are sent.</p><fieldset><legend>Chat Completions</legend><div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px"><label>Temperature<br><input type="number" data-bot-sampler="temperature" step="any" style="width:95%"></label><label>Top-P<br><input type="number" data-bot-sampler="top_p" step="any" style="width:95%"></label><label>Presence penalty<br><input type="number" data-bot-sampler="presence_penalty" step="any" style="width:95%"></label><label>Frequency penalty<br><input type="number" data-bot-sampler="frequency_penalty" step="any" style="width:95%"></label><label>Max tokens<br><input type="number" data-bot-sampler="max_tokens" step="1" style="width:95%"></label><label>Max completion tokens<br><input type="number" data-bot-sampler="max_completion_tokens" step="1" style="width:95%"></label><label>Seed<br><input type="number" data-bot-sampler="seed" step="1" style="width:95%"></label></div><label>Stop sequences (one per line)<br><textarea data-bot-sampler="stop" rows="2" style="width:95%"></textarea></label></fieldset><fieldset><legend>KoboldCpp / compatible backend extensions</legend><div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px"><label>Top-K<br><input type="number" data-bot-sampler="top_k" step="1" style="width:95%"></label><label>Min-P<br><input type="number" data-bot-sampler="min_p" step="any" style="width:95%"></label><label>Top-A<br><input type="number" data-bot-sampler="top_a" step="any" style="width:95%"></label><label>Repetition penalty<br><input type="number" data-bot-sampler="rep_pen" step="any" style="width:95%"></label><label>Repetition range<br><input type="number" data-bot-sampler="rep_pen_range" step="1" style="width:95%"></label><label>Typical sampling<br><input type="number" data-bot-sampler="typical" step="any" style="width:95%"></label><label>Tail free sampling<br><input type="number" data-bot-sampler="tfs" step="any" style="width:95%"></label><label>Dynamic temperature range<br><input type="number" data-bot-sampler="dynatemp_range" step="any" style="width:95%"></label><label>Dynamic temperature exponent<br><input type="number" data-bot-sampler="dynatemp_exponent" step="any" style="width:95%"></label><label>Smoothing factor<br><input type="number" data-bot-sampler="smoothing_factor" step="any" style="width:95%"></label><label>Mirostat mode<br><input type="number" data-bot-sampler="mirostat" step="1" style="width:95%"></label><label>Mirostat tau<br><input type="number" data-bot-sampler="mirostat_tau" step="any" style="width:95%"></label><label>Mirostat eta<br><input type="number" data-bot-sampler="mirostat_eta" step="any" style="width:95%"></label><label>DRY multiplier<br><input type="number" data-bot-sampler="dry_multiplier" step="any" style="width:95%"></label><label>DRY base<br><input type="number" data-bot-sampler="dry_base" step="any" style="width:95%"></label><label>DRY allowed length<br><input type="number" data-bot-sampler="dry_allowed_length" step="1" style="width:95%"></label><label>DRY penalty range<br><input type="number" data-bot-sampler="dry_penalty_last_n" step="1" style="width:95%"></label><label>XTC threshold<br><input type="number" data-bot-sampler="xtc_threshold" step="any" style="width:95%"></label><label>XTC probability<br><input type="number" data-bot-sampler="xtc_probability" step="any" style="width:95%"></label><label>Top N-Sigma<br><input type="number" data-bot-sampler="nsigma" step="any" style="width:95%"></label><label>Context length<br><input type="number" data-bot-sampler="max_context_length" step="1" style="width:95%"></label></div><label>Banned phrases (one per line)<br><textarea data-bot-sampler="banned_tokens" rows="4" style="width:95%"></textarea></label></fieldset></div><div class="lock-body" style="display:flex;gap:8px;justify-content:flex-end"><button class="win-btn" onclick="document.querySelectorAll('[data-bot-sampler]').forEach(e=>e.value='')">Reset all</button><button class="win-btn primary" onclick="closeBotAdvanced(true)">OK</button><button class="win-btn" onclick="closeBotAdvanced(false)">Cancel</button></div></div></div>
         <div id="botNotice" style="font-size:11px;color:#8b2800;white-space:pre-wrap;"></div>
         <div id="botList" style="font-size:12px;" aria-live="polite"></div>
       </div>
@@ -1677,6 +1681,34 @@ async function refreshStatus() {
 }
 
 let botLoadRequest = 0;
+let botSampling = {};
+function openBotAdvanced() {
+  document.querySelectorAll('[data-bot-sampler]').forEach(e => { const v = botSampling[e.dataset.botSampler]; e.value = Array.isArray(v) ? v.join('\n') : (v ?? ''); });
+  document.getElementById('botAdvanced').style.display = 'flex';
+  document.querySelector('[data-bot-sampler]').focus();
+}
+function closeBotAdvanced(save) {
+  if (save) {
+    const next = {};
+    for (const e of document.querySelectorAll('[data-bot-sampler]')) {
+      if (!e.checkValidity()) { e.reportValidity(); return; }
+      if (!e.value.trim()) continue;
+      if (e.tagName === 'TEXTAREA') { const lines = e.value.split(/\r?\n/).filter(v=>v.trim()); if (lines.length) next[e.dataset.botSampler] = lines; }
+      else { const v = Number(e.value); if (!Number.isFinite(v)) return showToast('Invalid sampler value'); next[e.dataset.botSampler] = v; }
+    }
+    if ('max_tokens' in next && 'max_completion_tokens' in next) return showToast('Choose only one maximum token field');
+    botSampling = next;
+  }
+  document.getElementById('botAdvanced').style.display = 'none';
+}
+function resetBotExtras(bot) {
+  botSampling = bot?.sampling || {};
+  const key = document.getElementById('botApiKey'); key.value = ''; key.placeholder = bot?.has_api_key ? 'Saved (leave blank to keep)' : 'No key configured';
+  document.getElementById('botClearKey').checked = false;
+  closeBotAdvanced(false);
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && document.getElementById('botAdvanced').style.display === 'flex') closeBotAdvanced(false); });
+
 async function loadBots() {
   const container = document.getElementById('botList');
   const requestId = ++botLoadRequest;
@@ -1703,7 +1735,7 @@ async function loadBots() {
       const label = document.createElement('span');
       label.textContent = bot.email + ' — ' + bot.url + (bot.model ? ' — ' + bot.model : '') + (bot.character_name ? ' — Character: ' + bot.character_name + (bot.has_avatar ? ' (avatar saved)' : ' (re-upload card to add avatar)') : ' — No character card');
       const edit = document.createElement('button'); edit.className = 'win-btn'; edit.textContent = 'Edit';
-      edit.onclick = () => { document.getElementById('botEmail').value = bot.email; document.getElementById('botUrl').value = bot.url; document.getElementById('botModel').value = bot.model || ''; };
+      edit.onclick = () => { document.getElementById('botEmail').value = bot.email; document.getElementById('botUrl').value = bot.url; document.getElementById('botModel').value = bot.model || ''; resetBotExtras(bot); };
       const remove = document.createElement('button'); remove.className = 'win-btn'; remove.textContent = 'Remove';
       remove.onclick = async () => { if (!confirm('Remove ' + bot.email + '?')) return; const result = await (await fetch('/_api/bots/remove', {method:'POST', headers:apiHeaders(), body:JSON.stringify({email:bot.email})})).json(); if (!result.ok) showToast(result.error || 'Could not remove bot'); await loadBots(); };
       const card = document.createElement('input'); card.type = 'file'; card.accept = '.png,image/png'; card.title = 'Choose a character card PNG';
@@ -1723,10 +1755,11 @@ async function uploadBotCard(email, file) {
   document.getElementById('botNotice').textContent = (result.warnings || []).join('\n');
 }
 async function saveBot() {
-  const payload = { email: document.getElementById('botEmail').value.trim(), url: document.getElementById('botUrl').value.trim(), model: document.getElementById('botModel').value.trim() };
+  const payload = { email: document.getElementById('botEmail').value.trim(), url: document.getElementById('botUrl').value.trim(), model: document.getElementById('botModel').value.trim(), api_key: document.getElementById('botApiKey').value.trim(), clear_api_key: document.getElementById('botClearKey').checked, sampling: botSampling };
   try {
     const result = await (await fetch('/_api/bots', {method:'POST', headers:apiHeaders(), body:JSON.stringify(payload)})).json();
     if (!result.ok) return showToast(result.error || 'Could not save bot');
+    resetBotExtras();
     const card = document.getElementById('botCard');
     if (card.files.length) { try { await uploadBotCard(payload.email, card.files[0]); } catch (error) { await loadBots(); return showToast('Bot saved, but card failed: ' + error.message); } }
     showToast('Bot saved'); document.getElementById('botEmail').value = ''; card.value = ''; await loadBots();
@@ -1749,7 +1782,7 @@ function clearPhoneForm() {
   document.getElementById('phoneModemMode').value = 'auto';
   updatePhoneType();
 }
-const PHONE_MODES = {auto:'Automatic', v34_33600:'up to 33600', v34_28800:'up to 28800', v34_19200:'up to 19200', v32_14400:'up to 14400', v22_9600:'up to 9600', v22_4800:'up to 4800', retroweb:'RetroWeb Native'};
+const PHONE_MODES = {auto:'Automatic', v90_56k:'up to 56000 (V.90)', v34_33600:'up to 33600', v34_28800:'up to 28800', v34_19200:'up to 19200', v32_14400:'up to 14400', v22_9600:'up to 9600', v22_4800:'up to 4800', retroweb:'RetroWeb Native'};
 function phoneModeTag(mode) {
   if (!mode || mode === 'auto' || !PHONE_MODES[mode]) return '';
   return ' <span style="color:#666;">&middot; ' + PHONE_MODES[mode] + '</span>';
@@ -2263,6 +2296,7 @@ pub async fn handle_web_ui_or_api(
             if let Err(resp) = check_admin_auth(state, req) { return resp; }
             let bots: Vec<_> = state.bots.list().await.into_iter().map(|bot| serde_json::json!({
                 "email": bot.email, "url": bot.url, "model": bot.model,
+                "has_api_key": !bot.api_key.is_empty(), "sampling": bot.sampling,
                 "character_name": bot.character.as_ref().map(crate::character_cards::name), "has_avatar": bot.avatar_png.is_some(),
             })).collect();
             HttpResponse::json(&serde_json::json!({"ok": true, "bots": bots}))

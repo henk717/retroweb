@@ -109,7 +109,7 @@ mod tests {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         // Exercise multiple transfer chunks without needing an image codec here.
         png.extend((0..3000).map(|n| (n % 251) as u8));
-        crate::bots::BotConfig { email: "bot@hotmail.com".into(), url: "http://localhost:5001".into(), model: "".into(), character: None, avatar_png: Some(STANDARD.encode(png)) }
+        crate::bots::BotConfig { api_key: String::new(), clear_api_key: false, sampling: Default::default(), email: "bot@hotmail.com".into(), url: "http://localhost:5001".into(), model: "".into(), character: None, avatar_png: Some(STANDARD.encode(png)) }
     }
     fn incoming(data: &[u8], offset: usize, total: usize, id: u32) -> Vec<u8> {
         let mut m = b"MIME-Version: 1.0\r\nContent-Type: application/x-msnmsgrp2p\r\nP2P-Dest: bot@hotmail.com\r\n\r\n".to_vec();

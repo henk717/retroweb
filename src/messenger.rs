@@ -1893,7 +1893,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (url, mut requests) = crate::bots::tests::mock_server().await;
         let bots = crate::bots::BotService::new(&dir).unwrap();
-        bots.upsert(crate::bots::BotConfig { email: "bot@hotmail.com".into(), url, model: String::new(), character: None, avatar_png: None }).await.unwrap();
+        bots.upsert(crate::bots::BotConfig { api_key: String::new(), clear_api_key: false, sampling: Default::default(), email: "bot@hotmail.com".into(), url, model: String::new(), character: None, avatar_png: None }).await.unwrap();
         let store = MailStore::new_with_bots(&dir, Some(bots.clone())).unwrap();
         store.register_account("alice", MailProvider::Hotmail, "secret", "Alice").await.unwrap();
         let service = Arc::new(MessengerService::with_bots(bots, &dir));

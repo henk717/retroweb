@@ -201,6 +201,10 @@ impl SipClient {
     /// Place an outbound call and return it once it is confirmed. The attempt
     /// is aborted (a CANCEL goes to the peer) when `stop` becomes true.
     pub fn call(&mut self, target: &str, stop: &AtomicBool) -> io::Result<OutboundCall> {
+        self.call_with_progress(target, stop, None)
+    }
+
+    pub fn call_with_progress(&mut self, target: &str, stop: &AtomicBool, mut progress: Option<&mut dyn FnMut(Option<&super::rtp::RtpPacket>)>) -> io::Result<OutboundCall> {
         // Choose the media address the far end can actually reach. With no
         // explicit setting, prefer a real local interface on the SIP
         // server's own subnet: the server is the far end of this call, so
@@ -250,7 +254,7 @@ impl SipClient {
         let mut invite_cseq = self.cseq;
         let mut invite = self.build_invite(&invite_uri, sdp.to_text().into_bytes());
         let mut cancel = self.build_cancel(&invite, &invite_uri, invite_cseq);
-        let mut response = self.send_invite(&mut invite, &cancel, stop)?;
+        let mut response = self.send_invite(&mut invite, &cancel, stop, &mut media, &mut progress)?;
 
         if matches!(response.status, Some(401) | Some(407)) {
             // Most providers challenge INVITE as well as REGISTER. Ask once
@@ -266,7 +270,7 @@ impl SipClient {
                     "the SIP server rejected the call credentials",
                 ));
             }
-            response = self.send_invite(&mut invite, &cancel, stop)?;
+            response = self.send_invite(&mut invite, &cancel, stop, &mut media, &mut progress)?;
         }
 
         let status = response.status.ok_or_else(|| {
@@ -337,6 +341,7 @@ impl SipClient {
         if self.socket.set_nonblocking(true).is_err() {
             self.socket.set_read_timeout(Some(Duration::from_millis(1)))?;
         }
+        media.set_receive_payload(payload_type);
         let call = OutboundCall {
             call_id: self.call_id.clone(),
             media,
@@ -400,9 +405,37 @@ impl SipClient {
         invite: &mut SipMessage,
         cancel: &SipMessage,
         stop: &AtomicBool,
+        media: &mut RtpEndpoint,
+        progress: &mut Option<&mut dyn FnMut(Option<&super::rtp::RtpPacket>)>,
     ) -> io::Result<SipMessage> {
-        match self.send_request_cancellable(invite, "INVITE", Some(stop)) {
-            Ok(response) => {
+        let mut early = false;
+        let mut early_sdp = None;
+        let server = self.config.server;
+        let mut tick = |response: Option<&SipMessage>| {
+            if let Some(response) = response {
+                if let Some(sdp) = SdpSession::parse(&response.body) {
+                    if let (Some(port), Some(pt)) = (sdp.audio_port(), sdp.audio_payload()) {
+                        if port != 0 && matches!(pt, 0 | 8) {
+                            let ip = sdp.connection_address().and_then(|v| v.parse::<std::net::Ipv4Addr>().ok()).filter(|v| !v.is_unspecified()).unwrap_or_else(|| match server { SocketAddr::V4(v) => *v.ip(), _ => std::net::Ipv4Addr::LOCALHOST });
+                            media.set_remote(SocketAddrV4::new(ip, port));
+                            media.set_receive_payload(pt);
+                            media.start_playout();
+                            early = true;
+                            early_sdp = Some(response.body.clone());
+                        }
+                    }
+                }
+            } else {
+                let packet = if early { media.recv().ok().flatten() } else { None };
+                if let Some(play) = progress.as_mut() { play(packet.as_ref()); }
+            }
+        };
+        let result = self.send_request_progress(invite, "INVITE", Some(stop), Some(&mut tick));
+        match result {
+            Ok(mut response) => {
+                if response.status.is_some_and(|code| (200..300).contains(&code)) && response.body.is_empty() {
+                    if let Some(body) = early_sdp { response.body = body; }
+                }
                 // A challenge or rejection must be ACKed on the INVITE
                 // branch before starting another transaction.
                 if response.status.is_some_and(|code| code >= 300) {
@@ -693,6 +726,10 @@ impl SipClient {
         method: &str,
         stop: Option<&AtomicBool>,
     ) -> io::Result<SipMessage> {
+        self.send_request_progress(request, method, stop, None)
+    }
+
+    fn send_request_progress(&mut self, request: &mut SipMessage, method: &str, stop: Option<&AtomicBool>, mut progress: Option<&mut dyn FnMut(Option<&SipMessage>)>) -> io::Result<SipMessage> {
         self.socket.set_nonblocking(false)?;
         send_udp(&self.socket, &self.config.server, &request.to_bytes())?;
         let deadline = Instant::now() + if method == "BYE" { self.config.response_timeout.min(Duration::from_secs(32)) } else { self.config.response_timeout };
@@ -717,7 +754,8 @@ impl SipClient {
                 let _ = send_udp(&self.socket, &self.config.server, &request.to_bytes());
                 sent_at = Instant::now();
             }
-            self.socket.set_read_timeout(Some(remaining.min(Duration::from_millis(500))))?;
+            if let Some(tick) = progress.as_mut() { tick(None); }
+            self.socket.set_read_timeout(Some(remaining.min(Duration::from_millis(if progress.is_some() { 10 } else { 500 }))))?;
             let len = match self.socket.recv(&mut buffer) {
                 Ok(len) => len,
                 Err(err)
@@ -762,6 +800,7 @@ impl SipClient {
             if (100..200).contains(&status) {
                 // Provisional: progress; keep waiting for the final answer.
                 provisional = true;
+                if let Some(tick) = progress.as_mut() { tick(Some(&message)); }
                 continue;
             }
             return Ok(message);
@@ -902,6 +941,67 @@ mod tests {
     use super::*;
     use std::net::UdpSocket;
     use std::thread;
+
+    #[test]
+    fn provisional_media_survives_answer() {
+        for audible in [true, false] {
+            let proxy = UdpSocket::bind("127.0.0.1:0").unwrap();
+            proxy.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut client = SipClient::new(SipClientConfig {
+                server: proxy.local_addr().unwrap(),
+                domain: "example.org".into(),
+                response_timeout: Duration::from_secs(3),
+                ..Default::default()
+            }).unwrap();
+            let peer = client.socket.local_addr().unwrap();
+            let task = thread::spawn(move || {
+                let mut buf = [0; 8192];
+                let n = proxy.recv(&mut buf).unwrap();
+                let invite = SipMessage::parse(&buf[..n]).unwrap();
+                let offer = SdpSession::parse(&invite.body).unwrap();
+                let destination = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, offer.audio_port().unwrap());
+                let rtp = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let reply = |status| {
+                    let mut msg = SipMessage::response(status, reason_phrase(status));
+                    for name in ["Via", "From", "Call-ID", "CSeq"] {
+                        msg.set_header(name, invite.header(name).unwrap());
+                    }
+                    msg.set_header("To", "<sip:bob@example.org>;tag=early");
+                    msg
+                };
+                proxy.send_to(&reply(180).to_bytes(), peer).unwrap();
+                thread::sleep(Duration::from_millis(80));
+                let mut early = reply(183);
+                early.set_body(SdpSession::audio_dual(8, rtp.local_addr().unwrap().port(), "127.0.0.1").to_text().into_bytes());
+                proxy.send_to(&early.to_bytes(), peer).unwrap();
+                thread::sleep(Duration::from_millis(40));
+                for seq in 0u16..20 {
+                    let mut packet = vec![0x80, 8];
+                    packet.extend_from_slice(&seq.to_be_bytes());
+                    packet.extend_from_slice(&(u32::from(seq)*160).to_be_bytes());
+                    packet.extend_from_slice(&1234u32.to_be_bytes());
+                    packet.extend_from_slice(&[0x80;160]);
+                    rtp.send_to(&packet, destination).unwrap();
+                    thread::sleep(Duration::from_millis(20));
+                }
+                proxy.send_to(&reply(200).to_bytes(), peer).unwrap();
+                let n = proxy.recv(&mut buf).unwrap();
+                assert_eq!(SipMessage::parse(&buf[..n]).unwrap().method.as_deref(), Some("ACK"));
+            });
+            let mut waiting = 0;
+            let mut received = 0;
+            let mut progress = |packet: Option<&super::super::rtp::RtpPacket>| {
+                if let Some(packet) = packet {
+                    assert_eq!(packet.payload_type, 8);
+                    received += 1;
+                } else { waiting += 1; }
+            };
+            let call = client.call_with_progress("bob", &AtomicBool::new(false), if audible { Some(&mut progress) } else { None }).unwrap();
+            assert_eq!(call.payload_type, 8);
+            if audible { assert!(waiting > 0 && received > 0); }
+            task.join().unwrap();
+        }
+    }
 
     #[test]
     fn challenged_invite_keeps_dialog_and_reacks_duplicate_success() {

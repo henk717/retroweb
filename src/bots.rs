@@ -18,18 +18,93 @@ const MAX_TURNS: usize = 12;
 const MAX_INPUT_CHARS: usize = 8_000;
 const MAX_RESPONSE_CHARS: usize = 8_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BotSampling {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rep_pen: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_a: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typical: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tfs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynatemp_range: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynatemp_exponent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smoothing_factor: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirostat_tau: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirostat_eta: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_multiplier: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_base: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xtc_threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xtc_probability: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nsigma: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_length: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rep_pen_range: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirostat: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_allowed_length: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_penalty_last_n: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banned_tokens: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<Vec<String>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct BotConfig {
     pub email: String,
     #[serde(default = "default_url")]
     pub url: String,
     #[serde(default)]
     pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_key: String,
+    #[serde(default, skip_serializing)]
+    pub clear_api_key: bool,
+    #[serde(default)]
+    pub sampling: BotSampling,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character: Option<serde_json::Value>,
     /// A re-encoded 96x96 PNG, base64 encoded in the bot configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_png: Option<String>,
+}
+impl std::fmt::Debug for BotConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BotConfig").field("email", &self.email).field("has_api_key", &!self.api_key.is_empty()).finish_non_exhaustive()
+    }
 }
 fn default_url() -> String {
     DEFAULT_LLM_URL.to_string()
@@ -104,6 +179,7 @@ impl BotService {
         };
         let client = crate::ape_net::http_client_builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(90))
             .connect_timeout(Duration::from_secs(5))
             .build()?;
@@ -142,12 +218,19 @@ impl BotService {
             bail!("model name is too long");
         }
         completion_url(&bot.url)?;
+        bot.api_key = bot.api_key.trim().to_owned();
+        if bot.api_key.len() > 8192 || !bot.api_key.bytes().all(|b| (33..=126).contains(&b)) { bail!("Invalid API key"); }
+        if bot.clear_api_key { bot.api_key.clear(); }
+        for phrases in [&mut bot.sampling.banned_tokens, &mut bot.sampling.stop] {
+            if let Some(items) = phrases { items.retain(|v| !v.trim().is_empty()); if items.is_empty() { *phrases = None; } }
+        }
         if let Some(card) = &bot.character {
             crate::character_cards::validate_card(card)?;
         }
         let mut guard = self.bots.write().await;
         let mut next = guard.clone();
         if let Some(existing) = next.iter_mut().find(|b| b.email == bot.email) {
+            if !bot.clear_api_key && bot.api_key.is_empty() && completion_url(&bot.url)? == completion_url(&existing.url)? { bot.api_key = existing.api_key.clone(); }
             bot.avatar_png = existing.avatar_png.clone();
             if bot.character.is_none() {
                 bot.character = existing.character.clone();
@@ -223,9 +306,20 @@ impl BotService {
     async fn persist(&self, bots: &[BotConfig]) -> Result<()> {
         let data = serde_json::to_vec_pretty(bots)?;
         let temp = self.path.with_extension("json.tmp");
-        tokio::fs::write(&temp, data)
-            .await
-            .context("saving bot configuration")?;
+        use tokio::io::AsyncWriteExt;
+        match tokio::fs::remove_file(&temp).await {
+            Ok(()) => {},
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => return Err(e.into()),
+        }
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temp).await.context("opening bot configuration")?;
+        file.write_all(&data).await.context("saving bot configuration")?;
+        file.flush().await?;
+        drop(file);
         tokio::fs::rename(temp, &self.path)
             .await
             .context("replacing bot configuration")
@@ -341,10 +435,12 @@ impl BotService {
         if !bot.model.is_empty() {
             body["model"] = serde_json::Value::String(bot.model.clone());
         }
-        let response = self
-            .client
-            .post(completion_url(&bot.url)?)
-            .json(&body)
+        if let serde_json::Value::Object(overrides) = serde_json::to_value(&bot.sampling)? {
+            body.as_object_mut().unwrap().extend(overrides);
+        }
+        let mut request = self.client.post(completion_url(&bot.url)?);
+        if !bot.api_key.is_empty() { request = request.bearer_auth(&bot.api_key); }
+        let response = request.json(&body)
             .send()
             .await
             .context("Chat Completions request failed")?
@@ -390,6 +486,10 @@ impl BotService {
 pub(crate) mod tests {
     use super::*;
     pub(crate) async fn mock_server() -> (String, tokio::sync::mpsc::Receiver<serde_json::Value>) {
+        mock_server_with_auth(None).await
+    }
+
+    async fn mock_server_with_auth(expected: Option<&'static str>) -> (String, tokio::sync::mpsc::Receiver<serde_json::Value>) {
         use tokio::io::{AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -407,6 +507,7 @@ pub(crate) mod tests {
                         .unwrap()
                         .unwrap();
                     assert_eq!(req.raw_target, "/v1/chat/completions");
+                    assert_eq!(req.headers.get("authorization").map(String::as_str), expected);
                     tx.send(serde_json::from_slice(&req.body).unwrap())
                         .await
                         .unwrap();
@@ -416,6 +517,78 @@ pub(crate) mod tests {
             }
         });
         (format!("http://{addr}"), rx)
+    }
+
+    #[tokio::test]
+    async fn completion_request_optional_parameters() {
+        let dir = std::env::temp_dir().join(format!("retroweb-bot-wire-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = BotService::new(&dir).unwrap();
+        let (url, mut rx) = mock_server_with_auth(None).await;
+        let mut bot: BotConfig = serde_json::from_value(serde_json::json!({"email":"wire@example.org","url":url})).unwrap();
+        service.upsert(bot.clone()).await.unwrap();
+        service.reply(&bot.email,"tester","test","Hello").await.unwrap();
+        let body = rx.recv().await.unwrap();
+        assert_eq!(body.as_object().unwrap().len(), 2);
+        assert_eq!(body["stream"], false);
+        let (url, mut rx) = mock_server_with_auth(Some("Bearer synthetic-wire-key")).await;
+        bot.url = url;
+        bot.api_key = "synthetic-wire-key".into();
+        bot.sampling.temperature = Some(0.0);
+        bot.sampling.top_p = Some(0.92);
+        bot.sampling.top_k = Some(100);
+        bot.sampling.banned_tokens = Some(vec!["test phrase".into()]);
+        service.upsert(bot.clone()).await.unwrap();
+        service.reply(&bot.email,"tester","test","Hello again").await.unwrap();
+        let body = rx.recv().await.unwrap();
+        assert_eq!(body["temperature"], 0.0);
+        assert_eq!(body["top_p"], 0.92);
+        assert_eq!(body["top_k"], 100);
+        assert_eq!(body["banned_tokens"], serde_json::json!(["test phrase"]));
+        assert!(!body.to_string().contains("synthetic-wire-key"));
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir.join("bots.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn api_key_and_sampling_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("retroweb-bot-key-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = BotService::new(&dir).unwrap();
+        let mut bot: BotConfig = serde_json::from_value(serde_json::json!({"email":"test@example.org","url":"http://localhost:5001"})).unwrap();
+        assert_eq!(serde_json::to_value(&bot.sampling).unwrap(), serde_json::json!({}));
+        bot.api_key = "synthetic-test-key".into();
+        bot.sampling.temperature = Some(0.0);
+        bot.sampling.top_k = Some(100);
+        bot.sampling.banned_tokens = Some(vec!["test phrase".into(), " ".into()]);
+        service.upsert(bot.clone()).await.unwrap();
+        let saved = BotService::new(&dir).unwrap().get(&bot.email).await.unwrap();
+        assert_eq!(saved.api_key, "synthetic-test-key");
+        assert!(!format!("{:?}", saved).contains("synthetic-test-key"));
+        assert_eq!(serde_json::to_value(&saved.sampling).unwrap(), serde_json::json!({"temperature":0.0,"top_k":100,"banned_tokens":["test phrase"]}));
+        bot.api_key.clear();
+        service.upsert(bot.clone()).await.unwrap();
+        assert_eq!(service.get(&bot.email).await.unwrap().api_key, "synthetic-test-key");
+        bot.api_key = "replacement-test-key".into();
+        service.upsert(bot.clone()).await.unwrap();
+        assert_eq!(service.get(&bot.email).await.unwrap().api_key, "replacement-test-key");
+        bot.api_key.clear();
+        bot.url = "http://localhost:5002".into();
+        service.upsert(bot.clone()).await.unwrap();
+        assert!(service.get(&bot.email).await.unwrap().api_key.is_empty());
+        bot.api_key = "another-test-key".into();
+        service.upsert(bot.clone()).await.unwrap();
+        bot.api_key.clear();
+        bot.clear_api_key = true;
+        bot.sampling = Default::default();
+        service.upsert(bot.clone()).await.unwrap();
+        let saved = BotService::new(&dir).unwrap().get(&bot.email).await.unwrap();
+        assert!(saved.api_key.is_empty());
+        assert_eq!(serde_json::to_value(&saved.sampling).unwrap(), serde_json::json!({}));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
@@ -460,6 +633,17 @@ pub(crate) mod tests {
             BotService::new(&dir).unwrap().list().await[0].email,
             "demo@hotmail.com"
         );
+        req.body = br#"{"email":"demo@hotmail.com","url":"http://localhost:5001","api_key":"synthetic-api-secret"}"#.to_vec();
+        assert_eq!(crate::web_ui::handle_web_ui_or_api(&state, "/_api/bots", &req).await.status, 200);
+        let mut get = req.clone();
+        get.method = "GET".into();
+        get.target = classify_target("GET", "/_api/bots");
+        get.body.clear();
+        let response = crate::web_ui::handle_web_ui_or_api(&state, "/_api/bots", &get).await;
+        assert_eq!(response.status, 200);
+        let text = String::from_utf8(response.body).unwrap();
+        assert!(!text.contains("synthetic-api-secret"));
+        assert!(text.contains("has_api_key"));
         let mut upload = req.clone();
         upload.headers.clear();
         upload.body = b"not a png".to_vec();
@@ -534,8 +718,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (url, mut requests) = mock_server().await;
         let bots = BotService::new(&dir).unwrap();
-        bots.upsert(BotConfig {
-            email: "Bot@hotmail.com".into(),
+        bots.upsert(BotConfig { api_key: String::new(), clear_api_key: false, sampling: Default::default(), email: "Bot@hotmail.com".into(),
             url,
             model: "test-model".into(),
             character: None,
@@ -652,8 +835,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (url, mut requests) = mock_server().await;
         let bots = BotService::new(&dir).unwrap();
-        bots.upsert(BotConfig {
-            email: "card@hotmail.com".into(),
+        bots.upsert(BotConfig { api_key: String::new(), clear_api_key: false, sampling: Default::default(), email: "card@hotmail.com".into(),
             url: url.clone(),
             model: String::new(),
             character: None,
@@ -701,8 +883,7 @@ pub(crate) mod tests {
             .as_str()
             .unwrap()
             .contains("email reply"));
-        bots.upsert(BotConfig {
-            email: "card@hotmail.com".into(),
+        bots.upsert(BotConfig { api_key: String::new(), clear_api_key: false, sampling: Default::default(), email: "card@hotmail.com".into(),
             url,
             model: "changed".into(),
             character: None,
@@ -748,8 +929,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (url, mut requests) = mock_server().await;
         let bots = BotService::new(&dir).unwrap();
-        bots.upsert(BotConfig {
-            email: "bot@hotmail.com".into(),
+        bots.upsert(BotConfig { api_key: String::new(), clear_api_key: false, sampling: Default::default(), email: "bot@hotmail.com".into(),
             url,
             model: String::new(),
             character: None,

@@ -1045,7 +1045,70 @@ pub(crate) fn run_sip_dial(
     };
 
     let mut client = SipClient::new(config)?;
-    let mut call = match client.call(&dial_target, stop) {
+    // The modem speaker plays the real line — the far end's tones and the
+    // training sequence, not the canned recording — and mutes at CONNECT
+    // like a real modem.
+    let mut monitor = if context.sound {
+        crate::modem_sound::LineMonitor::start(context.speaker.gain())
+    } else {
+        None
+    };
+    // A modem lifting the handset does not beep the destination "2": it dials a
+    // phone number. Play the DTMF the destination would plausibly have made, on
+    // the speakers only - never into the RTP, where a real answering machine
+    // would hear it - while the network sets the call up.
+    let dialpad = monitor.as_ref().map(|_| {
+        // Which digits get played follows the dial: the dialled string if it is
+        // a phone number, else the destination the phone book entry resolved
+        // to, else a synthetic number for a route that reaches no phone at all.
+        // The number itself is not logged - these logs get pasted around, and a
+        // destination line is somebody's property.
+        let digits = crate::modem_sound::dialpad_digits(number, Some(target));
+        tracing::info!(
+            digits_source = crate::modem_sound::dialpad_digits_source(number, Some(target)),
+            digits = digits.len(),
+            "the dialpad is dialling the destination as a phone number"
+        );
+        crate::modem_sound::Dialpad::with_digits(digits)
+    });
+    if let (Some(mut pad), Some(speaker)) = (dialpad, monitor.as_mut()) {
+        if context.speaker.audible(false) && context.speaker.gain() > 0.0 {
+            while pad.playing() {
+                if stop.load(Ordering::Acquire) {
+                    write_cleared(port);
+                    return Ok(());
+                }
+                if let Some(tone) = pad.due(Instant::now()) {
+                    speaker.play_pcm(&tone);
+                    std::thread::sleep(Duration::from_millis(20));
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+    if stop.load(Ordering::Acquire) {
+        write_cleared(port);
+        return Ok(());
+    }
+    let mut ring = crate::modem_sound::Ringback::default();
+    let mut next_ring = Instant::now();
+    let mut early_seen = false;
+    let audible = monitor.is_some() && context.speaker.audible(false) && context.speaker.gain() > 0.0;
+    let mut progress = |packet: Option<&crate::sip::rtp::RtpPacket>| {
+        if let Some(speaker) = monitor.as_mut() {
+            speaker.set_gain(context.speaker.gain());
+            if !context.speaker.audible(false) { return; }
+            if let Some(packet) = packet.filter(|p| early_seen || crate::modem_sound::early_audio_audible(&p.payload, p.payload_type == 8)) {
+                early_seen = true;
+                speaker.push(&packet.payload, &[], packet.payload_type == 8);
+            } else if !early_seen && Instant::now() >= next_ring {
+                speaker.play_pcm(&ring.next_block());
+                next_ring = (next_ring + Duration::from_millis(20)).max(Instant::now());
+            }
+        }
+    };
+    let mut call = match client.call_with_progress(&dial_target, stop, if audible { Some(&mut progress) } else { None }) {
         Ok(call) => call,
         Err(err) => {
             write_cleared(port);
@@ -1116,33 +1179,6 @@ pub(crate) fn run_sip_dial(
     // Still far inside the 60 s no-media watchdog, so a dead path reports
     // NO CARRIER rather than hanging.
     const PICKUP_GRACE: Duration = Duration::from_secs(5);
-    // The modem speaker plays the real line — the far end's tones and the
-    // training sequence, not the canned recording — and mutes at CONNECT
-    // like a real modem.
-    let mut monitor = if context.sound {
-        crate::modem_sound::LineMonitor::start(context.speaker.gain())
-    } else {
-        None
-    };
-    // A modem lifting the handset does not beep the destination "2": it dials a
-    // phone number. Play the DTMF the destination would plausibly have made, on
-    // the speakers only - never into the RTP, where a real answering machine
-    // would hear it - while the network sets the call up.
-    let mut dialpad = monitor.as_ref().map(|_| {
-        // Which digits get played follows the dial: the dialled string if it is
-        // a phone number, else the destination the phone book entry resolved
-        // to, else a synthetic number for a route that reaches no phone at all.
-        // The number itself is not logged - these logs get pasted around, and a
-        // destination line is somebody's property.
-        let digits = crate::modem_sound::dialpad_digits(number, Some(target));
-        tracing::info!(
-            number,
-            digits_source = crate::modem_sound::dialpad_digits_source(number, Some(target)),
-            digits = digits.len(),
-            "the dialpad is dialling the destination as a phone number"
-        );
-        crate::modem_sound::Dialpad::with_digits(digits)
-    });
     // G.711 silence: 0xFF for mu-law, 0xD5 for A-law. Zero is a loud step,
     // not silence, and upsets the modem's gain control.
     let silence_byte = if alaw { 0xD5 } else { 0xFF };
@@ -1182,17 +1218,6 @@ pub(crate) fn run_sip_dial(
                 NO_MEDIA_TIMEOUT.as_secs()
             );
             break;
-        }
-
-        // The dialpad runs on the wall clock, one 20 ms block per due moment, so
-        // it keeps its cadence whether the peer answers in 16 ms or rings for
-        // six seconds.
-        if let (Some(pad), Some(monitor)) = (dialpad.as_mut(), monitor.as_mut()) {
-            if let Some(tone) = pad.due(Instant::now()) {
-                if context.speaker.audible(connected) {
-                    monitor.play_pcm(&tone);
-                }
-            }
         }
 
         // Everything the dialler sends goes into the modem DSP …
@@ -1336,19 +1361,7 @@ pub(crate) fn run_sip_dial(
             // even before the answering side emits anything.
             if let Some(monitor) = monitor.as_mut() {
                 monitor.set_gain(context.speaker.gain());
-                // While the dialpad is playing it owns the speaker: two streams
-                // would otherwise queue twice the real time of audio and starve
-                // the device. Only while it is actually audible, though - a
-                // speakerphone muted with ATM2 must not lose the modem audio it
-                // would have heard had the pad never existed. The DSP never
-                // sees this: the line still gets every sample it was sent,
-                // dialpad or not.
-                let audible = context.speaker.audible(connected);
-                let dialling = audible
-                    && dialpad
-                        .as_ref()
-                        .is_some_and(|pad| pad.playing());
-                if !dialling && audible {
+                if context.speaker.audible(connected) {
                     monitor.push(&samples, &audio.tx_samples, alaw);
                 }
             }
