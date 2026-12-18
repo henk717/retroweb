@@ -1788,6 +1788,14 @@ fn fill_region(
     done
 }
 
+// IE6 must lay out the static story inside its cell, not at archived page coordinates.
+fn fix_ie6_rotator(doc: &mut String) {
+    let css = "<!--[if IE 6]><style type=text/css>#main1 { position:static; width:205px; height:auto; visibility:visible; } #main2, #main3, #rwRotatorSpacer { display:none; }</style><![endif]-->";
+    if let Some(at) = ci_find(doc, "</head>") {
+        doc.insert_str(at, css);
+    }
+}
+
 async fn home_2004(
     state: &AppState,
     params: &HashMap<String, String>,
@@ -1887,6 +1895,7 @@ async fn home_2004(
         );
         doc.replace_range(ins..ins, &promo);
     }
+    fix_ie6_rotator(&mut doc);
     let html = doc;
     HttpResponse::ok("text/html; charset=utf-8", html.into_bytes(), "startpage-netscape")
         .with_header("Vary", "User-Agent")
@@ -2323,6 +2332,15 @@ mod tests {
         }
         assert!(asset("nope").is_none());
         assert!(asset("").is_none());
+    }
+
+    #[test]
+    fn ie6_rotator_uses_normal_flow() {
+        let mut doc = NS2004_HTML.to_string();
+        fix_ie6_rotator(&mut doc);
+        assert!(doc.contains("<!--[if IE 6]>"));
+        assert!(doc.contains("#main1 { position:static;"));
+        assert!(doc.contains("id=rwRotatorSpacer"));
     }
 
     #[test]
