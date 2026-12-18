@@ -129,20 +129,11 @@ pub struct JitterBuffer {
     capacity: usize,
     next_sequence: Option<u16>,
     ssrc: Option<u32>,
-    /// Packets to keep buffered ahead of the play-out cursor before audio
-    /// starts flowing downstream.
-    ///
-    /// This is the whole point of a jitter buffer and the reason a modem
-    /// handshake survives a packet network: with no standing delay the cursor
-    /// sits one packet behind the arrivals, so every packet that turns up late
-    /// - which on a transcoding trunk, where the inter-arrival spread measured
-    /// 31 ms against a 20 ms packet time, is a large share of them - is already
-    /// behind the cursor and gets thrown away. The DSP then sees holes in the
-    /// carrier and training fails, and the call looks exactly like a far end
-    /// that never answered. Carriers solve this the same way: on modem
-    /// detection a gateway switches to a *fixed* buffer of around 200 ms rather
-    /// than the adaptive one it uses for voice.
+    /// Startup reserve, in 20 ms blocks for timed modem playout.
+    /// Once the clock starts it can spend that reserve on delayed arrivals.
     prefetch: usize,
+    /// G.711 bytes left over when packet boundaries and DSP blocks differ.
+    remainder: VecDeque<u8>,
     /// Packets accepted into the buffer: how much audio the leg really got. A
     /// provider that answers the signalling but sends no RTP shows up here as
     /// zero, which is a different failure from a handshake that does not train.
@@ -153,6 +144,17 @@ pub struct JitterBuffer {
     dropped_overflow: u64,
     /// Deeped the buffer ever got, in packets: how much delay the path cost us.
     max_depth: usize,
+    min_payload: usize,
+    max_payload: usize,
+    duplicates: u64,
+    foreign_ssrc: u64,
+    skipped_sequences: u64,
+    max_forward_jump: u16,
+    max_late_distance: u16,
+    max_queued_samples: usize,
+    replacement: Vec<RtpPacket>,
+    stream_resets: u64,
+    reset_discarded_samples: u64,
 }
 
 impl JitterBuffer {
@@ -164,10 +166,22 @@ impl JitterBuffer {
             next_sequence: None,
             ssrc: None,
             prefetch: 0,
+            remainder: VecDeque::new(),
             accepted: 0,
             dropped_late: 0,
             dropped_overflow: 0,
             max_depth: 0,
+            min_payload: usize::MAX,
+            max_payload: 0,
+            duplicates: 0,
+            foreign_ssrc: 0,
+            skipped_sequences: 0,
+            max_forward_jump: 0,
+            max_late_distance: 0,
+            max_queued_samples: 0,
+            replacement: Vec::new(),
+            stream_resets: 0,
+            reset_discarded_samples: 0,
         }
     }
 
@@ -183,8 +197,9 @@ impl JitterBuffer {
     }
 
     /// True once enough packets are buffered to start playing them out.
+    #[cfg(test)]
     pub fn ready(&self) -> bool {
-        self.packets.len() >= self.prefetch
+        !self.packets.is_empty() && (self.next_sequence.is_some() || self.packets.len() >= self.prefetch)
     }
 
     /// The standing delay the buffer is asked to hold, in packets.
@@ -208,11 +223,14 @@ impl JitterBuffer {
     pub fn push(&mut self, packet: &RtpPacket) -> bool {
         if let Some(ssrc) = self.ssrc {
             if ssrc != packet.ssrc {
-                return false;
+                self.foreign_ssrc += 1;
+                return self.consider_replacement(packet);
             }
         } else {
             self.ssrc = Some(packet.ssrc);
         }
+        self.min_payload = self.min_payload.min(packet.payload.len());
+        self.max_payload = self.max_payload.max(packet.payload.len());
         let sequence = packet.sequence;
         if let Some(next) = self.next_sequence {
             // Drop packets that are already behind the play-out cursor. The
@@ -221,6 +239,9 @@ impl JitterBuffer {
             let ahead = sequence.wrapping_sub(next);
             if ahead >= 0x8000 {
                 self.dropped_late += 1;
+                let distance = next.wrapping_sub(sequence);
+                self.max_late_distance = self.max_late_distance.max(distance);
+                if distance > 512 { return self.consider_replacement(packet); }
                 return false;
             }
         }
@@ -229,8 +250,10 @@ impl JitterBuffer {
             .iter()
             .any(|(seq, _)| *seq == sequence)
         {
+            self.duplicates += 1;
             return false;
         }
+        self.replacement.clear();
         // Insert keeping the sequence order. A packet belongs in front of the
         // first buffered packet whose sequence is ahead of it.
         let position = self
@@ -248,22 +271,95 @@ impl JitterBuffer {
         }
         self.max_depth = self.max_depth.max(self.packets.len());
         self.accepted += 1;
+        self.max_queued_samples = self.max_queued_samples.max(self.queued_samples());
+        true
+    }
+
+    /// Confirm a replacement stream before changing the playout epoch.
+    /// Retain the probation packets so their audio is not lost.
+    pub fn reset_stream(&mut self) {
+        self.reset_discarded_samples += self.queued_samples() as u64;
+        self.packets.clear();
+        self.remainder.clear();
+        self.next_sequence = None;
+        self.ssrc = None;
+        self.replacement.clear();
+        self.stream_resets += 1;
+    }
+
+    fn consider_replacement(&mut self, packet: &RtpPacket) -> bool {
+        if packet.payload.is_empty() { return false; }
+        let continuous = self.replacement.last().is_some_and(|last| {
+            last.ssrc == packet.ssrc
+                && last.payload_type == packet.payload_type
+                && last.sequence.wrapping_add(1) == packet.sequence
+                && last.timestamp.wrapping_add(last.payload.len() as u32) == packet.timestamp
+        });
+        if !continuous { self.replacement.clear(); }
+        self.replacement.push(packet.clone());
+        if self.replacement.len() < 3 { return false; }
+        let confirmed = std::mem::take(&mut self.replacement);
+        self.reset_stream();
+        for candidate in confirmed { self.push(&candidate); }
         true
     }
 
     /// Pop the next packet's payload, if one is ready.
     ///
-    /// "Ready" includes the standing delay: while fewer than `prefetch` packets
-    /// are buffered, play-out is held back rather than handed out immediately.
-    /// Enforcing that here means a caller cannot accidentally go back to the
-    /// unpaced behaviour that turns jitter into packet loss.
+    /// The caller drives the playout clock. Only gate the first packet.
+    #[cfg(test)]
     pub fn pop(&mut self) -> Option<Vec<u8>> {
-        if self.packets.len() < self.prefetch {
+        if !self.ready() {
             return None;
         }
+        self.take_packet()
+    }
+
+    /// One G.711 byte is one sample. Gate on audio duration, not the
+    /// gateway's packet count (10, 20 and 30 ms are all common).
+    pub fn queued_samples(&self) -> usize {
+        self.remainder.len() + self.packets.iter().map(|(_, p)| p.len()).sum::<usize>()
+    }
+
+    pub fn pop_frame(&mut self, size: usize) -> Option<Vec<u8>> {
+        // The first block is consumed immediately, so it does not count
+        // toward the reserve. After startup, release one complete block
+        // per tick even if no new packet arrived. Do not invent samples.
+        let reserve = if self.next_sequence.is_none() { self.prefetch } else { 0 };
+        if size == 0 || self.queued_samples() < size.saturating_mul(reserve.saturating_add(1)) {
+            return None;
+        }
+        if self.remainder.is_empty()
+            && self.packets.front().is_some_and(|(_, p)| p.len() == size)
+        {
+            return self.take_packet();
+        }
+        while self.remainder.len() < size {
+            let bytes = self.take_packet()?;
+            self.remainder.extend(bytes);
+        }
+        Some(self.remainder.drain(..size).collect())
+    }
+
+    fn take_packet(&mut self) -> Option<Vec<u8>> {
         let (sequence, payload) = self.packets.pop_front()?;
+        if let Some(next) = self.next_sequence {
+            let gap = sequence.wrapping_sub(next);
+            if gap < 0x8000 {
+                self.skipped_sequences += u64::from(gap);
+                self.max_forward_jump = self.max_forward_jump.max(gap);
+            }
+        }
         self.next_sequence = Some(sequence.wrapping_add(1));
         Some(payload)
+    }
+
+    pub fn diagnostics(&self) -> String {
+        format!("rtp_min_payload={} rtp_max_payload={} rtp_duplicates={} rtp_foreign_ssrc={} rtp_skipped_sequences={} rtp_max_forward_jump={} rtp_max_late_distance={} rtp_peak_samples={} rtp_current_samples={} rtp_stream_resets={} rtp_reset_discarded_samples={}",
+            if self.min_payload == usize::MAX { 0 } else { self.min_payload },
+            self.max_payload, self.duplicates, self.foreign_ssrc,
+            self.skipped_sequences, self.max_forward_jump, self.max_late_distance,
+            self.max_queued_samples, self.queued_samples(), self.stream_resets, self.reset_discarded_samples)
     }
 
     /// Number of packets currently held.
@@ -276,6 +372,50 @@ impl JitterBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_block_reserve_covers_a_late_tick_without_rebuffering() {
+        let mut buffer = JitterBuffer::with_prefetch(12, 1);
+        let packet = |seq: u16| {
+            let raw = build_g711(0, seq, seq as u32 * 160, 7, false, &[seq as u8; 160]);
+            RtpPacket::parse(&raw).unwrap()
+        };
+        buffer.push(&packet(1));
+        assert!(buffer.pop_frame(160).is_none());
+        buffer.push(&packet(2));
+        assert_eq!(buffer.pop_frame(160).unwrap()[0], 1);
+        // No packet on this tick. The reserve still delivers block 2.
+        assert_eq!(buffer.pop_frame(160).unwrap()[0], 2);
+        buffer.push(&packet(4));
+        buffer.push(&packet(3));
+        assert_eq!(buffer.pop_frame(160).unwrap()[0], 3);
+        assert_eq!(buffer.pop_frame(160).unwrap()[0], 4);
+        assert!(buffer.pop_frame(160).is_none());
+        buffer.push(&packet(5));
+        assert_eq!(buffer.pop_frame(160).unwrap()[0], 5);
+    }
+
+    #[test]
+    fn g711_frames_preserve_samples_across_packet_sizes_and_wrap() {
+        let mut buffer = JitterBuffer::with_prefetch(12, 2);
+        let source: Vec<u8> = (0..640).map(|i| i as u8).collect();
+        let mut offset = 0;
+        let mut output = Vec::new();
+        for (i, len) in [80, 80, 240, 240].into_iter().enumerate() {
+            let raw = build_g711(8, 65534u16.wrapping_add(i as u16), offset as u32,
+                7, false, &source[offset..offset+len]);
+            assert!(buffer.push(&RtpPacket::parse(&raw).unwrap()));
+            offset += len;
+            while let Some(frame) = buffer.pop_frame(160) {
+                output.extend(frame);
+            }
+            if offset < 480 {
+                assert!(output.is_empty());
+            }
+        }
+        assert_eq!(output, source);
+        assert_eq!(buffer.queued_samples(), 0);
+    }
 
     #[test]
     fn a_prefetch_buffer_holds_audio_back_until_it_is_deep_enough() {

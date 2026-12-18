@@ -172,7 +172,17 @@ impl SipMessage {
                 Some(idx) => idx,
                 None => continue,
             };
-            let name = line[..idx].trim().to_string();
+            // Gateways can use compact SIP names to fit a UDP datagram.
+            let name = match line[..idx].trim() {
+                "i" | "I" => "Call-ID",
+                "v" | "V" => "Via",
+                "f" | "F" => "From",
+                "t" | "T" => "To",
+                "m" | "M" => "Contact",
+                "l" | "L" => "Content-Length",
+                "c" | "C" => "Content-Type",
+                other => other,
+            }.to_string();
             let value = line[idx + 1..].trim().to_string();
             if name.is_empty() {
                 continue;

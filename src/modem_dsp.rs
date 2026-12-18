@@ -531,7 +531,11 @@ impl ModemDsp {
                 "short answer to a transmit request",
             ));
         }
-        Ok(u16::from_le_bytes([answer[0], answer[1]]) as usize)
+        let accepted = u16::from_le_bytes([answer[0], answer[1]]) as usize;
+        if accepted > data.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid transmit acceptance count"));
+        }
+        Ok(accepted)
     }
 
     /// Ask the modem for its status.

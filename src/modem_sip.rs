@@ -57,6 +57,14 @@ impl BytePipe {
         }
     }
 
+    fn return_to_modem(&self, bytes: &[u8]) {
+        if let Ok(mut queue) = self.to_modem.lock() {
+            for &byte in bytes.iter().rev() {
+                queue.push_front(byte);
+            }
+        }
+    }
+
     fn take_to_modem(&self, limit: usize) -> Vec<u8> {
         let mut queue = match self.to_modem.lock() {
             Ok(queue) => queue,
@@ -464,19 +472,15 @@ impl SipCallHandler for SipModemHandler {
         // limit of five (100 ms) silently threw away the oldest audio in every
         // burst, and a burst is exactly what a gateway sends when it answers.
         // Overflow drops are what punched holes in the carrier during training;
-        // a deep queue is harmless because the loop fast-forwards it below.
+        // keep the queued samples intact during catch-up.
         const JITTER_MAX: usize = BACKLOG_PACKETS;
-        // Five frames bounds the playout delay at ~100 ms whatever the
-        // network bursts at us: a backlog the DSP cannot drain would
-        // otherwise run the modem seconds behind the line and its
-        // timers would expire waiting for tones already on the wire.
         // A far end that vanishes without a BYE (a dropped VPN, a crashed
         // softphone) leaves no RTP and no hangup request; the line counts as
         // dead after this long without a packet, so the call and its sidecar
         // cannot outlive it.
         const NO_MEDIA_TIMEOUT: Duration = Duration::from_secs(60);
-        let tick = Duration::from_millis(20);
-        let mut next_tick = Instant::now();
+        let answered = Instant::now();
+        let mut next_tick = answered;
         let latency_ms = self
             .state
             .settings
@@ -486,10 +490,12 @@ impl SipCallHandler for SipModemHandler {
         let prefetch = prefetch_packets(latency_ms);
         let mut jitter = crate::sip::rtp::JitterBuffer::with_prefetch(JITTER_MAX, prefetch);
         let mut starved: u64 = 0;
-        let fill_open = Instant::now();
-        call.media.set_read_timeout(Duration::from_millis(1));
+        let mut timing = MediaTiming::default();
+        call.media.set_receive_payload(call.payload_type);
+        call.media.start_playout();
 
         loop {
+            let tick_start = Instant::now();
             if call.control.hangup_requested() || finished.load(Ordering::Acquire) {
                 hangup = true;
                 break;
@@ -505,6 +511,7 @@ impl SipCallHandler for SipModemHandler {
             }
             // Drain whatever arrived into the jitter queue.
             let mut dead = false;
+            let recv_start = Instant::now();
             loop {
                 match call.media.recv() {
                     Ok(Some(packet)) => {
@@ -513,7 +520,8 @@ impl SipCallHandler for SipModemHandler {
                             rx_seen = true;
                             tracing::info!(call_id = %call.call_id, "RTP audio is arriving from the far end");
                         }
-                        if !packet.payload.is_empty() {
+                        if packet.payload_type == payload_type && !packet.payload.is_empty() {
+                            if call.media.take_source_change() { jitter.reset_stream(); }
                             jitter.push(&packet);
                         }
                     }
@@ -525,47 +533,43 @@ impl SipCallHandler for SipModemHandler {
                     }
                 }
             }
+            timing.recv_us += recv_start.elapsed().as_micros() as u64;
             if dead {
                 break;
             }
 
-            // Feed the DSP only real line audio. The sidecar free-runs on
-            // silence until the far end's stream starts, so the answering
-            // modem can put its tone on the line; once frames are flowing,
-            // a tick with nothing new SKIPS the DSP instead of inventing a
-            // silence block. An inserted block shifts the sample stream and
-            // derails the one-shot handshake; a skipped tick just lets this
-            // side self-clock with the far end's arrival rate and keeps the
-            // two modems in a fixed, gapless pairing.
-            // Play-out gate: while the standing delay is still filling, hold
-            // the packets instead of playing them the moment they land. That
-            // delay is what turns a late packet into a reordered one; without
-            // it the cursor races the arrivals and every late frame is lost.
-            let feed = if !stream_started && jitter.len() > 0 && !jitter.ready() && fill_open.elapsed() < FILL_LIMIT {
-                starved += 1;
-                None
-            } else {
-                match jitter.pop() {
-                    Some(payload) => {
-                        stream_started = true;
-                        Some(payload)
+            // Keep sending from answer time. A gateway can discard the first
+            // packet before its return path opens. Waiting for inbound RTP
+            // after that single packet deadlocks symmetric media and ATAs
+            // which wait for an answer tone. Once live, never splice synthetic
+            // samples into the middle of a carrier.
+            let feed = match jitter.pop_frame(FRAME_SAMPLES) {
+                Some(payload) => {
+                    stream_started = true;
+                    Some(payload)
+                }
+                // Keep NAT open while the caller receives the 200 and
+                // starts RTP. Avoid clipping the start of the answer tone.
+                None if !stream_started && answered.elapsed() < Duration::from_millis(500) => {
+                    if let Err(err) = call.media.send_samples(payload_type, &silence, false) {
+                        if err.kind() != io::ErrorKind::NotConnected {
+                            break;
+                        }
                     }
-                    None if !stream_started => {
-                        stream_started = true;
-                        Some(silence.clone())
-                    }
-                    None => {
-                        starved += 1;
-                        None
-                    }
+                    None
+                }
+                None if !stream_started => Some(silence.clone()),
+                None => {
+                    starved += 1;
+                    None
                 }
             };
             let mut rx_data: Vec<u8> = Vec::new();
-            if let Some(payload) = feed {
-                let mut samples = silence.clone();
-                let count = payload.len().min(samples.len());
-                samples[..count].copy_from_slice(&payload[..count]);
-                let audio = match dsp.process_audio(&samples) {
+            if let Some(samples) = feed {
+                let dsp_start = Instant::now();
+                let result = dsp.process_audio(&samples);
+                timing.audio(dsp_start);
+                let audio = match result {
                     Ok(audio) => audio,
                     Err(err) => {
                         tracing::warn!(%err, "the modem DSP stopped");
@@ -581,7 +585,7 @@ impl SipCallHandler for SipModemHandler {
                 tracing::debug!(
                     call_id = %call.call_id,
                     jittered = jitter.len(),
-                    rx_len = payload.len(),
+                    rx_len = samples.len(),
                     rx_fnv = fnv64(&samples),
                     tx_fnv = fnv64(&audio.tx_samples),
                     "dsp io"
@@ -609,9 +613,14 @@ impl SipCallHandler for SipModemHandler {
                 pipe.push_from_modem(&rx_data);
             }
             let outbound = pipe.take_to_modem(4096);
-            if !outbound.is_empty() && dsp.queue_data(&outbound).is_err() {
-                tracing::debug!("the modem DSP stopped accepting data");
-                break;
+            if !outbound.is_empty() {
+                match dsp.queue_data(&outbound) {
+                    Ok(accepted) => pipe.return_to_modem(&outbound[accepted..]),
+                    Err(_) => {
+                        tracing::debug!("the modem DSP stopped accepting data");
+                        break;
+                    }
+                }
             }
 
             // The modem state and the SIP state stay separate: the call is
@@ -619,7 +628,8 @@ impl SipCallHandler for SipModemHandler {
             if dsp.line_state() == ModemLineState::Connected
                 && !connected.swap(true, Ordering::AcqRel)
             {
-                let (got, late, overflow, depth) = jitter.quality();
+                call.media.report_arrivals("inbound", "carrier");
+            let (got, late, overflow, depth) = jitter.quality();
                 match dsp.status() {
                     Ok(status) => tracing::info!(
                         call_id = %call.call_id,
@@ -629,6 +639,8 @@ impl SipCallHandler for SipModemHandler {
                         used_v8 = status.used_v8,
                         rtp_packets = got,
             rtp_late_dropped = late,
+            rtp_diagnostics = %jitter.diagnostics(),
+            media_timing = %timing.diagnostics(),
                         rtp_overflow_dropped = overflow,
                         rtp_max_depth_pkts = depth,
                         rtp_starved_ticks = starved,
@@ -645,33 +657,23 @@ impl SipCallHandler for SipModemHandler {
                 break;
             }
 
-            // Pace the loop on the wall clock: one modem block every 20 ms.
-            next_tick += tick;
-            let now = Instant::now();
-            if jitter.len() > jitter.prefetch() + 2 {
-                // A deep backlog (an SBC flushing its queue at answer)
-                // is fast-forwarded on the next iteration instead of
-                // slept off: the DSP clocks on samples, so catching up
-                // is a fast-forward, not a drop, and the modem never
-                // runs seconds behind the line with its timers.
-                next_tick = now;
-            } else if next_tick > now {
-                std::thread::sleep(next_tick - now);
-            } else {
-                next_tick = now;
-            }
+            timing.tick(tick_start, next_tick);
+            pace_media(&mut next_tick, jitter.queued_samples() / FRAME_SAMPLES, jitter.prefetch());
         }
 
         // The modem is hung up first, so the far end sees a clean clear down.
         // shutdown() kills the sidecar whatever it answers, so the process
         // cannot outlive the call.
-        let (got, late, overflow, depth) = jitter.quality();
+        call.media.report_arrivals("inbound", "teardown");
+            let (got, late, overflow, depth) = jitter.quality();
         tracing::info!(
             call_id = %call.call_id,
             latency_ms,
             prefetch_pkts = prefetch,
             rtp_packets = got,
             rtp_late_dropped = late,
+            rtp_diagnostics = %jitter.diagnostics(),
+            media_timing = %timing.diagnostics(),
             rtp_overflow_dropped = overflow,
             rtp_max_depth_pkts = depth,
             rtp_starved_ticks = starved,
@@ -798,10 +800,58 @@ const DEFAULT_MODEM_LATENCY_MS: u32 = 80;
 /// i.e. five seconds, which is what the playout loop was always documented to do.
 const BACKLOG_PACKETS: usize = 250;
 
-/// How long the play-out gate may hold audio back while the standing delay
-/// fills. A handful of 20 ms packets, not seconds: the modem's own timers are
-/// the constraint, and the answering side has to get its tone on the line.
-const FILL_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// Receive and transmit share the DSP clock. Bursting queued blocks back
+/// at a peer doing the same can accelerate both senders indefinitely.
+/// Keep the nominal 8 kHz media clock independent of receive queue depth.
+#[derive(Default)]
+struct MediaTiming {
+    ticks: u64,
+    work_us: u64,
+    peak_work_us: u64,
+    dsp_calls: u64,
+    dsp_us: u64,
+    peak_dsp_us: u64,
+    recv_us: u64,
+    serial_us: u64,
+    overruns: u64,
+    overrun_us: u64,
+}
+impl MediaTiming {
+    fn audio(&mut self, start: Instant) {
+        let us = start.elapsed().as_micros() as u64;
+        self.dsp_calls += 1;
+        self.dsp_us += us;
+        self.peak_dsp_us = self.peak_dsp_us.max(us);
+    }
+    fn tick(&mut self, start: Instant, deadline: Instant) {
+        let now = Instant::now();
+        let us = now.duration_since(start).as_micros() as u64;
+        self.ticks += 1;
+        self.work_us += us;
+        self.peak_work_us = self.peak_work_us.max(us);
+        if let Some(late) = now.checked_duration_since(deadline + Duration::from_millis(20)) {
+            self.overruns += 1;
+            self.overrun_us += late.as_micros() as u64;
+        }
+    }
+    fn diagnostics(&self) -> String {
+        format!("timing_ticks={} timing_work_us={} timing_peak_work_us={} timing_dsp_calls={} timing_dsp_us={} timing_peak_dsp_us={} timing_recv_us={} timing_serial_us={} timing_overruns={} timing_overrun_us={}", self.ticks, self.work_us, self.peak_work_us, self.dsp_calls, self.dsp_us, self.peak_dsp_us, self.recv_us, self.serial_us, self.overruns, self.overrun_us)
+    }
+}
+
+fn pace_media(deadline: &mut Instant, depth: usize, prefetch: usize) {
+    static ADAPTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let adaptive = *ADAPTIVE.get_or_init(|| std::env::var("RETROWEB_ADAPTIVE_PLAYOUT").as_deref() == Ok("1"));
+    let excess = depth.saturating_sub(prefetch + 2).min(20) as u64;
+    let micros = if adaptive { 20_000 - excess * 125 } else { 20_000 };
+    *deadline += Duration::from_micros(micros);
+    let now = Instant::now();
+    if *deadline > now {
+        std::thread::sleep(*deadline - now);
+    } else {
+        *deadline = now;
+    }
+}
 
 /// Tell the dialler the call is gone, the way a modem does.
 fn write_cleared(port: &mut dyn ModemPort) {
@@ -1045,10 +1095,6 @@ pub(crate) fn run_sip_dial(
     // whatever the network does, the tones cross the line in real time.
     // Frames are dropped just past five seconds of backlog, never before.
     const JITTER_MAX: usize = BACKLOG_PACKETS;
-        // Five frames bounds the playout delay at ~100 ms whatever the
-        // network bursts at us: a backlog the DSP cannot drain would
-        // otherwise run the modem seconds behind the line and its
-        // timers would expire waiting for tones already on the wire.
     // A far end that vanishes without a BYE leaves no RTP at all; the call
     // counts as dead after this long without a packet so the dial and its
     // sidecar cannot outlive it.
@@ -1096,19 +1142,24 @@ pub(crate) fn run_sip_dial(
     let prefetch = prefetch_packets(context.latency_ms);
     let mut jitter = crate::sip::rtp::JitterBuffer::with_prefetch(JITTER_MAX, prefetch);
     let mut starved: u64 = 0;
-    call.media.set_read_timeout(Duration::from_millis(1));
+        let mut timing = MediaTiming::default();
+    call.media.set_receive_payload(call.payload_type);
+        call.media.start_playout();
     let mut last_rx = Instant::now();
     let mut connected = false;
     let mut hangup = false;
     let mut rx_seen = false;
     let mut stream_started = false;
     let mut input = [0u8; 1024];
+    let mut pending_start = 0usize;
+    let mut pending_end = 0usize;
     let mut tick = Instant::now();
     // When the media loop began, i.e. when this side answered: the pickup
     // grace is measured from here so the engine clock starts on real audio.
     let media_open = Instant::now();
 
     while !stop.load(Ordering::Acquire) && !hangup {
+        let tick_start = Instant::now();
         // The peer can clear the call down at any time.
         if client.poll_hangup(&call) {
             tracing::info!(number, "the peer cleared the SIP dial down");
@@ -1135,7 +1186,21 @@ pub(crate) fn run_sip_dial(
         }
 
         // Everything the dialler sends goes into the modem DSP …
-        loop {
+        let serial_start = Instant::now();
+        for _ in 0..4 {
+            if pending_start < pending_end {
+                match dsp.queue_data(&input[pending_start..pending_end]) {
+                    Ok(accepted) => pending_start += accepted,
+                    Err(_) => {
+                        tracing::debug!(number, "the modem DSP stopped accepting data");
+                        hangup = true;
+                        break;
+                    }
+                }
+                if pending_start < pending_end {
+                    break;
+                }
+            }
             match port.read(&mut input) {
                 Ok(0) => {
                     // The dialler's side is gone.
@@ -1143,11 +1208,8 @@ pub(crate) fn run_sip_dial(
                     break;
                 }
                 Ok(count) => {
-                    if dsp.queue_data(&input[..count]).is_err() {
-                        tracing::debug!(number, "the modem DSP stopped accepting data");
-                        hangup = true;
-                        break;
-                    }
+                    pending_start = 0;
+                    pending_end = count;
                 }
                 Err(err)
                     if matches!(
@@ -1168,7 +1230,9 @@ pub(crate) fn run_sip_dial(
             break;
         }
 
+        timing.serial_us += serial_start.elapsed().as_micros() as u64;
         // … and the line audio crosses the call, jittered and continuous.
+        let recv_start = Instant::now();
         loop {
             match call.media.recv() {
                 Ok(Some(packet)) => {
@@ -1177,8 +1241,9 @@ pub(crate) fn run_sip_dial(
                         rx_seen = true;
                         tracing::info!(number, "RTP audio is arriving from the far end");
                     }
-                    if !packet.payload.is_empty() {
-                        jitter.push(&packet);
+                    if packet.payload_type == call.payload_type && !packet.payload.is_empty() {
+                        if call.media.take_source_change() { jitter.reset_stream(); }
+                            jitter.push(&packet);
                     }
                 }
                 Ok(None) => break,
@@ -1193,6 +1258,7 @@ pub(crate) fn run_sip_dial(
             break;
         }
 
+        timing.recv_us += recv_start.elapsed().as_micros() as u64;
         // Feed the DSP only real line audio: free-run on silence until the
         // far end's stream starts, then SKIP ticks with nothing new rather
         // than inventing a silence block. An inserted block shifts the
@@ -1209,53 +1275,34 @@ pub(crate) fn run_sip_dial(
         // Play-out gate, as on the inbound leg: fill the standing delay before
         // the modem sees anything, so jitter is absorbed rather than turned into
         // lost packets. The pickup grace still bounds the wait.
-        let feed = if !stream_started && jitter.len() > 0 && !jitter.ready() && media_open.elapsed() <= PICKUP_GRACE {
-            starved += 1;
-            None
-        } else {
-        match jitter.pop() {
+        let feed = match jitter.pop_frame(FRAME_SAMPLES) {
             Some(payload) => {
                 if !stream_started {
-                    // Media was already flowing when the loop first ran: the
-                    // engine starts on this real block, not on a silence
-                    // prime. Log it so every dial reports its pickup time.
                     tracing::info!(
                         number,
                         pickup_ms = media_open.elapsed().as_millis() as u64,
-                        on_pickup = true,
                         "the modem engine starts at media pickup"
                     );
                 }
                 stream_started = true;
                 Some(payload)
             }
-            None if !stream_started => {
-                let waited = media_open.elapsed();
-                if rx_seen || waited > PICKUP_GRACE {
-                    stream_started = true;
-                    tracing::info!(
-                        number,
-                        pickup_ms = waited.as_millis() as u64,
-                        on_pickup = rx_seen,
-                        "the modem engine starts at media pickup"
-                    );
-                    Some(silence.clone())
-                } else {
-                    None
-                }
+            None if !stream_started && media_open.elapsed() > PICKUP_GRACE => {
+                Some(silence.clone())
             }
             None => {
-                starved += 1;
+                if stream_started {
+                    starved += 1;
+                }
                 None
             }
-        }
         };
         let mut rx_data: Vec<u8> = Vec::new();
-        if let Some(payload) = feed {
-            let mut samples = silence.clone();
-            let count = payload.len().min(samples.len());
-            samples[..count].copy_from_slice(&payload[..count]);
-            let audio = match dsp.process_audio(&samples) {
+        if let Some(samples) = feed {
+            let dsp_start = Instant::now();
+                let result = dsp.process_audio(&samples);
+                timing.audio(dsp_start);
+                let audio = match result {
                 Ok(audio) => audio,
                 Err(err) => {
                     tracing::warn!(%err, "the modem DSP stopped");
@@ -1292,7 +1339,7 @@ pub(crate) fn run_sip_dial(
             tracing::debug!(
                 number,
                 jittered = jitter.len(),
-                rx_len = payload.len(),
+                rx_len = samples.len(),
                 rx_fnv = fnv64(&samples),
                 tx_fnv = fnv64(&audio.tx_samples),
                 "dsp io"
@@ -1326,16 +1373,6 @@ pub(crate) fn run_sip_dial(
                 }
             }
         }
-        if !rx_data.is_empty() {
-            if let Err(err) = port
-                .write_all(&rx_data)
-                .and_then(|()| port.flush())
-            {
-                tracing::debug!(%err, "writing the dialled call's data failed");
-                break;
-            }
-        }
-
         // The modem state and the call state stay separate: the call is up
         // long before the modem reaches data mode, and the dialler only
         // learns the call is usable when the modem says CONNECT.
@@ -1353,6 +1390,7 @@ pub(crate) fn run_sip_dial(
             // whether V.8 was used, and what the network cost us getting there.
             // Logged here rather than only at teardown, because a call that is
             // still up when the process exits never reaches teardown.
+            call.media.report_arrivals("outbound", "carrier");
             let (got, late, overflow, depth) = jitter.quality();
             match dsp.status() {
                 Ok(status) => tracing::info!(
@@ -1363,6 +1401,8 @@ pub(crate) fn run_sip_dial(
                     used_v8 = status.used_v8,
                     rtp_packets = got,
             rtp_late_dropped = late,
+            rtp_diagnostics = %jitter.diagnostics(),
+            media_timing = %timing.diagnostics(),
                     rtp_overflow_dropped = overflow,
                     rtp_max_depth_pkts = depth,
                     rtp_starved_ticks = starved,
@@ -1374,31 +1414,34 @@ pub(crate) fn run_sip_dial(
                 }
             }
         }
+        if !rx_data.is_empty() {
+            if let Err(err) = port
+                .write_all(&rx_data)
+                .and_then(|()| port.flush())
+            {
+                tracing::debug!(%err, "writing the dialled call's data failed");
+                break;
+            }
+        }
+
         if dsp.line_state() == ModemLineState::Hangup {
             tracing::info!(number, "the dialled call cleared down");
             break;
         }
 
-        // Fixed 20 ms playout clock. A deep backlog is fast-forwarded
-        // on the next iteration instead of slept off: the DSP clocks
-        // on samples, so catching up is a fast-forward, not a drop.
-        tick += Duration::from_millis(20);
-        let now = Instant::now();
-        if jitter.len() > jitter.prefetch() + 2 {
-            tick = now;
-        } else if tick > now {
-            std::thread::sleep(tick - now);
-        } else {
-            tick = now;
-        }
+        timing.tick(tick_start, tick);
+        pace_media(&mut tick, jitter.queued_samples() / FRAME_SAMPLES, jitter.prefetch());
     }
 
-    let (got, late, overflow, depth) = jitter.quality();
+    call.media.report_arrivals("outbound", "teardown");
+            let (got, late, overflow, depth) = jitter.quality();
     tracing::info!(
         number,
         prefetch_pkts = prefetch,
         rtp_packets = got,
         rtp_late_dropped = late,
+        rtp_diagnostics = %jitter.diagnostics(),
+            media_timing = %timing.diagnostics(),
         rtp_overflow_dropped = overflow,
         rtp_max_depth_pkts = depth,
         rtp_starved_ticks = starved,

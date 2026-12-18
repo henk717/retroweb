@@ -607,10 +607,10 @@ static V90M_NOINLINE uint32_t acs(const uint32_t *pm, const uint32_t *bm, const 
  * a row out of step; single ones at most about 2e-3 of windows, 0.5 to 2 dB
  * below the rate's 1e-3 point. Bursty real-line noise is untested. */
 #define FA_MARGIN   (2u << 8)       /* 2 units^2 (metric: 256 per unit^2) */
-#define FA_WIN      64
+#define FA_WIN      32
 #define FA_RATIO    4
 #define FA_NEAR     4
-#define FA_NR_MIN   20
+#define FA_NR_MIN   10
 #define FA_NR_RATIO2 5              /* FA_NR_RATIO, 2.5, twice */
 #define FA_WINS     2
 #define FA_LOST     0x80u           /* rx->fa_bad: lost (the rest: windows in a row) */

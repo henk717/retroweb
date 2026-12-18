@@ -69,6 +69,7 @@ typedef struct {
     v90m_ec_t *ec;
     v90m_ec_cfg ec_cfg;
     unsigned ec_ms;
+    int carrier_seen;
     int alaw;
     int role;
     int rx_gain_permille;
@@ -136,6 +137,7 @@ static void dsp_note_event(dsp_t *dsp, v90m_event ev)
     default:                   return;
     }
     dsp_sync_ec(dsp, ev);
+    if (ev == V90M_EV_CONNECTED) dsp->carrier_seen = 1;
     if (dsp->event_count < sizeof dsp->events) {
         dsp->events[dsp->event_count++] = code;
     }
@@ -234,6 +236,8 @@ static int dsp_open(dsp_t *dsp, int role, int alaw, int tx_level,
         v90m_ec_cfg_default(&dsp->ec_cfg, role == V90M_ROLE_ORIGINATE ? 1 : 0);
         dsp->ec_cfg.detect = 1;
         dsp->ec_cfg.fallback = 1;
+        /* Allow LAPM checkpoint recovery across SIP bearer interruptions. */
+        dsp->ec_cfg.lapm.t401_ms = 5000;
         dsp->ec = v90m_ec_create(&dsp->ec_cfg, &err);
         if (!dsp->ec) {
             fprintf(stderr, "retroweb-modem-dsp: v90m_ec_create failed (%d)\n", err);
@@ -492,7 +496,8 @@ static int handle_audio(dsp_t *dsp, const uint8_t *payload, size_t len)
         linear[i] = (int16_t)value;
     }
 
-    dsp_pump_tx(dsp);
+    /* Keep application bytes queued until the initial carrier EC reset. */
+    if (dsp->carrier_seen) dsp_pump_tx(dsp);
     if (v90m_process_lin_rx(dsp->modem, linear, tx, samples) != V90M_OK) {
         fprintf(stderr, "retroweb-modem-dsp: v90m_process_lin_rx failed\n");
         free(linear);

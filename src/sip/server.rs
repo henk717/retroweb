@@ -214,7 +214,6 @@ pub struct SipCall {
     pub from: String,
     /// The `To` header.
     pub to: String,
-    /// The `Contact` header of the INVITE,
     /// The transport the INVITE arrived on.
     pub transport: TransportKind,
     /// The RTP endpoint for this call.
@@ -225,8 +224,10 @@ pub struct SipCall {
     pub control: CallControl,
     /// Local contact URI for this call.
     pub local_contact: String,
-    /// The `Via` header of the INVITE, echoed in every response.
-    via: String,
+    /// Preserve the entire proxy chain, including repeated headers.
+    vias: Vec<String>,
+    routes: Vec<String>,
+    remote_contact: Option<String>,
     /// The method name of the INVITE, echoed in the `CSeq` header.
     invite_method: String,
     /// Our dialog tag, added to the `To` of every response.
@@ -243,7 +244,12 @@ impl SipCall {
     /// Send a response, attaching an SDP body when one is available.
     pub fn respond_with_body(&mut self, status: u16, body: Vec<u8>) -> io::Result<()> {
         let mut response = SipMessage::response(status, reason_phrase(status));
-        response.set_header("Via", &self.via_header());
+        for via in &self.vias {
+            response.add_header("Via", via);
+        }
+        for route in &self.routes {
+            response.add_header("Record-Route", route);
+        }
         response.set_header("From", &self.from);
         response.set_header("To", &self.to_with_tag());
         response.set_header("Call-ID", &self.call_id);
@@ -282,8 +288,22 @@ impl SipCall {
         // We are the answering side: the dialog roles are the mirror of the
         // INVITE's, so the BYE carries our identity in `From` and the
         // caller's (already tagged) URI in `To`.
-        let mut bye = SipMessage::request("BYE", &self.request_uri);
-        bye.set_header("Via", &self.via_header());
+        let target = self.remote_contact.as_deref().unwrap_or(&self.request_uri);
+        let mut bye = SipMessage::request("BYE", target);
+        let transport = match self.transport {
+            TransportKind::Udp => "UDP",
+            TransportKind::Tcp => "TCP",
+        };
+        if let Some(local) = self.control.sender.local_addr() {
+            bye.set_header("Via", &format!(
+                "SIP/2.0/{transport} {local};branch=z9hG4bK{};rport",
+                super::client::unique_token()
+            ));
+        }
+        bye.set_header("Max-Forwards", "70");
+        for route in &self.routes {
+            bye.add_header("Route", route);
+        }
         bye.set_header("From", &self.to_with_tag());
         bye.set_header("To", &self.from);
         bye.set_header("Call-ID", &self.call_id);
@@ -300,10 +320,6 @@ impl SipCall {
         } else {
             format!("{};tag={}", self.to, self.local_tag)
         }
-    }
-
-    fn via_header(&self) -> String {
-        self.via.clone()
     }
 
     fn invite_method(&self) -> String {
@@ -347,6 +363,11 @@ struct ServerContext {
 /// Entries are pruned as soon as nothing outside the pool holds them, so an
 /// address that has fallen out of use is genuinely released rather than parked.
 fn shared_listener(addr: SocketAddr) -> io::Result<Arc<UdpSocket>> {
+    // Port zero requests a new endpoint for each provider line. Pooling
+    // these sockets lets one account consume another's REGISTER or INVITE.
+    if addr.port() == 0 {
+        return UdpSocket::bind(addr).map(Arc::new);
+    }
     fn pool() -> &'static Mutex<HashMap<SocketAddr, Arc<UdpSocket>>> {
         static POOL: OnceLock<Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>> = OnceLock::new();
         POOL.get_or_init(Default::default)
@@ -988,7 +1009,6 @@ fn handle_invite(
 
     let from = message.header("From").unwrap_or_default().to_string();
     let to = message.header("To").unwrap_or_default().to_string();
-    let via = message.header("Via").unwrap_or_default().to_string();
     let request_uri = message.uri.clone().unwrap_or_default();
     let cseq = message
         .header("CSeq")
@@ -1072,7 +1092,9 @@ fn handle_invite(
         local_tag: super::client::unique_token(),
         local_contact,
         state: SipCallState::Received,
-        via,
+        vias: message.headers_all("Via").into_iter().map(str::to_owned).collect(),
+        routes: message.headers_all("Record-Route").into_iter().map(str::to_owned).collect(),
+        remote_contact: message.header("Contact").and_then(super::client::contact_uri).map(str::to_owned),
         invite_method,
     };
 
@@ -1188,6 +1210,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn provider_lines_have_independent_signalling_sockets() {
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let a = shared_listener(any).unwrap();
+        let b = shared_listener(any).unwrap();
+        assert_ne!(a.local_addr().unwrap(), b.local_addr().unwrap());
+        let fixed = SocketAddr::from(([127, 0, 0, 1], free_udp_port()));
+        let first = shared_listener(fixed).unwrap();
+        assert!(Arc::ptr_eq(&first, &shared_listener(fixed).unwrap()));
+    }
+
     fn free_udp_port() -> u16 {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.local_addr().unwrap().port()
@@ -1214,6 +1247,8 @@ mod tests {
 
         let mut invite = SipMessage::request("INVITE", "sip:5551234@127.0.0.1");
         invite.set_header("Via", "SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK1");
+        invite.add_header("Via", "SIP/2.0/UDP proxy.example.org;branch=z9hG4bK2");
+        invite.add_header("Record-Route", "<sip:proxy.example.org;lr>");
         invite.set_header("From", "<sip:1000@127.0.0.1>;tag=1");
         invite.set_header("To", "<sip:5551234@127.0.0.1>");
         invite.set_header("Call-ID", "call-1");
@@ -1231,6 +1266,8 @@ mod tests {
         let response = SipMessage::parse(&buffer[..len]).unwrap();
         assert_eq!(response.status, Some(200));
         assert_eq!(response.header("Call-ID"), Some("call-1"));
+        assert_eq!(response.headers_all("Via"), invite.headers_all("Via"));
+        assert_eq!(response.headers_all("Record-Route"), invite.headers_all("Record-Route"));
         assert!(response.body_text().contains("m=audio"));
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

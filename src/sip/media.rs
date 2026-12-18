@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::rtp::{build_g711, RtpPacket};
 
@@ -76,10 +76,95 @@ fn probe_local_address_for(peer: Ipv4Addr) -> Option<Ipv4Addr> {
     }
 }
 
+#[derive(Debug)]
+struct ArrivalStream {
+    source: SocketAddr,
+    ssrc: u32,
+    payload_type: u8,
+    first: Instant,
+    last: Instant,
+    sequence: u16,
+    timestamp: u32,
+    previous_len: usize,
+    packets: u64,
+    samples: u64,
+    consecutive: u64,
+    backwards: u64,
+    duplicates: u64,
+    forward_gaps: u64,
+    timestamp_breaks: u64,
+    markers: u64,
+    near_arrivals: u64,
+    peak_gap_us: u64,
+    sdp_matches: u64,
+    own_ssrc: u64,
+}
+
+#[derive(Debug, Default)]
+struct ArrivalStats {
+    streams: Vec<ArrivalStream>,
+    previous_stream: Option<usize>,
+    switches: u64,
+    untracked: u64,
+    sent: u64,
+    malformed: u64,
+}
+
+impl ArrivalStats {
+    fn observe(&mut self, source: SocketAddr, packet: &RtpPacket, remote: Option<SocketAddrV4>, own: u32) {
+        let now = Instant::now();
+        let index = match self.streams.iter().position(|s| s.source == source && s.ssrc == packet.ssrc && s.payload_type == packet.payload_type) {
+            Some(i) => i,
+            None => {
+                if self.streams.len() >= 16 { self.untracked += 1; return; }
+                self.streams.push(ArrivalStream { source, ssrc: packet.ssrc, payload_type: packet.payload_type, first: now, last: now, sequence: packet.sequence, timestamp: packet.timestamp, previous_len: 0, packets: 0, samples: 0, consecutive: 0, backwards: 0, duplicates: 0, forward_gaps: 0, timestamp_breaks: 0, markers: 0, near_arrivals: 0, peak_gap_us: 0, sdp_matches: 0, own_ssrc: 0 });
+                self.streams.len() - 1
+            }
+        };
+        if self.previous_stream.is_some_and(|i| i != index) { self.switches += 1; }
+        self.previous_stream = Some(index);
+        let s = &mut self.streams[index];
+        if s.packets > 0 {
+            let delta = packet.sequence.wrapping_sub(s.sequence);
+            match delta {
+                0 => s.duplicates += 1,
+                1 => { s.consecutive += 1; if packet.timestamp != s.timestamp.wrapping_add(s.previous_len as u32) { s.timestamp_breaks += 1; } },
+                2..=32767 => s.forward_gaps += 1,
+                _ => s.backwards += 1,
+            }
+            let gap = now.duration_since(s.last).as_micros() as u64;
+            s.peak_gap_us = s.peak_gap_us.max(gap);
+            if gap < 2000 { s.near_arrivals += 1; }
+        }
+        s.packets += 1;
+        s.samples += packet.payload.len() as u64;
+        s.markers += packet.marker as u64;
+        s.sdp_matches += (remote.map(SocketAddr::V4) == Some(source)) as u64;
+        s.own_ssrc += (packet.ssrc == own) as u64;
+        s.sequence = packet.sequence;
+        s.timestamp = packet.timestamp;
+        s.previous_len = packet.payload.len();
+        s.last = now;
+    }
+    fn report(&self, leg: &str, stage: &str) {
+        for (i, s) in self.streams.iter().enumerate() {
+            let source_group = self.streams.iter().position(|other| other.source == s.source).unwrap_or(i);
+            tracing::info!(arrival_leg=leg, arrival_stage=stage, arrival_stream=i, arrival_source_group=source_group, arrival_payload_type=s.payload_type, arrival_packets=s.packets, arrival_samples=s.samples, arrival_span_ms=s.last.duration_since(s.first).as_millis() as u64, arrival_consecutive=s.consecutive, arrival_backwards=s.backwards, arrival_duplicates=s.duplicates, arrival_forward_gaps=s.forward_gaps, arrival_timestamp_breaks=s.timestamp_breaks, arrival_markers=s.markers, arrival_near=s.near_arrivals, arrival_peak_gap_us=s.peak_gap_us, arrival_sdp_matches=s.sdp_matches, arrival_own_ssrc=s.own_ssrc, arrival_switches=self.switches, arrival_sent=self.sent, arrival_untracked=self.untracked, arrival_malformed=self.malformed, "anonymous RTP arrival summary");
+        }
+    }
+}
+
 /// A bound RTP socket for one call.
 #[derive(Debug)]
 pub struct RtpEndpoint {
     socket: UdpSocket,
+    arrival: ArrivalStats,
+    receive_source: Option<SocketAddr>,
+    source_last_seen: Option<Instant>,
+    source_wait_started: Option<Instant>,
+    source_rejected: u64,
+    source_changed: bool,
+    receive_payload: Option<u8>,
     /// The address the peer should send media to.
     pub local_address: SocketAddrV4,
     /// The address the peer advertised in its SDP.
@@ -102,6 +187,11 @@ impl Drop for RtpEndpoint {
 }
 
 impl RtpEndpoint {
+    pub fn report_arrivals(&self, leg: &str, stage: &str) {
+        self.arrival.report(leg, stage);
+        tracing::info!(arrival_leg=leg, arrival_stage=stage, arrival_source_rejected=self.source_rejected, "anonymous RTP arrival summary");
+    }
+
     /// Bind a media socket, preferring the configured port range.
     pub fn bind(config: &RtpEndpointConfig) -> io::Result<RtpEndpoint> {
         // Bind the media socket to the address that will be advertised
@@ -157,6 +247,13 @@ impl RtpEndpoint {
         );
         Ok(RtpEndpoint {
             socket,
+            arrival: ArrivalStats::default(),
+            receive_source: None,
+            source_last_seen: None,
+            source_wait_started: None,
+            source_rejected: 0,
+            source_changed: false,
+            receive_payload: None,
             claimed_port: claimed,
             local_address: advertise,
             remote_address: None,
@@ -180,6 +277,9 @@ impl RtpEndpoint {
     /// Set the remote media address learned from the peer's SDP.
     pub fn set_remote(&mut self, address: SocketAddrV4) {
         self.remote_address = Some(address);
+        self.receive_source = None;
+        self.source_last_seen = None;
+        self.source_wait_started = None;
     }
 
     /// Send one G.711 frame to the peer.
@@ -200,28 +300,66 @@ impl RtpEndpoint {
         );
         self.sequence = self.sequence.wrapping_add(1);
         self.timestamp = self.timestamp.wrapping_add(samples.len() as u32);
-        self.socket
-            .send_to(&packet, SocketAddr::V4(remote))
-            .map(|_| ())
+        let result = self.socket.send_to(&packet, SocketAddr::V4(remote));
+        if result.is_ok() { self.arrival.sent += 1; }
+        result.map(|_| ())
     }
 
-    /// Receive one RTP packet, if one arrives before the read timeout.
+    pub fn set_receive_payload(&mut self, pt: u8) { self.receive_payload = Some(pt); }
+
+    pub fn take_source_change(&mut self) -> bool { std::mem::take(&mut self.source_changed) }
+
+    /// Select a coherent transport source without mixing competing senders.
+    fn accept_source(&mut self, addr: SocketAddr, now: Instant) -> bool {
+        let preferred = self.remote_address.filter(|addr| !addr.ip().is_unspecified()).map(SocketAddr::V4);
+        let started = *self.source_wait_started.get_or_insert(now);
+        let accept = match self.receive_source {
+            Some(active) if active == addr => true,
+            Some(_) => self.source_last_seen.is_some_and(|last|
+                now.duration_since(last) >= Duration::from_millis(500)),
+            None => preferred.is_none() || preferred == Some(addr) ||
+                now.duration_since(started) >= Duration::from_millis(200),
+        };
+        if accept {
+            if self.receive_source.is_some_and(|old| old != addr) { self.source_changed = true; }
+            self.receive_source = Some(addr);
+            self.source_last_seen = Some(now);
+        } else {
+            self.source_rejected += 1;
+        }
+        accept
+    }
+
+    /// Receive one RTP packet, skipping unrelated media without ending the drain.
     pub fn recv(&mut self) -> io::Result<Option<RtpPacket>> {
-        let mut buffer = vec![0u8; 2048];
-        match self.socket.recv_from(&mut buffer) {
-            Ok((len, _addr)) => {
-                buffer.truncate(len);
-                Ok(RtpPacket::parse(&buffer).ok())
+        let mut buffer = [0u8; 2048];
+        for _ in 0..64 {
+            match self.socket.recv_from(&mut buffer) {
+                Ok((len, addr)) => {
+                    let Ok(packet) = RtpPacket::parse(&buffer[..len]) else {
+                        self.arrival.malformed += 1;
+                        continue;
+                    };
+                    self.arrival.observe(addr, &packet, self.remote_address, self.ssrc);
+                    if packet.payload.is_empty() || self.receive_payload.is_some_and(|pt| pt != packet.payload_type) {
+                        continue;
+                    }
+                    if self.accept_source(addr, Instant::now()) {
+                        return Ok(Some(packet));
+                    }
+                }
+                Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Ok(None),
+                Err(err) => return Err(err),
             }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                Ok(None)
-            }
-            Err(err) => Err(err),
+        }
+        Ok(None)
+    }
+
+    /// The modem loop has its own playout clock. A blocking receive here
+    /// spends part of every tick waiting for a packet that is not due yet.
+    pub fn start_playout(&mut self) {
+        if self.socket.set_nonblocking(true).is_err() {
+            self.set_read_timeout(Duration::from_millis(1));
         }
     }
 
@@ -360,6 +498,56 @@ fn generate_ssrc() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asymmetric_source_can_be_selected_and_migrate() {
+        let config = RtpEndpointConfig {
+            port_range_start: 45800,
+            port_range_end: 45850,
+            ..Default::default()
+        };
+        let mut endpoint = RtpEndpoint::bind(&config).unwrap();
+        let preferred = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 19000);
+        let alternate = SocketAddr::from(([127,0,0,1],19001));
+        let replacement = SocketAddr::from(([127,0,0,1],19002));
+        endpoint.set_remote(preferred);
+        let now = Instant::now();
+        assert!(!endpoint.accept_source(alternate, now));
+        assert!(endpoint.accept_source(alternate, now + Duration::from_millis(200)));
+        assert!(!endpoint.accept_source(SocketAddr::V4(preferred), now + Duration::from_millis(220)));
+        assert!(endpoint.accept_source(alternate, now + Duration::from_millis(240)));
+        assert!(!endpoint.accept_source(replacement, now + Duration::from_millis(700)));
+        assert!(endpoint.accept_source(replacement, now + Duration::from_millis(740)));
+        assert!(!endpoint.accept_source(alternate, now + Duration::from_millis(760)));
+    }
+
+    #[test]
+    fn competing_source_must_not_contaminate_media() {
+        let preferred = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let alternate = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let config = RtpEndpointConfig {
+            port_range_start: 45700,
+            port_range_end: 45750,
+            ..Default::default()
+        };
+        let mut endpoint = RtpEndpoint::bind(&config).unwrap();
+        let SocketAddr::V4(peer) = preferred.local_addr().unwrap() else { panic!() };
+        endpoint.set_remote(peer);
+        endpoint.start_playout();
+        let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, endpoint.port());
+        let mut good = 0;
+        let mut foreign = 0;
+        for i in 0..100u16 {
+            alternate.send_to(&build_g711(0, 10000+i, 500000+i as u32*160, 7, false, &[0x22;160]), target).unwrap();
+            preferred.send_to(&build_g711(0, i, i as u32*160, 7, false, &[0x11;160]), target).unwrap();
+            while let Some(packet) = endpoint.recv().unwrap() {
+                if packet.payload == vec![0x11;160] { good += 1; }
+                else { foreign += 1; }
+            }
+        }
+        assert_eq!(foreign, 0, "competing audio reached the modem");
+        assert_eq!(good, 100, "negotiated audio was lost");
+    }
 
     #[test]
     fn binds_and_advertises_a_port() {

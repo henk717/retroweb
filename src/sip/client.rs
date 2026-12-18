@@ -78,6 +78,7 @@ pub struct SipClient {
     socket: UdpSocket,
     call_id: String,
     branch: String,
+    from_tag: String,
     cseq: u32,
     /// Whether the last REGISTER succeeded. Surfaced by `is_registered`,
     /// which the line-status tests call; the modem path asks the proxy instead.
@@ -104,12 +105,17 @@ impl SipClient {
             }
         );
         let branch = format!("z9hG4bK{}", unique_token());
-        let local_contact = format!("<sip:{}@{}>", config.domain, local);
+        let local_contact = if config.username.is_empty() {
+            format!("<sip:{local}>")
+        } else {
+            format!("<sip:{}@{local}>", config.username)
+        };
         Ok(SipClient {
             config,
             socket,
             call_id,
             branch,
+            from_tag: unique_token(),
             cseq: 1,
             registered: false,
             local_contact,
@@ -305,23 +311,40 @@ impl SipClient {
             "the outbound call negotiated this codec"
         );
 
-        // Acknowledge the call.
-        let mut ack = SipMessage::request("ACK", &invite_uri);
+        // A 2xx ACK is a new transaction in the established dialog. Send
+        // through the configured next hop, using the peer's Contact as target.
+        let target = response.header("Contact").and_then(contact_uri).unwrap_or(&invite_uri);
+        let remote_to = response.header("To").unwrap_or(&invite_uri).to_string();
+        self.branch = format!("z9hG4bK{}", unique_token());
+        let mut ack = SipMessage::request("ACK", target);
         ack.set_header("Via", &self.via_header());
         ack.set_header("From", &self.from_header());
-        ack.set_header("To", &response.header("To").unwrap_or(&invite_uri).to_string());
+        ack.set_header("To", &remote_to);
         ack.set_header("Call-ID", &self.call_id);
         ack.set_header("CSeq", &format!("{invite_cseq} ACK"));
+        ack.set_header("Max-Forwards", "70");
         ack.set_header("Contact", &self.local_contact);
-        send_udp(&self.socket, &self.config.server, &ack.to_bytes())?;
-        self.cseq += 1;
-
+        let routes: Vec<String> = response.headers_all("Record-Route").into_iter()
+            .rev().map(str::to_owned).collect();
+        for route in &routes {
+            ack.add_header("Route", route);
+        }
+        let ack = ack.to_bytes();
+        send_udp(&self.socket, &self.config.server, &ack)?;
+        // Polling for BYE must not sleep on every 20 ms audio tick.
+        if self.socket.set_nonblocking(true).is_err() {
+            self.socket.set_read_timeout(Some(Duration::from_millis(1)))?;
+        }
         Ok(OutboundCall {
             call_id: self.call_id.clone(),
             media,
             payload_type,
-            target: invite_uri,
+            target: target.to_string(),
             local_contact: self.local_contact.clone(),
+            remote_to,
+            routes,
+            ack,
+            invite_cseq,
         })
     }
 
@@ -372,7 +395,22 @@ impl SipClient {
         stop: &AtomicBool,
     ) -> io::Result<SipMessage> {
         match self.send_request_cancellable(invite, "INVITE", Some(stop)) {
-            Ok(response) => Ok(response),
+            Ok(response) => {
+                // A challenge or rejection must be ACKed on the INVITE
+                // branch before starting another transaction.
+                if response.status.is_some_and(|code| code >= 300) {
+                    let mut ack = cancel.clone();
+                    ack.method = Some("ACK".into());
+                    if let Some(to) = response.header("To") {
+                        ack.set_header("To", to);
+                    }
+                    if let Some(cseq) = invite.header("CSeq") {
+                        ack.set_header("CSeq", &cseq.replace("INVITE", "ACK"));
+                    }
+                    send_udp(&self.socket, &self.config.server, &ack.to_bytes())?;
+                }
+                Ok(response)
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                 // The caller gave up while the line was ringing.
                 let _ = send_udp(&self.socket, &self.config.server, &cancel.to_bytes());
@@ -424,14 +462,18 @@ impl SipClient {
             Some(1),
             &unique_token(),
         );
-        request.set_header("Authorization", &auth);
+        let header = if challenge_response.status == Some(407) {
+            "Proxy-Authorization"
+        } else {
+            "Authorization"
+        };
+        request.set_header(header, &auth);
         Ok(())
     }
 
     /// Poll the signalling socket while a call is up. Returns true once the
     /// peer has cleared the call down (its BYE has been acknowledged).
     pub fn poll_hangup(&self, call: &OutboundCall) -> bool {
-        let _ = self.socket.set_read_timeout(Some(Duration::from_millis(1)));
         let mut buffer = vec![0u8; 64 * 1024];
         let mut ended = false;
         loop {
@@ -444,6 +486,14 @@ impl SipClient {
             };
             let call_id = message.header("Call-ID").unwrap_or_default();
             if call_id != call.call_id {
+                continue;
+            }
+            // Lost final ACK: the peer retransmits its 200 until acknowledged.
+            if message.status.is_some_and(|code| (200..300).contains(&code))
+                && matches_cseq(&message, &format!("{} INVITE", call.invite_cseq))
+                && message.header("To") == Some(call.remote_to.as_str())
+            {
+                let _ = send_udp(&self.socket, &self.config.server, &call.ack);
                 continue;
             }
             let Some(method) = message.method.as_deref() else {
@@ -482,10 +532,15 @@ impl SipClient {
 
     /// Send a BYE for the current call.
     pub fn hangup(&mut self, call: &OutboundCall) -> io::Result<()> {
+        self.branch = format!("z9hG4bK{}", unique_token());
         let mut bye = SipMessage::request("BYE", &call.target);
+        bye.set_header("Max-Forwards", "70");
+        for route in &call.routes {
+            bye.add_header("Route", route);
+        }
         bye.set_header("Via", &self.via_header());
         bye.set_header("From", &self.from_header());
-        bye.set_header("To", &call.target);
+        bye.set_header("To", &call.remote_to);
         bye.set_header("Call-ID", &call.call_id);
         bye.set_header("CSeq", &format!("{} BYE", self.cseq));
         bye.set_header("Contact", &call.local_contact);
@@ -522,13 +577,13 @@ impl SipClient {
             .from_user
             .as_deref()
             .unwrap_or(&self.config.username);
-        format!("<sip:{user}@{}>;tag={}", self.config.domain, unique_token())
+        format!("<sip:{user}@{}>;tag={}", self.config.domain, self.from_tag)
     }
 
     fn via_header(&self) -> String {
         let local = self.socket.local_addr().unwrap();
         format!(
-            "SIP/2.0/UDP {}:{};branch={}",
+            "SIP/2.0/UDP {}:{};branch={};rport",
             match local {
                 SocketAddr::V4(v4) => v4.ip().to_string(),
                 SocketAddr::V6(v6) => v6.ip().to_string(),
@@ -555,6 +610,7 @@ impl SipClient {
         method: &str,
         stop: Option<&AtomicBool>,
     ) -> io::Result<SipMessage> {
+        self.socket.set_nonblocking(false)?;
         send_udp(&self.socket, &self.config.server, &request.to_bytes())?;
         let deadline = Instant::now() + self.config.response_timeout;
         let mut buffer = vec![0u8; 64 * 1024];
@@ -600,7 +656,9 @@ impl SipClient {
             };
             // Ignore responses for other transactions.
             let call_id = message.header("Call-ID").unwrap_or_default();
-            if !call_id.is_empty() && call_id != self.call_id {
+            if !message.is_response() || call_id != self.call_id
+                || !matches_cseq(&message, request.header("CSeq").unwrap_or_default())
+            {
                 continue;
             }
             let status = message.status.unwrap_or(0);
@@ -633,6 +691,24 @@ pub struct OutboundCall {
     pub target: String,
     /// The local contact URI.
     pub local_contact: String,
+    remote_to: String,
+    routes: Vec<String>,
+    ack: Vec<u8>,
+    invite_cseq: u32,
+}
+
+fn matches_cseq(response: &SipMessage, expected: &str) -> bool {
+    response.header("CSeq").is_some_and(|value| {
+        value.split_ascii_whitespace().eq(expected.split_ascii_whitespace())
+    })
+}
+
+pub(super) fn contact_uri(value: &str) -> Option<&str> {
+    let uri = match value.split_once('<') {
+        Some((_, rest)) => rest.split_once('>')?.0,
+        None => value.split(';').next()?,
+    }.trim();
+    (uri.starts_with("sip:") && !uri.contains(char::is_whitespace)).then_some(uri)
 }
 
 pub(crate) fn unique_token() -> String {
@@ -729,6 +805,74 @@ mod tests {
     use super::*;
     use std::net::UdpSocket;
     use std::thread;
+
+    #[test]
+    fn challenged_invite_keeps_dialog_and_reacks_duplicate_success() {
+        let proxy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        proxy.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut client = SipClient::new(SipClientConfig {
+            server: proxy.local_addr().unwrap(),
+            domain: "example.org".into(),
+            username: "alice".into(),
+            password: Some("example".into()),
+            response_timeout: Duration::from_secs(3),
+            ..Default::default()
+        }).unwrap();
+        let peer = client.socket.local_addr().unwrap();
+        let receive = |socket: &UdpSocket| {
+            let mut buf = [0; 8192];
+            let n = socket.recv(&mut buf).unwrap();
+            SipMessage::parse(&buf[..n]).unwrap()
+        };
+        let provider = proxy.try_clone().unwrap();
+        let task = thread::spawn(move || {
+            let reply = |request: &SipMessage, status| {
+                let mut msg = SipMessage::response(status, reason_phrase(status));
+                for name in ["Via", "From", "Call-ID", "CSeq"] {
+                    msg.set_header(name, request.header(name).unwrap());
+                }
+                msg.set_header("To", "<sip:bob@example.org>;tag=remote");
+                msg
+            };
+            let first = receive(&provider);
+            let mut challenge = reply(&first, 407);
+            challenge.set_header("Proxy-Authenticate", r#"Digest realm="example.org", nonce="test""#);
+            provider.send_to(&challenge.to_bytes(), peer).unwrap();
+            let ack = receive(&provider);
+            assert_eq!(ack.method.as_deref(), Some("ACK"));
+            assert_eq!(first.header("Via"), ack.header("Via"));
+            let second = receive(&provider);
+            assert_eq!(first.header("From"), second.header("From"));
+            assert_ne!(first.header("Via"), second.header("Via"));
+            assert!(second.header("Proxy-Authorization").is_some());
+            provider.send_to(&challenge.to_bytes(), peer).unwrap();
+            let mut ok = reply(&second, 200);
+            ok.set_header("m", "<sip:bob@127.0.0.1:5080>");
+            ok.set_header("CSeq", "2  INVITE");
+            ok.add_header("Record-Route", "<sip:proxy.example.org;lr>");
+            ok.set_body(SdpSession::audio_dual(8, 9000, "127.0.0.1").to_text().into_bytes());
+            provider.send_to(&ok.to_bytes(), peer).unwrap();
+            let ack = receive(&provider);
+            assert_ne!(ack.header("Via"), second.header("Via"));
+            assert_eq!(ack.header("From"), first.header("From"));
+            assert_eq!(ack.header("To"), ok.header("To"));
+            assert_eq!(ack.uri.as_deref(), Some("sip:bob@127.0.0.1:5080"));
+            assert_eq!(ack.header("Route"), ok.header("Record-Route"));
+            provider.send_to(&ok.to_bytes(), peer).unwrap();
+            ack
+        });
+        let call = client.call("bob", &AtomicBool::new(false)).unwrap();
+        let ack = task.join().unwrap();
+        assert!(!client.poll_hangup(&call));
+        assert_eq!(receive(&proxy), ack);
+        client.hangup(&call).unwrap();
+        let bye = receive(&proxy);
+        assert_eq!(bye.method.as_deref(), Some("BYE"));
+        assert_eq!(bye.uri, ack.uri);
+        for name in ["From", "To", "Call-ID", "Route"] {
+            assert_eq!(bye.header(name), ack.header(name));
+        }
+    }
 
     /// A tiny provider that answers REGISTER with a digest challenge and
     /// accepts the authenticated retry.

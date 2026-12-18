@@ -222,7 +222,7 @@ fn run_line(
     tracing::info!(line = %label, port = local_port, "the SIP line is up");
 
     let call_id = format!("{}@{}", super_token(), advertise_host);
-    let mut cseq: u32 = 1;
+    let mut cseq: u32 = 0;
     let mut next_register = Instant::now();
     while !stop.load(Ordering::Acquire) {
         if line.register && Instant::now() >= next_register {
@@ -236,6 +236,7 @@ fn run_line(
                 &mut cseq,
                 &advertise_host,
                 local_port,
+                line.registration_seconds.clamp(60, 86_400),
                 &stop,
             ) {
                 RegisterOutcome::Registered => {
@@ -280,7 +281,11 @@ fn run_line(
 
     // Unregister on the way out, so the provider stops routing calls here.
     if line.register {
-        let _ = unregister_once(&server, &rx, provider, &domain, &line, &call_id, &mut cseq, &advertise_host, local_port);
+        // Removing a binding can require the same challenge as creating it.
+        let _ = register_once(
+            &server, &rx, provider, &domain, &line, &call_id, &mut cseq,
+            &advertise_host, local_port, 0, &AtomicBool::new(false),
+        );
     }
     server.hangup_all();
     server.shutdown();
@@ -307,25 +312,21 @@ fn register_once(
     cseq: &mut u32,
     advertise_host: &str,
     local_port: u16,
+    expires: u64,
     stop: &AtomicBool,
 ) -> RegisterOutcome {
     drain(rx);
     let uri = format!("sip:{domain}");
-    let expires = line.registration_seconds.clamp(60, 86_400);
-    let request = |cseq: u32, authorization: Option<&str>| {
-        let mut message = register_message(
-            &uri, domain, line, call_id, cseq, advertise_host, local_port, expires,
-        );
-        if let Some(auth) = authorization {
-            message.set_header("Authorization", auth);
-        }
-        message
+    let timeout = if expires == 0 { Duration::from_millis(1500) } else { REGISTER_TIMEOUT };
+    // A refresh is a new transaction even if no challenge was issued.
+    *cseq += 1;
+    let request = register_message(
+        &uri, domain, line, call_id, *cseq, advertise_host, local_port, expires,
+    );
+    let exchange = |message: &SipMessage, seq| {
+        await_response(rx, call_id, seq, timeout, stop, || server.send_to(provider, message))
     };
-
-    if let Err(err) = server.send_to(provider, &request(*cseq, None)) {
-        return RegisterOutcome::Failed(format!("send failed: {err}"));
-    }
-    let response = match await_response(rx, call_id, *cseq, REGISTER_TIMEOUT, stop) {
+    let response = match exchange(&request, *cseq) {
         Some(response) => response,
         None => {
             return if stop.load(Ordering::Acquire) {
@@ -369,10 +370,14 @@ fn register_once(
                 &super_token(),
             );
             *cseq += 1;
-            if let Err(err) = server.send_to(provider, &request(*cseq, Some(&auth))) {
-                return RegisterOutcome::Failed(format!("send failed: {err}"));
+            let mut retry = register_message(
+                &uri, domain, line, call_id, *cseq, advertise_host, local_port, expires,
+            );
+            if let Some(from) = request.header("From") {
+                retry.set_header("From", from);
             }
-            match await_response(rx, call_id, *cseq, REGISTER_TIMEOUT, stop) {
+            retry.set_header(if status == 407 { "Proxy-Authorization" } else { "Authorization" }, &auth);
+            match exchange(&retry, *cseq) {
                 Some(response) if response.status == Some(200) => RegisterOutcome::Registered,
                 Some(response) => {
                     let status = response.status.unwrap_or(0);
@@ -402,37 +407,6 @@ fn register_once(
                 .unwrap_or_else(|| crate::sip::reason_phrase(status).to_string()),
         },
     }
-}
-
-/// Best-effort unregistration (`Expires: 0`) on shutdown.
-#[allow(clippy::too_many_arguments)]
-fn unregister_once(
-    server: &SipServer,
-    rx: &Receiver<(SipMessage, Peer)>,
-    provider: SocketAddr,
-    domain: &str,
-    line: &SipLineSettings,
-    call_id: &str,
-    cseq: &mut u32,
-    advertise_host: &str,
-    local_port: u16,
-) -> Option<()> {
-    drain(rx);
-    *cseq += 1;
-    let mut message = register_message(
-        &format!("sip:{domain}"),
-        domain,
-        line,
-        call_id,
-        *cseq,
-        advertise_host,
-        local_port,
-        0,
-    );
-    message.set_header("Expires", "0");
-    server.send_to(provider, &message).ok()?;
-    await_response(rx, call_id, *cseq, Duration::from_secs(3), &AtomicBool::new(false));
-    Some(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -481,7 +455,10 @@ fn await_response(
     cseq: u32,
     timeout: Duration,
     stop: &AtomicBool,
+    send: impl Fn() -> io::Result<()>,
 ) -> Option<SipMessage> {
+    let mut interval = Duration::from_millis(500);
+    let mut retry_at = Instant::now();
     let deadline = Instant::now() + timeout;
     let mut provisional: Option<SipMessage> = None;
     loop {
@@ -492,7 +469,16 @@ fn await_response(
         if remaining.is_zero() {
             return provisional;
         }
-        match rx.recv_timeout(remaining.min(Duration::from_millis(200))) {
+        // Repeat the exact UDP transaction, including branch and CSeq.
+        if Instant::now() >= retry_at {
+            if let Err(err) = send() {
+                tracing::warn!(%err, "SIP registration send failed");
+            }
+            retry_at = Instant::now() + interval;
+            interval = (interval * 2).min(Duration::from_secs(4));
+        }
+        let wait = retry_at.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining.min(Duration::from_millis(200)).min(wait)) {
             Ok((message, _peer)) => {
                 let id_matches = message.header("Call-ID").unwrap_or_default() == call_id;
                 let cseq_matches = message
@@ -592,6 +578,28 @@ fn super_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_retries_loss_and_ignores_stale_replies() {
+        let (tx, rx) = mpsc::channel();
+        let attempts = std::cell::Cell::new(0);
+        let result = await_response(
+            &rx, "id", 2, Duration::from_secs(3), &AtomicBool::new(false),
+            || {
+                attempts.set(attempts.get() + 1);
+                let mut msg = SipMessage::response(200, "OK");
+                msg.set_header("Call-ID", "id");
+                msg.set_header("CSeq", &format!("{} REGISTER", attempts.get()));
+                tx.send((msg, Peer {
+                    address: "127.0.0.1:5060".parse().unwrap(),
+                    transport: crate::sip::transport::TransportKind::Udp,
+                })).unwrap();
+                Ok(())
+            },
+        ).unwrap();
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(result.header("CSeq"), Some("2 REGISTER"));
+    }
 
     fn line(server: &str, realm: &str) -> SipLineSettings {
         SipLineSettings {
