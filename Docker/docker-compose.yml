@@ -3,12 +3,19 @@ services:
     build:
       context: ..
       dockerfile: Docker/Dockerfile
+    image: retroweb:local
     container_name: retroweb
+    init: true
     ports:
-      - "8080:8080"
-      - "2525:2525"
-      - "1110:1110"
-      - "1143:1143"
+      - "8080:8080/tcp"
+      - "2525:2525/tcp"
+      - "1110:1110/tcp"
+      - "1143:1143/tcp"
+      - "5060:5060/udp"
+      # Uncomment if SIP over TCP is enabled in RetroWeb.
+      # - "5060:5060/tcp"
+      - "10000-10100:10000-10100/udp"
     volumes:
       - ../data:/app/data
     restart: unless-stopped
+    stop_grace_period: 30s

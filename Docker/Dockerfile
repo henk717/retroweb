@@ -9,6 +9,7 @@ COPY bin/retroweb.com /app/retroweb.com
 COPY config.example.toml /app/config.example.toml
 RUN chmod +x /app/retroweb.com
 
-EXPOSE 8080 2525 1110 1143
+EXPOSE 8080/tcp 2525/tcp 1110/tcp 1143/tcp
+EXPOSE 5060/udp 5060/tcp 10000-10100/udp
 
-ENTRYPOINT ["/app/retroweb.com", "run", "-c", "/app/data/config.toml"]
+ENTRYPOINT ["/bin/sh", "/app/retroweb.com", "run", "-c", "/app/data/config.toml"]
