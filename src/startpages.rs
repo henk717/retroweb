@@ -2161,6 +2161,7 @@ async fn render_status_page(
 {feed_rows}
 </table>
 <p><b>LAN Proxy Setup for Vintage PCs &amp; Macs:</b> Point HTTP &amp; FTP Manual Proxy to port <b>8080</b>, browse modern sites interactively on virtual port <code>:88</code> (Browservice), and set your Home Page to <code>http://www.msn.com/</code>, <code>http://www.yahoo.com/</code>, <code>http://www.google.com/</code>, <code>http://www.aol.com/</code>, <code>http://www.prodigy.com/</code>, <code>http://www.mindspring.com/</code>, or <code>http://home.netscape.com/</code>!</p>
+<p><b>HTTPS Setup:</b> To browse HTTPS sites through RetroWeb's HTTPS interception, <a href="/__retroweb__/ca">install the RetroWeb HTTPS certificate</a>. The certificate page includes a download link and installation instructions for Windows.</p>
 </font>
 </td></tr></table>
 {bar}
