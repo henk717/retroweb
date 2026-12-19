@@ -30,7 +30,7 @@ use crate::config::{AppState, ModemDspSettings, RuntimeSettings, SipLineSettings
 use crate::dial_plan::{DialKind, DialPlan, PppProfile};
 use crate::modem_native::adapter::SipModem;
 use crate::modem_dsp::{ ModemDspConfig, ModemLineState, ModemRole};
-use crate::modem_runtime::{run_ppp_service, ModemPort};
+use crate::modem_runtime::{run_ppp_service_with_policy, ModemPort};
 use crate::sip::server::{SipCall, SipCallHandler, SipUser};
 use crate::sip::{SipClient, SipClientConfig, SipServer, SipServerConfig};
 
@@ -1660,23 +1660,19 @@ pub(crate) fn serve_caller(
     };
     let link_profile = crate::modem_link::LinkProfile::for_modem(settings.modem_link_profile);
     let shaped = if profile.shaped { link_profile } else { None };
-    let result = run_ppp_service(
+    let policy = serial_nat::egress::EgressPolicy::load(&state.data_dir, settings.retro_services_only);
+    let restricted = policy.restricted();
+    let result = run_ppp_service_with_policy(
         port,
         115_200,
         shaped,
-        profile
-            .transparent_http_proxy
-            .then_some(transparent_http_proxy),
-        profile.proxy_8080,
+        (restricted || profile.transparent_http_proxy).then_some(transparent_http_proxy),
+        restricted || profile.proxy_8080,
         profile.transparent_mail_proxy.then_some(mail_proxy).flatten(),
-        profile.direct_network,
-        if profile.direct_network {
-            None
-        } else if settings.browservice_enabled {
-            Some(settings.browservice_port)
-        } else {
-            None
-        },
+        profile.direct_network && !restricted,
+        if restricted || profile.direct_network { None } else if settings.browservice_enabled { Some(settings.browservice_port) } else { None },
+        policy,
+        Some((&state.data_dir, settings.retro_services_only, Some(state.as_ref()))),
         &stop,
     );
     if let Err(err) = result {

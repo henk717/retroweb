@@ -326,6 +326,8 @@ pub struct Config {
     /// Play the dial recording on the server before entering data mode.
     #[serde(default = "default_true")]
     pub modem_dial_sound_enabled: bool,
+    #[serde(default)]
+    pub retro_services_only: bool,
     #[serde(default = "default_true")]
     pub https_interception_enabled: bool,
     #[serde(default = "default_true")]
@@ -395,6 +397,7 @@ impl Default for Config {
             auto_era: true,
             modem_profile: ModemProfile::Unlimited,
             modem_dial_sound_enabled: true,
+            retro_services_only: false,
             https_interception_enabled: true,
             https_sslv3_enabled: true,
             https_export40_enabled: true,
@@ -536,6 +539,8 @@ pub struct RuntimeSettings {
     #[serde(default = "default_true")]
     pub modem_dial_sound_enabled: bool,
     #[serde(default)]
+    pub retro_services_only: bool,
+    #[serde(default)]
     pub virtual_modem_enabled: bool,
     #[serde(default)]
     pub modem_serial_port: String,
@@ -641,6 +646,7 @@ impl RuntimeSettings {
             auto_era: cfg.auto_era,
             modem_profile: cfg.modem_profile,
             modem_dial_sound_enabled: cfg.modem_dial_sound_enabled,
+            retro_services_only: cfg.retro_services_only,
             virtual_modem_enabled: false,
             modem_serial_port: String::new(),
             modem_baud_rate: default_modem_baud_rate(),

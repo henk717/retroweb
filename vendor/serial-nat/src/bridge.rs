@@ -39,6 +39,7 @@ pub struct BridgeConfig {
     pub transparent_mail_proxy: Option<MailProxyPorts>,
     /// Bypass all proxy and gateway-to-host shortcuts for raw-network PPP profiles.
     pub direct_network: bool,
+    pub egress_policy: crate::egress::EgressPolicy,
     pub link_mode: LinkMode,
     pub forwards: Vec<PortForward>,
     pub verbose: bool,
@@ -55,6 +56,7 @@ impl Default for BridgeConfig {
             transparent_http_proxy_8080: false,
             transparent_mail_proxy: None,
             direct_network: false,
+            egress_policy: crate::egress::EgressPolicy::Direct,
             link_mode: LinkMode::Slip,
             forwards: Vec::new(),
             verbose: false,
@@ -116,6 +118,8 @@ impl Bridge {
             &config.forwards,
             config.verbose,
         )?;
+        let session_policy = config.egress_policy.clone().select_for_session();
+        tcp.set_egress_policy(session_policy.clone());
         let mut udp = UdpProxy::new(
             config.gateway_ip,
             config.dns_target,
@@ -123,6 +127,7 @@ impl Bridge {
             config.direct_network,
             config.verbose,
         );
+        udp.set_egress_policy(session_policy);
         if config.transparent_http_proxy.is_some() && !config.direct_network {
             tcp.set_dns_names(names.clone());
             udp.set_dns_names(names);

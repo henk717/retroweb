@@ -88,6 +88,8 @@ struct UdpKey {
 }
 
 struct UdpSession {
+    association: Option<crate::socks5::Association>,
+    pending: Vec<Vec<u8>>,
     socket: UdpSocket,
     host_target: SocketAddrV4,
     last_active: Instant,
@@ -96,6 +98,8 @@ struct UdpSession {
 
 /// Non-blocking userspace UDP NAT & DNS proxy.
 pub struct UdpProxy {
+    egress_policy: crate::egress::EgressPolicy,
+    local_replies: Vec<(Ipv4Addr, Ipv4Addr, Vec<u8>)>,
     dns_names: Option<Arc<Mutex<DnsNames>>>,
     gateway_ip: Ipv4Addr,
     dns_target: SocketAddrV4,
@@ -106,6 +110,7 @@ pub struct UdpProxy {
 }
 
 impl UdpProxy {
+    pub(crate) fn set_egress_policy(&mut self, policy: crate::egress::EgressPolicy) { self.egress_policy = policy; }
     pub(crate) fn set_dns_names(&mut self, names: Arc<Mutex<DnsNames>>) {
         self.dns_names = Some(names);
     }
@@ -118,6 +123,8 @@ impl UdpProxy {
     ) -> Self {
         Self {
             dns_names: None,
+            egress_policy: crate::egress::EgressPolicy::Direct,
+            local_replies: Vec::new(),
             gateway_ip,
             dns_target,
             mtu,
@@ -134,6 +141,7 @@ impl UdpProxy {
     /// Collects non-blocking socket descriptors for `poll(2)`.
     pub fn collect_poll_fds(&self, out: &mut Vec<libc::pollfd>) {
         for sess in self.sessions.values() {
+            if let Some(association) = &sess.association { out.push(association.poll_fd()); }
             out.push(libc::pollfd {
                 fd: sess.socket.as_raw_fd(),
                 events: libc::POLLIN,
@@ -157,9 +165,23 @@ impl UdpProxy {
             return;
         };
 
+        let proxy = match &self.egress_policy {
+            crate::egress::EgressPolicy::Socks5(list) => list.first().copied(),
+            _ => None,
+        };
+        if self.egress_policy.restricted() && proxy.is_none() {
+            if dgram.dst_port == DNS_PORT && self.local_replies.len() < 128 {
+                if let Some(response) = dns_fallback(dgram.payload, self.dns_names.as_ref(), false) {
+                    let packet = build_udp_packet(dst_ip, src_ip, dgram.dst_port, dgram.src_port, &response);
+                    self.local_replies.push((dst_ip, src_ip, packet));
+                }
+            }
+            return;
+        }
+
         let host_target = if dgram.dst_port == DNS_PORT {
             self.dns_target
-        } else if !self.direct_network && dst_ip == self.gateway_ip {
+        } else if proxy.is_none() && !self.direct_network && dst_ip == self.gateway_ip {
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, dgram.dst_port)
         } else {
             let identity = self
@@ -189,7 +211,11 @@ impl UdpProxy {
                     self.sessions.remove(&oldest_key);
                 }
             }
-            let bind_ip = if host_target.ip().is_loopback() {
+            let association = match proxy {
+                Some(proxy) => match crate::socks5::Association::new(proxy) { Ok(a) => Some(a), Err(_) => return },
+                None => None,
+            };
+            let bind_ip = if proxy.is_none() && host_target.ip().is_loopback() {
                 Ipv4Addr::LOCALHOST
             } else {
                 Ipv4Addr::UNSPECIFIED
@@ -205,6 +231,8 @@ impl UdpProxy {
                     self.sessions.insert(
                         key,
                         UdpSession {
+                            association,
+                            pending: Vec::new(),
                             socket: sock,
                             host_target,
                             last_active: now,
@@ -246,6 +274,11 @@ impl UdpProxy {
                     dgram.payload.len()
                 );
             }
+            if let Some(association) = &sess.association {
+                let packet = crate::socks5::encode_udp(sess.host_target, dgram.payload);
+                if let Some(relay) = association.relay { let _ = sess.socket.send_to(&packet, relay); } else if sess.pending.len() < 32 { sess.pending.push(packet); }
+                return;
+            }
             if let Err(e) = sess.socket.send_to(dgram.payload, sess.host_target) {
                 if self.verbose {
                     eprintln!("[serial-nat] UDP send_to {} failed: {e}", sess.host_target);
@@ -259,17 +292,29 @@ impl UdpProxy {
     where
         F: FnMut(Ipv4Addr, Ipv4Addr, u8, &[u8]),
     {
+        for (src, dst, packet) in self.local_replies.drain(..) {
+            emit_ip(src, dst, PROTO_UDP, &packet);
+        }
         let max_udp_payload = self.mtu.saturating_sub(IPV4_MIN_HDR_LEN + UDP_HDR_LEN);
         let mut buf = [0u8; 2048];
         let mut dead_keys = Vec::new();
 
         for (&key, sess) in &mut self.sessions {
+            let relay = if let Some(association) = sess.association.as_mut() {
+                match association.poll() {
+                    Ok(true) => { let relay = association.relay.unwrap(); for packet in sess.pending.drain(..) { let _ = sess.socket.send_to(&packet, relay); } Some(relay) },
+                    Ok(false) => continue,
+                    Err(_) => { dead_keys.push(key); continue; },
+                }
+            } else { None };
             loop {
                 match sess.socket.recv_from(&mut buf) {
                     Ok((n, from)) => {
-                        if from != SocketAddr::V4(sess.host_target) {
+                        if from != SocketAddr::V4(relay.unwrap_or(sess.host_target)) {
                             continue;
                         }
+                        let payload = if relay.is_some() { match crate::socks5::decode_udp(&buf[..n]) { Some((target, payload)) if target == sess.host_target => payload, _ => continue } } else { &buf[..n] };
+                        let n = payload.len();
                         sess.last_active = now;
                         if n > max_udp_payload {
                             if self.verbose {
@@ -279,7 +324,7 @@ impl UdpProxy {
                             }
                             continue;
                         }
-                        let mut response = buf[..n].to_vec();
+                        let mut response = payload.to_vec();
                         if key.orig_dst_port == DNS_PORT && response.len() >= 2 {
                             let id = u16::from_be_bytes([response[0], response[1]]);
                             if let Some((query, _)) = sess.dns_queries.remove(&id) {
@@ -797,6 +842,74 @@ mod tests {
                 let ip = Ipv4Addr::from(<[u8; 4]>::try_from(&received[received.len()-4..]).unwrap());
                 assert_eq!(names.lock().unwrap().lookup(ip), Some(&("kazaa.com".to_string(), None)));
             }
+        }
+    }
+
+    #[test]
+    fn restricted_udp_socks_roundtrip() {
+        use std::io::{Read,Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let selected = match listener.local_addr().unwrap() { SocketAddr::V4(x) => x, _ => unreachable!() };
+        let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+        relay.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let port = relay.local_addr().unwrap().port().to_be_bytes();
+        let destination = Ipv4Addr::new(192,0,2,42);
+        let server = std::thread::spawn(move || {
+            let (mut control,_) = listener.accept().unwrap();
+            control.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut greeting = [0u8;3];
+            control.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting,[5,1,0]);
+            control.write_all(&[5,0]).unwrap();
+            let mut request = [0u8;10];
+            control.read_exact(&mut request).unwrap();
+            assert_eq!(&request[..4], &[5,3,0,1]);
+            control.write_all(&[5,0,0,1,127,0,0,1,port[0],port[1]]).unwrap();
+            let mut buf = [0u8;2048];
+            let (n,from) = relay.recv_from(&mut buf).unwrap();
+            let (target,payload) = crate::socks5::decode_udp(&buf[..n]).unwrap();
+            assert_eq!(target,SocketAddrV4::new(destination,12345));
+            assert_eq!(payload,b"retro-test");
+            relay.send_to(&crate::socks5::encode_udp(target,b"retro-reply"),from).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let guest = Ipv4Addr::new(10,3,3,7);
+        let gateway = Ipv4Addr::new(10,3,3,1);
+        let mut proxy = UdpProxy::new(gateway,selected,1500,false,false);
+        proxy.set_egress_policy(crate::egress::EgressPolicy::Socks5(vec![selected]));
+        let packet = build_udp_packet(guest,destination,50001,12345,b"retro-test");
+        proxy.handle_guest_udp(guest,destination,&packet,Instant::now());
+        let deadline = Instant::now()+Duration::from_secs(4);
+        let mut received = None;
+        while received.is_none() && Instant::now()<deadline {
+            proxy.poll(Instant::now(),|src,dst,_,bytes| { received=Some(UdpDatagram::parse(src,dst,bytes).unwrap().payload.to_vec()); });
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(received.as_deref(),Some(b"retro-reply".as_slice()));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn restricted_udp_never_falls_back_to_direct_dns() {
+        let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+        dns.set_nonblocking(true).unwrap();
+        let target = match dns.local_addr().unwrap() { SocketAddr::V4(x) => x, _ => unreachable!() };
+        let unavailable = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = match unavailable.local_addr().unwrap() { SocketAddr::V4(x) => x, _ => unreachable!() };
+        drop(unavailable);
+        let guest = Ipv4Addr::new(10,3,3,7);
+        let gateway = Ipv4Addr::new(10,3,3,1);
+        for policy in [crate::egress::EgressPolicy::RetroOnly, crate::egress::EgressPolicy::Socks5(vec![]), crate::egress::EgressPolicy::Socks5(vec![dead])] {
+            let mut proxy = UdpProxy::new(gateway,target,1500,false,false);
+            proxy.set_egress_policy(policy);
+            let packet = build_udp_packet(guest,gateway,50001,53,&query("isolation.invalid",123));
+            proxy.handle_guest_udp(guest,gateway,&packet,Instant::now());
+            for _ in 0..50 {
+                proxy.poll(Instant::now(), |_,_,_,_| {});
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let mut buf = [0u8;2048];
+            assert_eq!(dns.recv_from(&mut buf).unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
         }
     }
 

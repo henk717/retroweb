@@ -50,12 +50,43 @@ fn credentials(url:&url::Url,req:&ParsedRequest,mode:LinkMode)->Option<(String,S
     Some(("anonymous".to_string(),"anonymous@".to_string()))
 }
 
-struct Ftp { control:BufReader<TcpStream>, peer:SocketAddr }
+async fn socks_connect(proxy: std::net::SocketAddrV4, host: &str, port: u16) -> Result<TcpStream, ()> {
+    tokio::time::timeout(IDLE, async {
+        let mut stream = TcpStream::connect(proxy).await.map_err(|_| ())?;
+        stream.write_all(&[5,1,0]).await.map_err(|_| ())?;
+        let mut greeting = [0u8;2];
+        stream.read_exact(&mut greeting).await.map_err(|_| ())?;
+        if greeting != [5,0] { return Err(()); }
+        let mut request = vec![5,1,0];
+        if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+            request.push(1); request.extend(ip.octets());
+        } else {
+            if host.is_empty() || host.len() > 255 || !host.is_ascii() { return Err(()); }
+            request.extend([3,host.len() as u8]); request.extend(host.as_bytes());
+        }
+        request.extend(port.to_be_bytes());
+        stream.write_all(&request).await.map_err(|_| ())?;
+        let mut reply = [0u8;4];
+        stream.read_exact(&mut reply).await.map_err(|_| ())?;
+        if reply[..3] != [5,0,0] { return Err(()); }
+        let len = match reply[3] { 1 => 4, 4 => 16, 3 => { let n = stream.read_u8().await.map_err(|_| ())?; n as usize }, _ => return Err(()) };
+        let mut tail = vec![0u8;len+2];
+        stream.read_exact(&mut tail).await.map_err(|_| ())?;
+        Ok(stream)
+    }).await.map_err(|_| ())?
+}
+
+struct Ftp { control:BufReader<TcpStream>, peer:SocketAddr, proxy:Option<std::net::SocketAddrV4>, host:String }
 impl Ftp {
     async fn connect(host:&str, port:u16)->Result<Self,()> {
-        let stream=tokio::time::timeout(IDLE,TcpStream::connect((host,port))).await.map_err(|_|())?.map_err(|_|())?;
+        let proxy = match crate::proxy::request_egress() {
+            serial_nat::egress::EgressPolicy::Direct => None,
+            serial_nat::egress::EgressPolicy::Socks5(list) if list.len()==1 => Some(list[0]),
+            _ => return Err(()),
+        };
+        let stream = if let Some(proxy) = proxy { socks_connect(proxy,host,port).await? } else { tokio::time::timeout(IDLE,TcpStream::connect((host,port))).await.map_err(|_|())?.map_err(|_|())? };
         let peer=stream.peer_addr().map_err(|_|())?;
-        let mut ftp=Self{control:BufReader::new(stream),peer};
+        let mut ftp=Self{control:BufReader::new(stream),peer,proxy,host:host.to_string()};
         if ftp.reply().await? != 220 {return Err(())} Ok(ftp)
     }
     async fn reply_raw(&mut self)->Result<(u16,String),()> {
@@ -99,6 +130,7 @@ impl Ftp {
             if nums.len()!=6{return Err(())}u16::from(nums[4])*256+u16::from(nums[5])
         };
         if port==0{return Err(())}
+        if let Some(proxy)=self.proxy { return socks_connect(proxy,&self.host,port).await; }
         tokio::time::timeout(IDLE,TcpStream::connect(SocketAddr::new(self.peer.ip(),port))).await.map_err(|_|())?.map_err(|_|())
     }
     async fn transfer(&mut self, command:&str, cap:usize)->Result<(u16,Vec<u8>),()> {
@@ -229,4 +261,24 @@ mod tests {
         assert!(decoded("/foo%0d%0aDELE%20bar").is_none());
         assert!(!safe_text("tester\r\nQUIT"));
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn ftp_socks_transport_roundtrip() {
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy=match listener.local_addr().unwrap(){std::net::SocketAddr::V4(a)=>a,_=>unreachable!()};
+    let server=tokio::spawn(async move {
+        for port in [21u16,49152] {
+            let (mut s,_)=listener.accept().await.unwrap();
+            let mut g=[0u8;3];s.read_exact(&mut g).await.unwrap();assert_eq!(g,[5,1,0]);s.write_all(&[5,0]).await.unwrap();
+            let mut h=[0u8;5];s.read_exact(&mut h).await.unwrap();assert_eq!(&h[..4],&[5,1,0,3]);
+            let mut n=vec![0;h[4] as usize];s.read_exact(&mut n).await.unwrap();assert_eq!(n,b"ftp.invalid");assert_eq!(s.read_u16().await.unwrap(),port);
+            s.write_all(&[5,0,0,1,127,0,0,1,0,0]).await.unwrap();s.write_all(b"test").await.unwrap();
+        }
+    });
+    for port in [21u16,49152] {
+        let mut s=socks_connect(proxy,"ftp.invalid",port).await.unwrap();let mut b=[0;4];s.read_exact(&mut b).await.unwrap();assert_eq!(&b,b"test");
+    }
+    server.await.unwrap();
 }

@@ -12,3 +12,7 @@ pub mod slip;
 pub mod tcp;
 pub mod transport;
 pub mod udp;
+
+pub mod egress;
+
+pub mod socks5;

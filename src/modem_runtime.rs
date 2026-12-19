@@ -91,6 +91,7 @@ fn open_modem_port(port_name: &str, baud_rate: u32) -> anyhow::Result<Box<dyn Mo
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ModemSettingsKey {
+    retro_services_only: bool,
     enabled: bool,
     port: String,
     baud_rate: u32,
@@ -103,6 +104,7 @@ struct ModemSettingsKey {
 impl From<&RuntimeSettings> for ModemSettingsKey {
     fn from(settings: &RuntimeSettings) -> Self {
         Self {
+            retro_services_only: settings.retro_services_only,
             enabled: settings.virtual_modem_enabled,
             port: settings.modem_serial_port.trim().to_string(),
             baud_rate: settings.modem_baud_rate.clamp(1200, 921_600),
@@ -199,6 +201,7 @@ pub fn spawn_modem_service(
                                             routes,
                                             dial_plan,
                                             bbs_data_dir,
+                                            key.retro_services_only,
                                             sip_dial,
                                             worker_sound,
                                             worker_stop,
@@ -232,6 +235,7 @@ fn run_serial_modem(
     routes: Vec<DialProgramRoute>,
     dial_plan: crate::dial_plan::DialPlan,
     bbs_data_dir: std::path::PathBuf,
+    retro_services_only: bool,
     sip_dial: crate::modem_sip::SipDialContext,
     sound_enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -264,6 +268,7 @@ fn run_serial_modem(
                         &routes,
                         &dial_plan,
                         &bbs_data_dir,
+                        retro_services_only,
                         &sip_dial,
                         &sound_enabled,
                         &stop,
@@ -294,6 +299,7 @@ fn handle_modem_byte(
     routes: &[DialProgramRoute],
     dial_plan: &crate::dial_plan::DialPlan,
     bbs_data_dir: &std::path::Path,
+    retro_services_only: bool,
     sip_dial: &crate::modem_sip::SipDialContext,
     sound_enabled: &AtomicBool,
     stop: &AtomicBool,
@@ -442,6 +448,8 @@ fn handle_modem_byte(
                     transparent_http_proxy,
                     transparent_mail_proxy,
                     browservice_port,
+                    serial_nat::egress::EgressPolicy::load(bbs_data_dir, retro_services_only),
+                    Some((bbs_data_dir, retro_services_only, None)),
                     stop,
                 ) {
                     tracing::warn!(dial = %number, %err, "PPP session ended with an error");
@@ -451,7 +459,7 @@ fn handle_modem_byte(
         }
         Some(ModemAction::Answer) => {
             let mut online = crate::modem_online::OnlinePort::new(port, engine, baud_rate, false);
-            if let Err(err) = run_ppp_service(
+            if let Err(err) = run_ppp_service_with_policy(
                 &mut online,
                 baud_rate,
                 LinkProfile::for_modem(link_profile),
@@ -460,6 +468,8 @@ fn handle_modem_byte(
                 transparent_mail_proxy,
                 false,
                 browservice_port,
+                serial_nat::egress::EgressPolicy::load(bbs_data_dir, retro_services_only),
+                Some((bbs_data_dir, retro_services_only, None)),
                 stop,
             ) {
                 tracing::warn!(%err, "answer-mode PPP session ended with an error");
@@ -489,6 +499,8 @@ pub(crate) fn run_ppp_profile(
     transparent_http_proxy: SocketAddrV4,
     transparent_mail_proxy: Option<MailProxyPorts>,
     browservice_port: Option<u16>,
+    policy: serial_nat::egress::EgressPolicy,
+    policy_source: Option<(&std::path::Path, bool, Option<&crate::config::AppState>)>,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
     // The shaping comes from the modem's link profile; the table only says
@@ -498,25 +510,26 @@ pub(crate) fn run_ppp_profile(
     } else {
         None
     };
-    run_ppp_service(
+    let restricted = policy.restricted();
+    run_ppp_service_with_policy(
         port,
         baud_rate,
         shaped,
-        profile
-            .transparent_http_proxy
-            .then_some(transparent_http_proxy),
-        profile.proxy_8080,
+        (restricted || profile.transparent_http_proxy).then_some(transparent_http_proxy),
+        restricted || profile.proxy_8080,
         if profile.transparent_mail_proxy {
             transparent_mail_proxy
         } else {
             None
         },
-        profile.direct_network,
-        if profile.direct_network {
+        profile.direct_network && !restricted,
+        if restricted || profile.direct_network {
             None
         } else {
             browservice_port
         },
+        policy,
+        policy_source,
         stop,
     )
 }
@@ -536,6 +549,22 @@ pub(crate) fn run_ppp_service(
     browservice_port: Option<u16>,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
+    run_ppp_service_with_policy(port, baud_rate, profile, transparent_http_proxy, proxy_8080, transparent_mail_proxy, direct_network, browservice_port, serial_nat::egress::EgressPolicy::Direct, None, stop)
+}
+
+pub(crate) fn run_ppp_service_with_policy(
+    port: &mut dyn ModemPort,
+    baud_rate: u32,
+    profile: Option<LinkProfile>,
+    transparent_http_proxy: Option<SocketAddrV4>,
+    proxy_8080: bool,
+    transparent_mail_proxy: Option<MailProxyPorts>,
+    direct_network: bool,
+    browservice_port: Option<u16>,
+    egress_policy: serial_nat::egress::EgressPolicy,
+    policy_source: Option<(&std::path::Path, bool, Option<&crate::config::AppState>)>,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
     let mut config = BridgeConfig::default();
     config.link_mode = LinkMode::Ppp;
     config.guest_ip = Ipv4Addr::new(10, 3, 3, 7);
@@ -545,7 +574,11 @@ pub(crate) fn run_ppp_service(
     config.transparent_http_proxy = transparent_http_proxy;
     config.transparent_http_proxy_8080 = proxy_8080;
     config.transparent_mail_proxy = transparent_mail_proxy;
-    config.direct_network = direct_network;
+    config.direct_network = direct_network && !egress_policy.restricted();
+    let browservice_port = if egress_policy.restricted() { None } else { browservice_port };
+    let initial_policy = egress_policy.clone();
+    let mut policy_checked = Instant::now();
+    config.egress_policy = egress_policy;
     config.verbose = std::env::var_os("RETROWEB_PPP_DEBUG").is_some();
     if direct_network {
         tracing::info!("PPP raw-network dial profile selected; proxy interception disabled");
@@ -586,6 +619,16 @@ pub(crate) fn run_ppp_service(
             return Ok(());
         }
         let now = Instant::now();
+        if policy_checked.elapsed() >= Duration::from_secs(1) {
+            policy_checked = now;
+            if let Some((dir, retro_only, state)) = policy_source {
+                let retro_only = match state {
+                    Some(state) => match state.settings.try_read() { Ok(settings) => settings.retro_services_only, Err(_) => return Ok(()) },
+                    None => retro_only,
+                };
+                if serial_nat::egress::EgressPolicy::load(dir, retro_only) != initial_policy { return Ok(()); }
+            }
+        }
         let pending_from_client = rx_frames.take_ready(now);
         if !pending_from_client.is_empty() {
             bridge.feed_serial_bytes(&pending_from_client, now);

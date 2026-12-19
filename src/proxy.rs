@@ -184,7 +184,30 @@ pub async fn handle_transparent_client_connection(
     handle_connection_mode(stream, peer_addr, state, true).await;
 }
 
-async fn handle_connection_mode(
+tokio::task_local! {
+    static REQUEST_EGRESS: serial_nat::egress::EgressPolicy;
+}
+
+pub(crate) fn request_egress() -> serial_nat::egress::EgressPolicy {
+    REQUEST_EGRESS.try_with(Clone::clone).unwrap_or_default()
+}
+
+async fn handle_connection_mode(stream: TcpStream, peer_addr: String, state: Arc<AppState>, transparent_http: bool) {
+    let configured = serial_nat::egress::EgressPolicy::load(&state.data_dir, state.settings.read().await.retro_services_only);
+    let policy = if transparent_http {
+        let tracked = stream.peer_addr().ok().zip(stream.local_addr().ok()).and_then(|(peer, local)| serial_nat::tcp::connection_policy(peer, local));
+        match (configured, tracked) {
+            (serial_nat::egress::EgressPolicy::RetroOnly, _) => serial_nat::egress::EgressPolicy::RetroOnly,
+            (serial_nat::egress::EgressPolicy::Socks5(list), Some(serial_nat::egress::EgressPolicy::Socks5(selected))) if selected.len() == 1 && list.contains(&selected[0]) => serial_nat::egress::EgressPolicy::Socks5(selected),
+            (serial_nat::egress::EgressPolicy::Direct, Some(policy)) => policy,
+            (serial_nat::egress::EgressPolicy::Direct, None) => serial_nat::egress::EgressPolicy::Direct,
+            _ => serial_nat::egress::EgressPolicy::RetroOnly,
+        }
+    } else if configured.restricted() { serial_nat::egress::EgressPolicy::RetroOnly } else { configured };
+    REQUEST_EGRESS.scope(policy, handle_connection_with_egress(stream, peer_addr, state, transparent_http)).await;
+}
+
+async fn handle_connection_with_egress(
     mut stream: TcpStream,
     peer_addr: String,
     state: Arc<AppState>,
@@ -356,7 +379,8 @@ async fn handle_connection_mode(
         }
 
         let keep_alive = req_idx < 499 && req.wants_keep_alive();
-        let settings_snap = state.settings.read().await.clone();
+        let mut settings_snap = state.settings.read().await.clone();
+        if serial_nat::egress::EgressPolicy::load(&state.data_dir, settings_snap.retro_services_only).restricted() { settings_snap.browservice_enabled = false; }
         let default_modem = settings_snap.modem_profile;
         let client_modem_override = req
             .cookie("rw_modem")
@@ -525,7 +549,7 @@ async fn handle_connection_mode(
                      * X-Real-IP and CF-Connecting-IP are client-controlled and a
                      * forwarder such as Cloudflare rewrites them -- so the single
                      * input is the accepted peer address. */
-                    let r = if peer_is_lan(&peer_addr) {
+                    let r = if !transparent_http && peer_is_lan(&peer_addr) {
                         handle_web_ui_or_api(&state, path_and_query, &req).await
                     } else if is_admin_page(path_and_query)
                         && (req.method.eq_ignore_ascii_case("GET")
@@ -1008,6 +1032,13 @@ pub(crate) async fn route_ftp_over_http(state:&AppState,raw:&str,req:&ParsedRequ
             },
         }
     }
+    if matches!(request_egress(), serial_nat::egress::EgressPolicy::RetroOnly) { return egress_denied(); }
+    use serial_nat::egress::EgressPolicy;
+    match (request_egress(),EgressPolicy::load(&state.data_dir,state.settings.read().await.retro_services_only)) {
+        (EgressPolicy::Direct,EgressPolicy::Direct)=>{},
+        (EgressPolicy::Socks5(p),EgressPolicy::Socks5(a)) if p.len()==1 && a.contains(&p[0])=>{},
+        _=>return egress_denied(),
+    }
     crate::ftp_live::fetch(&url,req,mode).await
 }
 fn ftp_protoweb_response(hit:crate::protoweb_upstream::ProtoWebHit,url:&str,mode:LinkMode,source:&str)->HttpResponse {
@@ -1054,7 +1085,8 @@ async fn dispatch_web_portal_proxy(
     }
 
     // A year port forces an Archive.org capture for that exact year.
-    let settings = state.settings.read().await.clone();
+    let mut settings = state.settings.read().await.clone();
+    if serial_nat::egress::EgressPolicy::load(&state.data_dir, settings.retro_services_only).restricted() { settings.browservice_enabled = false; }
     if let Some(year) = parsed.port().and_then(archive_year_for_port) {
         return route_archive_year(state, host, &pq, &year, LinkMode::WebPortal, &req.method)
             .await
@@ -1192,7 +1224,20 @@ pub async fn route_retro_http(
     raw_url: Option<String>,
 ) -> HttpResponse {
     let host_low = host.to_ascii_lowercase();
-    let settings = state.settings.read().await.clone();
+    let mut settings = state.settings.read().await.clone();
+    if serial_nat::egress::EgressPolicy::load(&state.data_dir, settings.retro_services_only).restricted() { settings.browservice_enabled = false; }
+    let configured = serial_nat::egress::EgressPolicy::load(&state.data_dir, settings.retro_services_only);
+    let policy = request_egress();
+    let restricted = configured.restricted() || policy.restricted();
+    if restricted { settings.browservice_enabled = false; }
+    if configured.restricted() && !policy.restricted() { return egress_denied(); }
+    if matches!(configured, serial_nat::egress::EgressPolicy::RetroOnly) && !matches!(policy, serial_nat::egress::EgressPolicy::RetroOnly) { return egress_denied(); }
+    if let serial_nat::egress::EgressPolicy::Socks5(ref selected) = policy {
+        if let serial_nat::egress::EgressPolicy::Socks5(ref allowed) = configured {
+            if selected.len() != 1 || !allowed.contains(&selected[0]) { return egress_denied(); }
+        }
+    }
+    if restricted && raw_url.as_deref().is_some_and(|url| is_browservice_port_url(url, true, settings.browservice_port)) { return egress_denied(); }
     let rule = settings.find_rule(&host_low).cloned();
     // An explicit mapping overrides built-in Messenger endpoints as well as the
     // usual emulated-site pipeline. Other modes keep their existing precedence.
@@ -1245,6 +1290,7 @@ pub async fn route_retro_http(
     // Mapping is a distinct direct route: it must never route through the
     // target domain's emulated, archive, or Docker rules.
     if let Some(r) = rule.as_ref().filter(|r| r.mode == DomainMode::Map) {
+        if restricted { return egress_denied(); }
         let Some(destination) = r.target_domain.as_ref() else {
             return HttpResponse::retro_error(400, "Bad Request", "Missing Mapping Destination", "Set a target domain for this mapping.");
         };
@@ -1296,6 +1342,7 @@ pub async fn route_retro_http(
 
     // Explicit backend IP overrides take priority over emulated sites and the archive pipeline.
     if let Some(ip) = rule.as_ref().and_then(|r| r.upstream_ip) {
+        if restricted { return egress_denied(); }
         tracing::debug!(domain = %host_low, %ip, "routing domain directly to configured backend IP");
         return fetch_raw_live_site_ip(state, &host_low, path_and_query, ip, req, link_mode).await;
     }
@@ -2202,8 +2249,16 @@ async fn fetch_direct_raw_endpoint(
     state: &AppState, raw_url: &str, host: &str, backend: Option<BackendAddress>,
     req: &ParsedRequest, link_mode: LinkMode,
 ) -> HttpResponse {
-    let mut cache_key = crate::raw_cache::key(req, raw_url, "domain-raw", backend);
-    if cache_key.is_some() && raw_cache_lan_destination(raw_url, backend).await { cache_key = None; }
+    let policy = request_egress();
+    let configured = serial_nat::egress::EgressPolicy::load(&state.data_dir,state.settings.read().await.retro_services_only);
+    use serial_nat::egress::EgressPolicy;
+    let selected = match (&policy,&configured) {
+        (EgressPolicy::Direct,EgressPolicy::Direct) => None,
+        (EgressPolicy::Socks5(p),EgressPolicy::Socks5(a)) if p.len()==1 && a.contains(&p[0]) && backend.is_none() => Some(p[0]),
+        _ => return egress_denied(),
+    };
+    let mut cache_key = if selected.is_some() { None } else { crate::raw_cache::key(req,raw_url,"domain-raw",backend) };
+    if cache_key.is_some() && raw_cache_lan_destination(raw_url,backend).await { cache_key=None; }
     let target = match url::Url::parse(raw_url) {
         Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host))
             && u.username().is_empty() && u.password().is_none() => u,
@@ -2217,6 +2272,7 @@ async fn fetch_direct_raw_endpoint(
         .no_proxy().no_gzip().redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(45));
     if let Some(backend) = backend { builder = builder.resolve(host, SocketAddr::new(backend.ip, backend.port.unwrap_or(0))); }
+    if let Some(proxy)=selected { builder=builder.proxy(match reqwest::Proxy::all(format!("socks5h://{proxy}")) { Ok(p)=>p,Err(_)=>return egress_denied() }); }
     let client = match builder.build() {
         Ok(client) => client,
         Err(_) => return HttpResponse::retro_error(502, "Bad Gateway", "Raw Endpoint Setup Failed", "Could not initialize the direct upstream connection."),
@@ -2335,6 +2391,18 @@ fn build_domain_ip_client(host: &str, backend: BackendAddress) -> Result<reqwest
         .build()
 }
 
+fn egress_denied() -> HttpResponse {
+    HttpResponse::retro_error(403, "Forbidden", "Network Access Restricted", "This destination is unavailable under the current network policy.")
+}
+
+fn build_socks_http_client(proxy: std::net::SocketAddrV4) -> Result<reqwest::Client, reqwest::Error> {
+    crate::ape_net::http_client_builder()
+        .no_proxy()
+        .proxy(reqwest::Proxy::all(format!("socks5h://{proxy}"))?)
+        .redirect(reqwest::redirect::Policy::limited(6))
+        .build()
+}
+
 async fn fetch_raw_live_site_with_ip(
     state: &AppState,
     host: &str,
@@ -2343,10 +2411,19 @@ async fn fetch_raw_live_site_with_ip(
     req: &ParsedRequest,
     link_mode: LinkMode,
 ) -> HttpResponse {
+    let policy = request_egress();
+    let restricted = policy.restricted();
+    let selected = match policy {
+        serial_nat::egress::EgressPolicy::Direct => None,
+        serial_nat::egress::EgressPolicy::Socks5(list) if list.len() == 1 && ip_override.is_none() => Some(list[0]),
+        _ => return egress_denied(),
+    };
     let cache_url = format!("http://{host}{path_and_query}");
-    let mut cache_key = crate::raw_cache::key(req, &cache_url, "live-raw", ip_override);
+    let mut cache_key = if restricted { None } else { crate::raw_cache::key(req, &cache_url, "live-raw", ip_override) };
     if cache_key.is_some() && raw_cache_lan_destination(&cache_url, ip_override).await { cache_key = None; }
-    let client = if let Some(ip) = ip_override {
+    let client = if let Some(proxy) = selected {
+        match build_socks_http_client(proxy) { Ok(client) => client, Err(_) => return egress_denied() }
+    } else if let Some(ip) = ip_override {
         match build_domain_ip_client(host, ip) {
             Ok(client) => client,
             Err(error) => {
@@ -2535,7 +2612,7 @@ async fn try_browservice_redirect(
     enabled: bool,
     port: u16,
 ) -> Option<HttpResponse> {
-    if must_route_raw_live(host)
+    if request_egress().restricted() || must_route_raw_live(host)
         || !enabled
         || !state.browservice.is_available()
         || !is_guest_browser_capable(req.header("user-agent"))
@@ -3723,4 +3800,83 @@ mod startpage_portal_tests {
     fn forward_proxy_markup_is_not_touched() {
         assert!(portalize_startpage_html(SAMPLE, "http://www.google.com/", LinkMode::ForwardProxy).is_none());
     }
+}
+
+#[cfg(test)]
+mod egress_transport_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt,AsyncWriteExt};
+    #[tokio::test]
+    async fn socks_http_remote_dns_roundtrip() {
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let selected=match listener.local_addr().unwrap(){std::net::SocketAddr::V4(a)=>a,_=>unreachable!()};
+        let server=tokio::spawn(async move {
+            let (mut stream,_)=listener.accept().await.unwrap();
+            let mut greeting=[0u8;3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting,[5,1,0]);
+            stream.write_all(&[5,0]).await.unwrap();
+            let mut header=[0u8;5];
+            stream.read_exact(&mut header).await.unwrap();
+            assert_eq!(&header[..4],&[5,1,0,3]);
+            let mut host=vec![0u8;header[4] as usize];
+            stream.read_exact(&mut host).await.unwrap();
+            assert_eq!(host,b"isolation.invalid");
+            assert_eq!(stream.read_u16().await.unwrap(),80);
+            stream.write_all(&[5,0,0,1,127,0,0,1,0,80]).await.unwrap();
+            let mut request=Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+                assert!(request.len()<8192);
+            }
+            assert!(request.starts_with(b"GET /test HTTP/1.1"));
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nretro-ok").await.unwrap();
+        });
+        let client=build_socks_http_client(selected).unwrap();
+        let response=client.get("http://isolation.invalid/test").timeout(std::time::Duration::from_secs(5)).send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(),"retro-ok");
+        server.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn socks_http_failure_never_connects_directly() {
+    let canary=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unavailable=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let selected=match unavailable.local_addr().unwrap(){std::net::SocketAddr::V4(a)=>a,_=>unreachable!()};
+    drop(unavailable);
+    let client=build_socks_http_client(selected).unwrap();
+    let url=format!("http://{}/test",canary.local_addr().unwrap());
+    assert!(client.get(url).timeout(std::time::Duration::from_secs(2)).send().await.is_err());
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(100),canary.accept()).await.is_err());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn egress_application_isolation() {
+    use tokio::net::TcpListener;
+    let dir=std::env::temp_dir().join(format!("retroweb-egress-test-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg=crate::config::Config::default();
+    cfg.data_dir=dir.to_string_lossy().into_owned();
+    cfg.retro_services_only=true;
+    let state=crate::config::AppState::new(&cfg,reqwest::Client::new()).unwrap();
+    let canary=TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target=canary.local_addr().unwrap();
+    for path in [format!("http://{target}/"),"/_api/settings".to_string()] {
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr=listener.local_addr().unwrap();
+        let state=state.clone();
+        let server=tokio::spawn(async move {let (stream,peer)=listener.accept().await.unwrap();handle_transparent_client_connection(stream,peer.to_string(),state).await;});
+        let mut client=TcpStream::connect(addr).await.unwrap();
+        client.write_all(format!("GET {path} HTTP/1.0\r\nHost: {target}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut response=vec![0;4096];
+        let n=tokio::time::timeout(std::time::Duration::from_secs(5),client.read(&mut response)).await.unwrap().unwrap();
+        let text=String::from_utf8_lossy(&response[..n]);
+        assert!(text.starts_with("HTTP/1.0 403")||text.starts_with("HTTP/1.1 403")||text.starts_with("HTTP/1.0 404")||text.starts_with("HTTP/1.1 404"),"unexpected response status");
+        server.abort();
+    }
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(100),canary.accept()).await.is_err());
+    let _=std::fs::remove_dir_all(dir);
 }

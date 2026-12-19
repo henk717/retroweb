@@ -982,3 +982,245 @@ fn servfail_dns_identity_reaches_private_https_listener() {
         [b"RETROWEB-PPP-HTTPS kazaa.com\r\n".as_slice(), hello].concat()
     );
 }
+
+#[test]
+fn restricted_tcp_blocks_local_destination() {
+    // Obtain a port that is immediately closed.
+    let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = tmp.local_addr().unwrap().port();
+    tmp.set_nonblocking(true).unwrap();
+
+    let unavailable=TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead=match unavailable.local_addr().unwrap(){SocketAddr::V4(a)=>a,_=>unreachable!()};
+    drop(unavailable);
+    for policy in [serial_nat::egress::EgressPolicy::RetroOnly,serial_nat::egress::EgressPolicy::Socks5(vec![]),serial_nat::egress::EgressPolicy::Socks5(vec![dead])] {
+    let mut bridge = Bridge::new(BridgeConfig { egress_policy: policy, ..BridgeConfig::default() }).unwrap();
+    let mut dec = SlipDecoder::default();
+
+    let syn_seq = 0x2222_3333;
+    let syn = build_tcp_segment(TcpBuildArgs {
+        src_ip: GUEST_IP,
+        dst_ip: GATEWAY_IP,
+        src_port: 33000,
+        dst_port: closed_port,
+        seq: syn_seq,
+        ack: 0,
+        flags: FLAG_SYN,
+        window: 2048,
+        mss: Some(512),
+        payload: &[],
+    });
+    bridge.feed_slip_bytes(
+        &slip_ipv4(GUEST_IP, GATEWAY_IP, PROTO_TCP, 1, &syn),
+        Instant::now(),
+    );
+
+    let mut got_rst = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !got_rst && Instant::now() < deadline {
+        bridge.poll_network(Instant::now());
+        for frame in drain_ip_frames(&mut bridge, &mut dec) {
+            let ip = Ipv4Packet::parse(&frame).unwrap();
+            let tcp = TcpSegment::parse(ip.src, ip.dst, ip.payload).unwrap();
+            if tcp.flags & FLAG_RST != 0 {
+                assert_eq!(tcp.flags & (FLAG_RST | FLAG_ACK), FLAG_RST | FLAG_ACK);
+                assert_eq!(tcp.ack, syn_seq.wrapping_add(1));
+                got_rst = true;
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(got_rst, "expected RST|ACK on refused host port");
+    assert_eq!(bridge.active_tcp_connections(), 0);
+    assert_eq!(tmp.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    }
+}
+
+
+#[test]
+fn restricted_tcp_socks_roundtrip() {
+    // Local HTTP-like server on host 127.0.0.1:<port>.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let selected = match listener.local_addr().unwrap() { SocketAddr::V4(a)=>a,_=>unreachable!() };
+    let server_port = 12345;
+
+    // Large payload (> 2x MSS and > guest window) to verify segmentation and flow control.
+    let mut server_body = Vec::with_capacity(1400);
+    for i in 0..1400u16 {
+        server_body.push((i % 251) as u8);
+    }
+    let server_body_clone = server_body.clone();
+    let expected_req = b"GET /big.bin HTTP/1.0\r\n\r\n";
+
+    let server_handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut greeting=[0u8;3];
+        stream.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting,[5,1,0]);
+        stream.write_all(&[5,0]).unwrap();
+        let mut request=[0u8;10];
+        stream.read_exact(&mut request).unwrap();
+        assert_eq!(request,[5,1,0,1,10,3,3,1,48,57]);
+        stream.write_all(&[5,0,0,1,127,0,0,1,0,0]).unwrap();
+        let mut req_buf = vec![0u8; expected_req.len()];
+        stream.read_exact(&mut req_buf).unwrap();
+        assert_eq!(req_buf, expected_req);
+        stream.write_all(&server_body_clone).unwrap();
+        // Dropping stream closes connection (sends FIN).
+    });
+
+    let mut bridge = Bridge::new(BridgeConfig { egress_policy: serial_nat::egress::EgressPolicy::Socks5(vec![selected]), ..BridgeConfig::default() }).unwrap();
+    let mut dec = SlipDecoder::default();
+    let mut ip_id = 1u16;
+
+    // Guest connects to gateway_ip:server_port (mapped -> 127.0.0.1:server_port).
+    let guest_port: u16 = 32000;
+    let guest_wnd: u16 = 600; // Small ELKS-like receive window
+    let mut guest_seq: u32 = 0x5555_0001;
+
+    let syn = build_tcp_segment(TcpBuildArgs {
+        src_ip: GUEST_IP,
+        dst_ip: GATEWAY_IP,
+        src_port: guest_port,
+        dst_port: server_port,
+        seq: guest_seq,
+        ack: 0,
+        flags: FLAG_SYN,
+        window: guest_wnd,
+        mss: Some(1024), // Bridge must still clamp to <= 512!
+        payload: &[],
+    });
+    guest_seq = guest_seq.wrapping_add(1);
+    bridge.feed_slip_bytes(
+        &slip_ipv4(GUEST_IP, GATEWAY_IP, PROTO_TCP, ip_id, &syn),
+        Instant::now(),
+    );
+    ip_id += 1;
+
+    // Wait for SYN-ACK from bridge.
+    let mut guest_ack = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while guest_ack.is_none() && Instant::now() < deadline {
+        bridge.poll_network(Instant::now());
+        for frame in drain_ip_frames(&mut bridge, &mut dec) {
+            let ip = Ipv4Packet::parse(&frame).unwrap();
+            assert_eq!(ip.src, GATEWAY_IP);
+            assert_eq!(ip.dst, GUEST_IP);
+            let tcp = TcpSegment::parse(ip.src, ip.dst, ip.payload).unwrap();
+            if tcp.flags & (FLAG_SYN | FLAG_ACK) == (FLAG_SYN | FLAG_ACK) {
+                assert_eq!(tcp.ack, guest_seq);
+                assert_eq!(tcp.mss, Some(MAX_BRIDGE_MSS));
+                guest_ack = Some(tcp.seq.wrapping_add(1));
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let mut guest_ack = guest_ack.expect("never received SYN-ACK");
+
+    // Send 3rd-handshake ACK piggybacking the HTTP request!
+    let ack_req = build_tcp_segment(TcpBuildArgs {
+        src_ip: GUEST_IP,
+        dst_ip: GATEWAY_IP,
+        src_port: guest_port,
+        dst_port: server_port,
+        seq: guest_seq,
+        ack: guest_ack,
+        flags: FLAG_ACK | FLAG_PSH,
+        window: guest_wnd,
+        mss: None,
+        payload: expected_req,
+    });
+    guest_seq = guest_seq.wrapping_add(expected_req.len() as u32);
+    bridge.feed_slip_bytes(
+        &slip_ipv4(GUEST_IP, GATEWAY_IP, PROTO_TCP, ip_id, &ack_req),
+        Instant::now(),
+    );
+    ip_id += 1;
+
+    // Receive full 1400-byte response + FIN, verifying every segment respects MSS <= 512 and window <= 600.
+    let mut received = Vec::new();
+    let mut got_fin = false;
+    let mut segment_count = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !got_fin && Instant::now() < deadline {
+        bridge.poll_network(Instant::now());
+        let mut window_start = guest_ack;
+        let frames = drain_ip_frames(&mut bridge, &mut dec);
+        let mut need_guest_ack = false;
+
+        for frame in frames {
+            let ip = Ipv4Packet::parse(&frame).unwrap();
+            let tcp = TcpSegment::parse(ip.src, ip.dst, ip.payload).unwrap();
+            if !tcp.payload.is_empty() {
+                assert!(
+                    tcp.payload.len() <= usize::from(MAX_BRIDGE_MSS),
+                    "segment len {} exceeded MAX_BRIDGE_MSS",
+                    tcp.payload.len()
+                );
+                assert_eq!(tcp.seq, guest_ack);
+                let end_offset = tcp
+                    .seq
+                    .wrapping_add(tcp.payload.len() as u32)
+                    .wrapping_sub(window_start);
+                assert!(
+                    end_offset <= u32::from(guest_wnd),
+                    "in-flight bytes {end_offset} exceeded advertised window {guest_wnd}"
+                );
+                received.extend_from_slice(tcp.payload);
+                guest_ack = guest_ack.wrapping_add(tcp.payload.len() as u32);
+                segment_count += 1;
+                need_guest_ack = true;
+            }
+            if tcp.flags & FLAG_FIN != 0 {
+                assert_eq!(tcp.seq, guest_ack);
+                guest_ack = guest_ack.wrapping_add(1);
+                got_fin = true;
+                need_guest_ack = true;
+            }
+        }
+
+        if need_guest_ack {
+            window_start = guest_ack;
+            let _ = window_start;
+            let flags = if got_fin {
+                FLAG_FIN | FLAG_ACK
+            } else {
+                FLAG_ACK
+            };
+            let ack = build_tcp_segment(TcpBuildArgs {
+                src_ip: GUEST_IP,
+                dst_ip: GATEWAY_IP,
+                src_port: guest_port,
+                dst_port: server_port,
+                seq: guest_seq,
+                ack: guest_ack,
+                flags,
+                window: guest_wnd,
+                mss: None,
+                payload: &[],
+            });
+            if got_fin {
+                guest_seq = guest_seq.wrapping_add(1);
+            }
+            bridge.feed_slip_bytes(
+                &slip_ipv4(GUEST_IP, GATEWAY_IP, PROTO_TCP, ip_id, &ack),
+                Instant::now(),
+            );
+            ip_id += 1;
+        } else {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    assert!(got_fin, "expected FIN from bridge");
+    assert_eq!(received, server_body);
+    assert!(
+        segment_count >= 3,
+        "1400 B with 512 B MSS must span >= 3 segments (got {segment_count})"
+    );
+    server_handle.join().unwrap();
+}
+

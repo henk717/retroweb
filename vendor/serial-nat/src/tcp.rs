@@ -27,6 +27,17 @@ pub fn track_http_connection(peer: SocketAddr, listener: SocketAddr) {
         map.insert((peer, listener), AckTracking { written: 0, acked: 0, ranges: VecDeque::new(), last_event: Instant::now() });
     }
 }
+type ConnectionPolicies = HashMap<ConnIdentity, crate::egress::EgressPolicy>;
+static CONNECTION_POLICIES: std::sync::OnceLock<Mutex<ConnectionPolicies>> = std::sync::OnceLock::new();
+fn connection_policies() -> &'static Mutex<ConnectionPolicies> { CONNECTION_POLICIES.get_or_init(|| Mutex::new(HashMap::new())) }
+pub fn connection_policy(peer: SocketAddr, listener: SocketAddr) -> Option<crate::egress::EgressPolicy> {
+    connection_policies().lock().ok()?.get(&(peer, listener)).cloned()
+}
+fn register_connection_policy(stream: &TcpStream, target: SocketAddrV4, policy: &crate::egress::EgressPolicy) {
+    if let Ok(peer) = stream.local_addr() {
+        if let Ok(mut map) = connection_policies().lock() { map.insert((peer, SocketAddr::V4(target)), policy.clone()); }
+    }
+}
 fn touch_activity(a: &Activity) { if let Some(a) = a.upgrade() { if let Ok(mut t) = a.lock() { *t = Instant::now(); } } }
 pub fn note_http_write(peer: SocketAddr, listener: SocketAddr, len: usize, activity: Option<&Arc<Mutex<Instant>>>) {
     if let Ok(mut map) = ack_tracking().lock() {
@@ -64,6 +75,7 @@ impl Drop for TcpConn {
         if let Some(stream) = &self.stream {
             if let (Ok(peer), Ok(listener)) = (stream.local_addr(), stream.peer_addr()) {
                 if let Ok(mut map) = ack_tracking().lock() { map.remove(&(peer, listener)); }
+                if let Ok(mut map) = connection_policies().lock() { map.remove(&(peer, listener)); }
             }
         }
     }
@@ -282,6 +294,7 @@ struct TcpConn {
     key: ConnKey,
     state: TcpState,
     stream: Option<TcpStream>,
+    socks: Option<crate::socks5::Handshake>,
 
     // Sequence tracking (our side = remote -> guest, peer side = guest -> remote).
     snd_una: u32,
@@ -581,6 +594,7 @@ pub struct MailProxyPorts {
 
 /// Userspace bidirectional TCP proxy managing inbound port-forwards and outbound NAT.
 pub struct TcpProxy {
+    egress_policy: crate::egress::EgressPolicy,
     dns_names: Option<Arc<Mutex<DnsNames>>>,
     ftp_bridge_id: u64,
     guest_ip: Ipv4Addr,
@@ -693,6 +707,7 @@ impl Drop for TcpProxy {
 }
 
 impl TcpProxy {
+    pub(crate) fn set_egress_policy(&mut self, policy: crate::egress::EgressPolicy) { self.egress_policy = policy; }
     pub(crate) fn set_browservice_port(&mut self, port: Option<u16>) {
         self.transparent_browservice_port = port;
     }
@@ -739,6 +754,7 @@ impl TcpProxy {
         Ok(Self {
             dns_names: None,
             ftp_bridge_id: crate::ftp_intercept::new_bridge_id(),
+            egress_policy: crate::egress::EgressPolicy::Direct,
             guest_ip,
             gateway_ip,
             dns_target,
@@ -788,7 +804,7 @@ impl TcpProxy {
             let mut events: libc::c_short = 0;
             match conn.state {
                 TcpState::HostConnecting => {
-                    events |= libc::POLLOUT;
+                    events |= conn.socks.as_ref().map(|h| h.poll_events()).unwrap_or(libc::POLLOUT);
                 }
                 TcpState::Established | TcpState::CloseWait => {
                     if !conn.host_eof && conn.snd_buf.len() < MAX_SND_BUF {
@@ -1035,7 +1051,7 @@ impl TcpProxy {
     {
         let identity = self.dns_names.as_ref().and_then(|names| names.lock().unwrap().lookup(key.remote_ip).cloned());
         let actual_ip = identity.as_ref().and_then(|(_, ip)| *ip).unwrap_or(key.remote_ip);
-        let target = if !self.direct_network && self.transparent_http_proxy.is_some() && key.remote_port == 21 {
+        let mut target = if !self.direct_network && self.transparent_http_proxy.is_some() && key.remote_port == 21 {
             self.transparent_http_proxy.unwrap()
         } else if !self.direct_network && self.transparent_http_proxy.is_some() && crate::ftp_intercept::is_passive(self.ftp_bridge_id,key.remote_ip,key.remote_port,self.gateway_ip) {
             SocketAddrV4::new(Ipv4Addr::LOCALHOST,key.remote_port)
@@ -1054,11 +1070,37 @@ impl TcpProxy {
 
         // A synthetic address with no real A record is valid only for a locally
         // intercepted service; never leak it to the host network.
-        if matches!(identity.as_ref(), Some((_, None)))
+        if !matches!(self.egress_policy, crate::egress::EgressPolicy::Socks5(_)) && matches!(identity.as_ref(), Some((_, None)))
             && target == SocketAddrV4::new(key.remote_ip, key.remote_port)
         {
             self.send_syn_rst_ack(key, seg.seq, emit_ip);
             return;
+        }
+
+        let mut socks = None;
+        if self.egress_policy.restricted() {
+            let intercepted = !self.direct_network && (
+                self.transparent_mail_proxy.is_some_and(|m| [(m.smtp,[25,2525]),(m.pop3,[110,1110]),(m.imap,[143,1143])].iter().any(|(port,aliases)| port.is_some_and(|p| target==SocketAddrV4::new(Ipv4Addr::LOCALHOST,p) && (aliases.contains(&key.remote_port)||key.remote_port==p)))) ||
+                (crate::ftp_intercept::is_passive(self.ftp_bridge_id,key.remote_ip,key.remote_port,self.gateway_ip) && target == SocketAddrV4::new(Ipv4Addr::LOCALHOST,key.remote_port)) ||
+                (Some(target) == self.transparent_http_proxy && (matches!(key.remote_port, 21 | 80 | 443) || (key.remote_port == 8080 && self.transparent_http_proxy_8080) || (1996..=2026).contains(&key.remote_port)))
+                || (key.remote_port == 1863 && target == SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1863))
+                || aim_ppp_target(key.remote_port, false, std::env::var("RETROWEB_AIM_LISTEN").ok().as_deref()) == Some(target)
+                || xfire_ppp_target(key.remote_port, false, std::env::var("RETROWEB_XFIRE_LISTEN").ok().as_deref()) == Some(target)
+            );
+            if !intercepted {
+                if let crate::egress::EgressPolicy::Socks5(list) = &self.egress_policy {
+                    if let Some(proxy) = list.first() {
+                        let host = identity.as_ref().map(|(name,_)| name.clone()).unwrap_or_else(||key.remote_ip.to_string());
+                        let (host,port) = if key.remote_port == 53 && key.remote_ip == self.gateway_ip { (self.dns_target.ip().to_string(),self.dns_target.port()) } else { (host,key.remote_port) };
+                        socks = crate::socks5::Handshake::new(&host, port).ok();
+                        target = *proxy;
+                    }
+                }
+                if socks.is_none() {
+                    self.send_syn_rst_ack(key, seg.seq, emit_ip);
+                    return;
+                }
+            }
         }
 
         let (stream, connected_now) = match connect_nonblocking(target) {
@@ -1075,6 +1117,8 @@ impl TcpProxy {
             }
         };
 
+        if socks.is_none() && Some(target) == self.transparent_http_proxy { register_connection_policy(&stream, target, &self.egress_policy); }
+        let connected_now = connected_now && socks.is_none();
         let iss = self.next_isn();
         let peer_mss = seg.mss.unwrap_or(DEFAULT_PEER_MSS);
         let eff_mss = usize::from(self.our_mss.min(peer_mss).max(MIN_MSS));
@@ -1082,11 +1126,11 @@ impl TcpProxy {
         // Private listener metadata is queued ahead of TLS bytes, including for
         // clients with no SNI. Never add it to public or raw-network streams.
         let mut to_host = VecDeque::new();
-        if key.remote_port == 21 && !self.direct_network && Some(target) == self.transparent_http_proxy {
+        if socks.is_none() && key.remote_port == 21 && !self.direct_network && Some(target) == self.transparent_http_proxy {
             let host = identity.as_ref().map(|(name,_)| name.clone()).unwrap_or_else(||key.remote_ip.to_string());
             to_host.extend(format!("RETROWEB-PPP-FTP {host} {} {}\r\n",key.remote_ip,self.ftp_bridge_id).bytes());
         }
-        if key.remote_port == 443 && !self.direct_network && Some(target) == self.transparent_http_proxy {
+        if socks.is_none() && key.remote_port == 443 && !self.direct_network && Some(target) == self.transparent_http_proxy {
             let host = identity.as_ref().map(|(name, _)| name.clone())
                 .unwrap_or_else(|| key.remote_ip.to_string());
             to_host.extend(format!("RETROWEB-PPP-HTTPS {host}\r\n").bytes());
@@ -1099,6 +1143,7 @@ impl TcpProxy {
                 TcpState::HostConnecting
             },
             stream: Some(stream),
+            socks,
             snd_una: iss,
             snd_nxt: iss,
             rcv_nxt: seg.seq.wrapping_add(1),
@@ -1198,7 +1243,7 @@ impl TcpProxy {
                 if self.conns.contains_key(&key) {continue}
                 let Ok((stream,_))=connect_nonblocking(listener) else {continue};
                 let iss=self.next_isn();
-                let mut conn=TcpConn {key,state:TcpState::SynSent,stream:Some(stream),snd_una:iss,snd_nxt:iss.wrapping_add(1),rcv_nxt:0,peer_wnd:0,eff_mss:usize::from(self.our_mss),snd_buf:VecDeque::new(),to_host:VecDeque::new(),host_eof:false,fin_sent:false,fin_acked:false,guest_fin_rcvd:false,host_write_shutdown:false,last_adv_wnd:OUR_RCV_BUF_CAP as u16,rto:INITIAL_RTO,retries:0,rtx_deadline:Some(now+INITIAL_RTO),persist_deadline:None,dup_acks:0,created_at:now,last_active:now};
+                let mut conn=TcpConn {key,state:TcpState::SynSent,stream:Some(stream),socks:None,snd_una:iss,snd_nxt:iss.wrapping_add(1),rcv_nxt:0,peer_wnd:0,eff_mss:usize::from(self.our_mss),snd_buf:VecDeque::new(),to_host:VecDeque::new(),host_eof:false,fin_sent:false,fin_acked:false,guest_fin_rcvd:false,host_write_shutdown:false,last_adv_wnd:OUR_RCV_BUF_CAP as u16,rto:INITIAL_RTO,retries:0,rtx_deadline:Some(now+INITIAL_RTO),persist_deadline:None,dup_acks:0,created_at:now,last_active:now};
                 let syn=conn.build_seg(FLAG_SYN,iss,Some(self.our_mss),&[]);
                 emit_ip(key.remote_ip,key.guest_ip,PROTO_TCP,&syn);
                 self.conns.insert(key,conn);
@@ -1244,6 +1289,7 @@ impl TcpProxy {
                 key,
                 state: TcpState::SynSent,
                 stream: Some(stream),
+            socks: None,
                 snd_una: iss,
                 snd_nxt: iss.wrapping_add(1),
                 rcv_nxt: 0,
@@ -1308,7 +1354,17 @@ impl TcpProxy {
                         continue;
                     }
                     if let Some(ref stream) = conn.stream {
-                        match check_nonblocking_connect(stream) {
+                        match match check_nonblocking_connect(stream) {
+                            ConnectStatus::Connected => match conn.socks.as_mut() {
+                                Some(handshake) => match handshake.poll(&mut &*stream) {
+                                    Ok(true) => { conn.socks = None; ConnectStatus::Connected },
+                                    Ok(false) => ConnectStatus::Pending,
+                                    Err(e) => ConnectStatus::Failed(e),
+                                },
+                                None => ConnectStatus::Connected,
+                            },
+                            status => status,
+                        } {
                             ConnectStatus::Pending => {}
                             ConnectStatus::Connected => {
                                 conn.state = TcpState::SynReceived;
@@ -1547,13 +1603,13 @@ where
     true
 }
 
-enum ConnectStatus {
+pub(crate) enum ConnectStatus {
     Pending,
     Connected,
     Failed(io::Error),
 }
 
-fn connect_nonblocking(addr: SocketAddrV4) -> io::Result<(TcpStream, bool)> {
+pub(crate) fn connect_nonblocking(addr: SocketAddrV4) -> io::Result<(TcpStream, bool)> {
     // SAFETY: Standard POSIX non-blocking IPv4 TCP socket creation and connect.
     unsafe {
         let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
@@ -1602,7 +1658,7 @@ fn connect_nonblocking(addr: SocketAddrV4) -> io::Result<(TcpStream, bool)> {
     }
 }
 
-fn check_nonblocking_connect(stream: &TcpStream) -> ConnectStatus {
+pub(crate) fn check_nonblocking_connect(stream: &TcpStream) -> ConnectStatus {
     let fd = stream.as_raw_fd();
     let mut pfd = libc::pollfd {
         fd,

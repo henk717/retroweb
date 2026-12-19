@@ -287,6 +287,7 @@ fn parse_args(args: Vec<String>) -> CliOptions {
             transparent_http_proxy_8080: false,
             transparent_mail_proxy: None,
             direct_network: false,
+            egress_policy: serial_nat::egress::EgressPolicy::Direct,
             link_mode,
             forwards,
             verbose,
