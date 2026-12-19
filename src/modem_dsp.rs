@@ -158,6 +158,9 @@ pub mod modulations {
             // (Measured on loopback: V.22bis alone trained 2400 under this name.)
             "v22_9600" => ModePlan { modulations: V21 | V22 | V32BIS, max_down_bps: 9_600, max_up_bps: 9_600 },
             "v22_4800" => ModePlan { modulations: V21 | V22, max_down_bps: 4_800, max_up_bps: 4_800 },
+            "v22_2400" => ModePlan { modulations: V21 | V22, max_down_bps: 2400, max_up_bps: 2400 },
+            "v22_1200" => ModePlan { modulations: V21 | V22, max_down_bps: 1200, max_up_bps: 1200 },
+            "v21_300" => ModePlan { modulations: V21, max_down_bps: 300, max_up_bps: 300 },
             // 56k V.90, offered only when a number names it. V.90 hides its
             // downstream bits in the choice of mu-law or A-law codeword, so it
             // survives a path that is digital end to end (a private payload
@@ -182,6 +185,9 @@ pub mod modulations {
                 | "v32_14400"
                 | "v22_9600"
                 | "v22_4800"
+                | "v22_2400"
+                | "v22_1200"
+                | "v21_300"
                 | "v90_56k"
                 // Reserved for a private payload type: behaves as auto until that
                 // negotiation exists, so the UI can offer it today.
@@ -863,7 +869,7 @@ mod ape_marker_tests {
         // Nothing a tier asks for is silently thrown away by the sidecar, which
         // intersects the mask with V21|V22|V32BIS|V34|V90|V23 before it starts.
         let keepable = V21 | V22 | V32BIS | V34 | V90 | V23;
-        for name in ["v34_33600", "v34_28800", "v34_19200", "v32_14400", "v22_9600", "v22_4800"] {
+        for name in ["v34_33600", "v34_28800", "v34_19200", "v32_14400", "v22_9600", "v22_4800", "v22_2400", "v22_1200", "v21_300"] {
             let plan = plan_for_mode(name).unwrap();
             assert_eq!(
                 plan.modulations & !keepable,
@@ -883,7 +889,7 @@ mod ape_marker_tests {
         assert_eq!((plan.max_down_bps, plan.max_up_bps), (56_000, 33_600));
         // The point of the selector: no other tier can put V.90 on the wire, so a
         // number left on auto cannot lose a call to a V.8 selection disagreement.
-        for name in ["v34_33600", "v34_28800", "v34_19200", "v32_14400", "v22_9600", "v22_4800"] {
+        for name in ["v34_33600", "v34_28800", "v34_19200", "v32_14400", "v22_9600", "v22_4800", "v22_2400", "v22_1200", "v21_300"] {
             assert_eq!(plan_for_mode(name).unwrap().modulations & V90, 0, "{name} offered V.90");
         }
         let auto = plan_for_mode("auto").expect("auto names the safe set");
@@ -974,7 +980,7 @@ mod ape_marker_tests {
             );
         }
         // Only one name may ever put V.90 on the wire.
-        for name in ["auto", "v34_33600", "v34_28800", "v34_19200", "v32_14400", "v22_9600", "v22_4800"] {
+        for name in ["auto", "v34_33600", "v34_28800", "v34_19200", "v32_14400", "v22_9600", "v22_4800", "v22_2400", "v22_1200", "v21_300"] {
             assert_eq!(plan_for_mode(name).unwrap().modulations & V90, 0, "{name} offers V.90");
         }
     }

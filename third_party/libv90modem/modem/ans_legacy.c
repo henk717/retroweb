@@ -43,7 +43,7 @@ static void bpf_reset(answer_t *a, const int16_t *taps)
 
 void ans_start_v22(answer_t *a)
 {
-    v22m_init(&a->v22, V22_ANSWERER, 1, a->cfg.level, a->cfg.getbit, a->cfg.putbit, a->cfg.user);
+    v22m_init(&a->v22, V22_ANSWERER, ((a->max_down <= 0 || a->max_down >= 2400) && (a->max_up <= 0 || a->max_up >= 2400)),  a->cfg.level, a->cfg.getbit, a->cfg.putbit, a->cfg.user);
     bpf_reset(a, bell103_bpf);
     tonedet_init(&a->bell, BELL103_1270);
     tonedet_init(&a->v21mark, V21L_980);

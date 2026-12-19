@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -206,7 +207,13 @@ v8a_state v8ans_tick(v8ans_t *v, int16_t rx, int16_t *tx)
         }
         break;
     case V8A_POST:
-        if (++v->t >= MS(v, V8A_POST_MS)) go(v, V8A_DONE);
+        if (v->selected == 12 && v->t < MS(v, 1500)) {
+            v21demod_tick(&v->dem, rx);
+            if (v->dem.energy >= v->squelch) v->quiet_run = 0;
+            else v->quiet_run++;
+            if (v->quiet_run >= MS(v, 40)) go(v, V8A_DONE);
+            v->t++;
+        } else if (++v->t >= MS(v, V8A_POST_MS)) go(v, V8A_DONE);
         break;
     case V8A_DONE:
         break;

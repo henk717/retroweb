@@ -499,7 +499,7 @@ pub struct DialProgramRoute {
     pub sip_trunk: SipTrunkSettings,
     /// Rate and modulation tier for a SIP route: empty or `auto` keeps the
     /// global modem DSP settings; otherwise one of `v34_33600`, `v34_28800`,
-    /// `v34_19200`, `v32_14400`, `v22_9600`, `v22_4800`, or the reserved
+    /// `v34_19200`, `v32_14400`, `v22_9600`, `v22_4800`, `v22_2400`, `v22_1200`, `v21_300`, or the reserved
     /// `retroweb`. An unrecognised name behaves as `auto` and is logged.
     /// See `modem_dsp::modulations::plan_for_mode`.
     #[serde(default)]

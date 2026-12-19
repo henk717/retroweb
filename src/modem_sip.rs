@@ -564,7 +564,7 @@ impl SipCallHandler for SipModemHandler {
     }
     if !samples.is_empty() { stream_started = true; }
     Some(samples)
-} else { match jitter.pop_frame(FRAME_SAMPLES) {
+} else { match jitter.pop_modem_frame(FRAME_SAMPLES) {
                 Some(payload) => {
                     stream_started = true;
                     Some(payload)
@@ -1320,7 +1320,7 @@ pub(crate) fn run_sip_dial(
     }
     if !samples.is_empty() { stream_started = true; }
     Some(samples)
-} else { match jitter.pop_frame(FRAME_SAMPLES) {
+} else { match jitter.pop_modem_frame(FRAME_SAMPLES) {
             Some(payload) => {
                 if !stream_started {
                     tracing::info!(

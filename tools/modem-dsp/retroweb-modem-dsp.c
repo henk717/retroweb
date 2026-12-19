@@ -108,6 +108,15 @@ static void dsp_sync_ec(dsp_t *dsp, v90m_event ev)
     if (ev != V90M_EV_CONNECTED && ev != V90M_EV_RATES) {
         return;
     }
+    /* V.21 uses asynchronous FSK, not the synchronous LAPM bit pipe. */
+    if (ev == V90M_EV_CONNECTED && dsp->modem) {
+        v90m_get_state(dsp->modem, &state);
+        if (state.tx_bps == 300 && state.rx_bps == 300) {
+            v90m_ec_destroy(dsp->ec);
+            dsp->ec = NULL;
+            return;
+        }
+    }
     if (ev == V90M_EV_CONNECTED) {
         v90m_ec_reset(dsp->ec, &dsp->ec_cfg);
     }

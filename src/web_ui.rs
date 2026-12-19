@@ -678,6 +678,9 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
               <option value="v32_14400">Up to 14400 (V.32bis)</option>
               <option value="v22_9600">Up to 9600 (V.32)</option>
               <option value="v22_4800">Up to 4800 (V.22)</option>
+              <option value="v22_2400">Up to 2400 (V.22bis)</option>
+              <option value="v22_1200">Up to 1200 (V.22)</option>
+              <option value="v21_300">300 (V.21)</option>
             <option value="retroweb">RetroWeb Native</option>
 </select></label>
             <div style="font-size:10px;color:#555;grid-column:1/-1;">56k V.90 hides its bits in the mu-law codewords, so any hop that re-encodes the audio erases them: pick it only for a destination you know is digital end to end (two RetroWeb instances, a passthrough codec), never for a provider dial. Automatic detects RetroWeb Native over audio before conventional negotiation and never offers V.90. Capping the rate trains fewer constellation points and survives jitter far better &mdash; if a number keeps failing to connect, try 19200, then 14400. The ceiling applies to the calling side; inbound calls use the global settings.</div>
@@ -1784,7 +1787,7 @@ function clearPhoneForm() {
   document.getElementById('phoneModemMode').value = 'auto';
   updatePhoneType();
 }
-const PHONE_MODES = {auto:'Automatic', v90_56k:'up to 56000 (V.90)', v34_33600:'up to 33600', v34_28800:'up to 28800', v34_19200:'up to 19200', v32_14400:'up to 14400', v22_9600:'up to 9600', v22_4800:'up to 4800', retroweb:'RetroWeb Native'};
+const PHONE_MODES = {auto:'Automatic', v90_56k:'up to 56000 (V.90)', v34_33600:'up to 33600', v34_28800:'up to 28800', v34_19200:'up to 19200', v32_14400:'up to 14400', v22_9600:'up to 9600', v22_4800:'up to 4800', v22_2400:'up to 2400', v22_1200:'up to 1200', v21_300:'300 (V.21)', retroweb:'RetroWeb Native'};
 function phoneModeTag(mode) {
   if (!mode || mode === 'auto' || !PHONE_MODES[mode]) return '';
   return ' <span style="color:#666;">&middot; ' + PHONE_MODES[mode] + '</span>';

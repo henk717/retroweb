@@ -153,6 +153,8 @@ pub struct JitterBuffer {
     max_late_distance: u16,
     max_queued_samples: usize,
     replacement: Vec<RtpPacket>,
+    gap_wait: usize,
+    gap_wait_total: usize,
     stream_resets: u64,
     reset_discarded_samples: u64,
 }
@@ -180,6 +182,8 @@ impl JitterBuffer {
             max_late_distance: 0,
             max_queued_samples: 0,
             replacement: Vec::new(),
+            gap_wait: 0,
+            gap_wait_total: 0,
             stream_resets: 0,
             reset_discarded_samples: 0,
         }
@@ -284,6 +288,7 @@ impl JitterBuffer {
         self.next_sequence = None;
         self.ssrc = None;
         self.replacement.clear();
+        self.gap_wait = 0;
         self.stream_resets += 1;
     }
 
@@ -321,6 +326,30 @@ impl JitterBuffer {
         self.remainder.len() + self.packets.iter().map(|(_, p)| p.len()).sum::<usize>()
     }
 
+    /// Once per 20 ms modem tick, defer a blocked frame for late RTP.
+    /// Never spend more than 40 ms per gap or 80 ms over the call.
+    pub fn pop_modem_frame(&mut self, size: usize) -> Option<Vec<u8>> {
+        let mut available = self.remainder.len();
+        let mut expected = self.next_sequence;
+        let mut gap = false;
+        if expected.is_some() {
+            for (seq, payload) in &self.packets {
+                if available >= size { break; }
+                if expected != Some(*seq) { gap = true; break; }
+                available += payload.len();
+                expected = Some(seq.wrapping_add(1));
+            }
+        }
+        if gap && self.gap_wait < 2 && self.gap_wait_total < 4 {
+            self.gap_wait += 1;
+            self.gap_wait_total += 1;
+            return None;
+        }
+        let frame = self.pop_frame(size);
+        if frame.is_some() || !gap { self.gap_wait = 0; }
+        frame
+    }
+
     pub fn pop_frame(&mut self, size: usize) -> Option<Vec<u8>> {
         // The first block is consumed immediately, so it does not count
         // toward the reserve. After startup, release one complete block
@@ -355,11 +384,11 @@ impl JitterBuffer {
     }
 
     pub fn diagnostics(&self) -> String {
-        format!("rtp_min_payload={} rtp_max_payload={} rtp_duplicates={} rtp_foreign_ssrc={} rtp_skipped_sequences={} rtp_max_forward_jump={} rtp_max_late_distance={} rtp_peak_samples={} rtp_current_samples={} rtp_stream_resets={} rtp_reset_discarded_samples={}",
+        format!("rtp_min_payload={} rtp_max_payload={} rtp_duplicates={} rtp_foreign_ssrc={} rtp_skipped_sequences={} rtp_max_forward_jump={} rtp_max_late_distance={} rtp_peak_samples={} rtp_current_samples={} rtp_gap_wait_ticks={} rtp_stream_resets={} rtp_reset_discarded_samples={}",
             if self.min_payload == usize::MAX { 0 } else { self.min_payload },
             self.max_payload, self.duplicates, self.foreign_ssrc,
             self.skipped_sequences, self.max_forward_jump, self.max_late_distance,
-            self.max_queued_samples, self.queued_samples(), self.stream_resets, self.reset_discarded_samples)
+            self.max_queued_samples, self.queued_samples(), self.gap_wait_total, self.stream_resets, self.reset_discarded_samples)
     }
 
     /// Number of packets currently held.
@@ -372,6 +401,68 @@ impl JitterBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gap_packet(b: &mut JitterBuffer, seq: u16, len: usize) {
+        let raw = build_g711(0, seq, seq as u32 * 160, 7, false, &vec![seq as u8; len]);
+        assert!(b.push(&RtpPacket::parse(&raw).unwrap()));
+    }
+    #[test]
+    fn modem_gap_recovers_late_audio() {
+        let mut b = JitterBuffer::new(12);
+        gap_packet(&mut b, 1, 160);
+        assert_eq!(b.pop_modem_frame(160).unwrap(), vec![1;160]);
+        gap_packet(&mut b, 3, 160);
+        assert!(b.pop_modem_frame(160).is_none());
+        gap_packet(&mut b, 2, 160);
+        assert_eq!(b.pop_modem_frame(160).unwrap(), vec![2;160]);
+        assert_eq!(b.pop_modem_frame(160).unwrap(), vec![3;160]);
+        assert_eq!(b.skipped_sequences, 0);
+    }
+    #[test]
+    fn modem_gap_loss_is_bounded() {
+        let mut b = JitterBuffer::new(12);
+        gap_packet(&mut b, 1, 160); b.pop_modem_frame(160).unwrap();
+        gap_packet(&mut b, 3, 160);
+        for _ in 0..2 { assert!(b.pop_modem_frame(160).is_none()); }
+        assert_eq!(b.pop_modem_frame(160).unwrap(), vec![3;160]);
+        assert_eq!(b.skipped_sequences, 1);
+    }
+    #[test]
+    fn modem_gap_cumulative_limit() {
+        let mut b = JitterBuffer::new(12);
+        gap_packet(&mut b, 1, 160); b.pop_modem_frame(160).unwrap();
+        for seq in [3,5,7] {
+            gap_packet(&mut b, seq, 160);
+            if seq != 7 { for _ in 0..2 { assert!(b.pop_modem_frame(160).is_none()); } }
+            assert_eq!(b.pop_modem_frame(160).unwrap()[0], seq as u8);
+        }
+        assert_eq!(b.gap_wait_total, 4);
+    }
+    #[test]
+    fn modem_gap_respects_remainder() {
+        let mut b = JitterBuffer::new(12);
+        gap_packet(&mut b, 1, 320); b.pop_modem_frame(160).unwrap();
+        gap_packet(&mut b, 3, 160);
+        assert_eq!(b.pop_modem_frame(160).unwrap(), vec![1;160]);
+        assert_eq!(b.gap_wait_total, 0);
+        assert!(b.pop_modem_frame(160).is_none());
+    }
+    #[test]
+    fn modem_gap_wraparound() {
+        let mut b = JitterBuffer::new(12);
+        gap_packet(&mut b, 65535, 160); b.pop_modem_frame(160).unwrap();
+        gap_packet(&mut b, 1, 160); assert!(b.pop_modem_frame(160).is_none());
+        gap_packet(&mut b, 0, 160); assert_eq!(b.pop_modem_frame(160).unwrap(), vec![0;160]);
+        assert_eq!(b.skipped_sequences, 0);
+    }
+    #[test]
+    fn modem_gap_reset_keeps_budget() {
+        let mut b = JitterBuffer::new(12);
+        gap_packet(&mut b, 1, 160); b.pop_modem_frame(160).unwrap();
+        gap_packet(&mut b, 3, 160); assert!(b.pop_modem_frame(160).is_none());
+        b.reset_stream(); assert_eq!(b.gap_wait_total, 1); assert_eq!(b.gap_wait, 0);
+    }
+
 
     #[test]
     fn one_block_reserve_covers_a_late_tick_without_rebuffering() {
