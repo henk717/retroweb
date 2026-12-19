@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Independent emulator probe, NOT a RetroWeb integration test.
 
-Usage: python3 tests/dos_emulator_probe.py /path/to/fadors_emu /path/to/pit417.zip
+Usage: python3 tests/dos_emulator_probe.py /path/to/door_emulator /path/to/pit417.zip
 Requires the unmodified The Pit 4.17 archive supplied by the operator. Its files
 remain in a temporary directory; no game software is included in the release.
 """

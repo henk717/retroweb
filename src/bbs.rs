@@ -128,7 +128,7 @@ pub(crate) fn seed_bbs_files(root: &Path) -> io::Result<()> {
     }
     seed_once(&board.join("bulletins.txt"), "WELCOME TO THE RETROWEB EXCHANGE\n\nBe excellent to your fellow callers. Messages and caller names are public.\n\nVisit the File Vault for XMODEM downloads and the Arcade for door games.\nSysops: edit data/bbs/bulletins.txt to change this bulletin.\n")?;
     seed_once(&vault.join("WELCOME.TXT"), "Welcome to the RetroWeb BBS!\r\n\r\nThis is a sample file from the File Vault. The sysop can place more\r\nfiles in data/bbs/files/. Downloads use XMODEM checksum or CRC.\r\n")?;
-    #[cfg(any(feature = "embedded-doors", feature = "dosemu-doors"))]
+    #[cfg(feature = "dosemu-doors")]
     {
         // Seed once, including upgrades. Never overwrite an operator's files,
         // nor remove an earlier arcade/diagnostic installation or its saves.
@@ -563,7 +563,7 @@ fn play_welcome_music(s: &mut Session<'_>, display: Display) -> io::Result<()> {
 pub(crate) fn run(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
                   data_dir: &Path, stop: &AtomicBool) -> anyhow::Result<()> {
     // `baud` is consumed by the DOS door menu, which only exists in door builds.
-    #[cfg(not(any(feature = "embedded-doors", feature = "dosemu-doors",
+    #[cfg(not(any(feature = "dosemu-doors",
                   feature = "experimental-doors")))]
     let _ = baud;
     let config = settings(data_dir)?;
@@ -657,9 +657,9 @@ pub(crate) fn run(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
             Some('P') => {if !compose_message(&mut s,display,&msg_path,&handle)? {break;}}
             Some('D') => {
                 s.output("\r\n--- DOOR GAMES -----------------------------------------\r\n")?;
-                #[cfg(any(feature = "embedded-doors", feature = "dosemu-doors"))]
+                #[cfg(feature = "dosemu-doors")]
                 if !door::menu(&mut s, data_dir, &handle, baud, display == Display::Rip)? { break; }
-                #[cfg(all(feature = "experimental-doors", not(any(feature = "embedded-doors", feature = "dosemu-doors"))))]
+                #[cfg(all(feature = "experimental-doors", not(feature = "dosemu-doors")))]
                 if std::env::var_os("RETROWEB_EXPERIMENTAL_DOOR_EMULATOR").is_some() {
                     if !door::menu(&mut s, data_dir, &handle, baud, display == Display::Rip)? { break; }
                 } else {

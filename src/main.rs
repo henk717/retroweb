@@ -21,8 +21,6 @@ mod aim_server;
 mod aim_sync;
 mod ape_net;
 mod bbs;
-#[cfg(feature = "embedded-doors")]
-mod bbs_dos_child;
 mod browservice;
 mod browservice_ppp_delta;
 mod bots;
@@ -191,8 +189,6 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
-    #[cfg(feature = "embedded-doors")]
-    if let Some(code) = bbs_dos_child::maybe_run()? { std::process::exit(code); }
     server_main()
 }
 

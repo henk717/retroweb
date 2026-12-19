@@ -18,8 +18,6 @@ ssl40 = []
 ape = []
 # Development-only: launches an operator-provided emulator; not the portable release backend.
 experimental-doors = []
-# Bundle Fador headless DOS engine into the portable APE.
-embedded-doors = ["experimental-doors"]
 # Separate DOSEMU2 APE child; no DOSEMU2 code is linked into RetroWeb.
 dosemu-doors = ["experimental-doors"]
 

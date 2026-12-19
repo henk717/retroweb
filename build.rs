@@ -136,8 +136,7 @@ fn run(cmd: &mut Command, what: &str) {
     if !status.success() { panic!("{what} failed with {status}"); }
 }
 fn main() {
-    if env::var_os("CARGO_FEATURE_DOSEMU_DOORS").is_some()
-        || env::var_os("CARGO_FEATURE_EMBEDDED_DOORS").is_some() { ensure_arcade_asset(); }
+    if env::var_os("CARGO_FEATURE_DOSEMU_DOORS").is_some() { ensure_arcade_asset(); }
     bundle_modem_dsp();
     if env::var_os("CARGO_FEATURE_DOSEMU_DOORS").is_some() { bundle_dosemu(); }
     // Preserve feature unification with the modern vendored OpenSSL build.
@@ -145,28 +144,6 @@ fn main() {
     println!("cargo:rerun-if-changed=vendor/ssl40/openssl-1.0.2u.tar.gz");
     println!("cargo:rerun-if-changed=vendor/ssl40/build.sh");
     println!("cargo:rerun-if-changed=vendor/ssl40/shim.c");
-    if env::var_os("CARGO_FEATURE_EMBEDDED_DOORS").is_some() {
-        if env::var_os("CARGO_FEATURE_APE").is_none() {
-            panic!("embedded-doors currently requires the APE build; use build-ape.sh");
-        }
-        let target = env::var("TARGET").unwrap();
-        let arch = target.split('-').next().unwrap();
-        let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-        let fador_root = env::var_os("RETROWEB_FADOR_BUILD_DIR").map(PathBuf::from)
-            .unwrap_or_else(|| manifest.join("target/fador-ape"));
-        let fador = fador_root.join(arch);
-        if !fador.join("libretroweb_fador.a").exists() {
-            panic!("missing Fador archive {}; run tools/build-fador-ape.sh first", fador.display());
-        }
-        let sdk = env::var("RUST_APE_HOME").unwrap_or_else(|_| format!("{}/.cache/rust-ape", env::var("HOME").unwrap()));
-        let cxx = PathBuf::from(sdk).join("vendor/cosmocc").join(format!("{arch}-linux-cosmo/lib"));
-        println!("cargo:rerun-if-changed=third_party/fador");
-        println!("cargo:rerun-if-env-changed=RETROWEB_FADOR_BUILD_DIR");
-        println!("cargo:rustc-link-search=native={}", fador.display());
-        println!("cargo:rustc-link-search=native={}", cxx.display());
-        println!("cargo:rustc-link-lib=static=retroweb_fador");
-        println!("cargo:rustc-link-lib=static=cxx");
-    }
     if env::var_os("CARGO_FEATURE_SSL40").is_none() { return; }
     let out=PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let target=env::var("TARGET").unwrap();

@@ -239,9 +239,7 @@ pub(super) fn menu(s: &mut Session<'_>, data: &Path, handle: &str, baud: u32, ri
     let emulator = (|| -> anyhow::Result<std::ffi::OsString> {
         #[cfg(feature = "dosemu-doors")]
         { return dosemu_runtime::executable(data); }
-        #[cfg(all(feature = "embedded-doors", not(feature = "dosemu-doors")))]
-        { return Ok(crate::ape_net::current_program_path().ok_or_else(|| anyhow::anyhow!("cannot resolve RetroWeb executable"))?.into_os_string()); }
-        #[cfg(not(any(feature = "embedded-doors", feature = "dosemu-doors")))]
+        #[cfg(not(feature = "dosemu-doors"))]
         { return Ok(std::env::var_os("RETROWEB_EXPERIMENTAL_DOOR_EMULATOR").ok_or_else(|| anyhow::anyhow!("emulator not configured"))?); }
     })();
     match emulator.and_then(|emulator| run(s, data, path, door, handle, baud, emulator)) {
@@ -282,7 +280,7 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
-    #[cfg(any(feature = "embedded-doors", feature = "dosemu-doors"))]
+    #[cfg(feature = "dosemu-doors")]
     let guard_listener = {
         let guard = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
         guard.set_nonblocking(true)?;
@@ -350,8 +348,6 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
     #[cfg(not(feature = "dosemu-doors"))]
     {
         command.current_dir(&stage);
-        #[cfg(feature = "embedded-doors")]
-        command.arg("--internal-dos-door").arg(guard_listener.local_addr()?.port().to_string());
         command.arg("--headless").arg(format!("--com1=tcp:127.0.0.1:{port}"))
             .arg(game_stage.join(&door.executable)).args(&door.arguments)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit());
@@ -361,7 +357,7 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
     // Preserve the staged game and emulator logs if any unexpected error occurs.
     cleanup.keep = true;
     let start = Instant::now();
-    #[cfg(any(feature = "embedded-doors", feature = "dosemu-doors"))]
+    #[cfg(feature = "dosemu-doors")]
     let _parent_guard = loop {
         if s.stop.load(Ordering::Acquire) || s.timed_out() { return Ok(false); }
         if let Some(status) = child.0.try_wait()? { anyhow::bail!("emulator exited before parent guard connection ({status}); staged files: {}", stage.display()); }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Linux-only development probe; requires feature experimental-doors and Fador.
+"""Linux-only development probe; requires feature experimental-doors and a compatible external emulator.
 
-python3 tests/bbs_door_experimental_smoke.py /path/retroweb /path/fadors_emu /path/pit417.zip
+python3 tests/bbs_door_experimental_smoke.py /path/retroweb /path/door_emulator /path/pit417.zip
 Uses a temporary user-supplied game archive. This does not prove APE/Windows support.
 """
 import http.client, json, os, pathlib, pty, select, socket, subprocess, sys, tempfile, time, zipfile
