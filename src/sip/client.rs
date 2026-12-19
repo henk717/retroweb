@@ -200,6 +200,7 @@ impl SipClient {
 
     /// Place an outbound call and return it once it is confirmed. The attempt
     /// is aborted (a CANCEL goes to the peer) when `stop` becomes true.
+    #[cfg(test)]
     pub fn call(&mut self, target: &str, stop: &AtomicBool) -> io::Result<OutboundCall> {
         self.call_with_progress(target, stop, None)
     }

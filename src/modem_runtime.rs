@@ -538,6 +538,7 @@ pub(crate) fn run_ppp_profile(
 ///
 /// The serial modem and the SIP modem share this one function, so both
 /// offer the same proxies, the same link shaping and the same IPv4 bridge.
+#[cfg(test)]
 pub(crate) fn run_ppp_service(
     port: &mut dyn ModemPort,
     baud_rate: u32,
