@@ -160,6 +160,9 @@ pub struct RtpEndpoint {
     socket: UdpSocket,
     arrival: ArrivalStats,
     receive_source: Option<SocketAddr>,
+    nat_peer: Option<Ipv4Addr>,
+    nat_destination: Option<SocketAddrV4>,
+    nat_candidate: Option<(SocketAddrV4, u32, u16, u8)>,
     source_last_seen: Option<Instant>,
     source_wait_started: Option<Instant>,
     source_rejected: u64,
@@ -249,6 +252,9 @@ impl RtpEndpoint {
             socket,
             arrival: ArrivalStats::default(),
             receive_source: None,
+            nat_peer: None,
+            nat_destination: None,
+            nat_candidate: None,
             source_last_seen: None,
             source_wait_started: None,
             source_rejected: 0,
@@ -277,14 +283,47 @@ impl RtpEndpoint {
     /// Set the remote media address learned from the peer's SDP.
     pub fn set_remote(&mut self, address: SocketAddrV4) {
         self.remote_address = Some(address);
+        self.nat_destination = None;
+        self.nat_candidate = None;
         self.receive_source = None;
         self.source_last_seen = None;
         self.source_wait_started = None;
     }
 
+    /// Enable controlled symmetric RTP for a known signalling peer.
+    pub fn enable_nat_traversal(&mut self, peer: Ipv4Addr) {
+        self.nat_peer = Some(peer);
+        self.nat_destination = None;
+        self.nat_candidate = None;
+    }
+
+    /// Keep SDP intact and latch only a coherent, eligible RTP stream.
+    fn observe_nat_source(&mut self, addr: SocketAddr, packet: &RtpPacket) {
+        let (Some(peer), Some(remote), SocketAddr::V4(source)) =
+            (self.nat_peer, self.remote_address, addr) else { return; };
+        if self.nat_destination.is_some() || packet.ssrc == self.ssrc ||
+            self.receive_payload != Some(packet.payload_type) ||
+            (*source.ip() != peer && source.ip() != remote.ip()) {
+            return;
+        }
+        let count = match self.nat_candidate {
+            Some((previous, ssrc, seq, count)) if previous == source &&
+                ssrc == packet.ssrc && seq.wrapping_add(1) == packet.sequence => count + 1,
+            _ => 1,
+        };
+        self.nat_candidate = Some((source, packet.ssrc, packet.sequence, count));
+        if count >= 3 {
+            self.nat_destination = Some(source);
+            self.nat_candidate = None;
+            if source != remote {
+                tracing::info!("NAT traversal latched the validated RTP source");
+            }
+        }
+    }
+
     /// Send one G.711 frame to the peer.
     pub fn send_samples(&mut self, payload_type: u8, samples: &[u8], marker: bool) -> io::Result<()> {
-        let Some(remote) = self.remote_address else {
+        let Some(remote) = self.nat_destination.or(self.remote_address) else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "no RTP peer address",
@@ -344,7 +383,20 @@ impl RtpEndpoint {
                     if packet.payload.is_empty() || self.receive_payload.is_some_and(|pt| pt != packet.payload_type) {
                         continue;
                     }
+                    if let Some(peer) = self.nat_peer {
+                        let eligible = match addr {
+                            SocketAddr::V4(source) => *source.ip() == peer ||
+                                self.remote_address.is_some_and(|remote| remote.ip() == source.ip()),
+                            _ => false,
+                        };
+                        if !eligible || packet.ssrc == self.ssrc ||
+                            self.nat_destination.is_some_and(|latched| SocketAddr::V4(latched) != addr) {
+                            self.source_rejected += 1;
+                            continue;
+                        }
+                    }
                     if self.accept_source(addr, Instant::now()) {
+                        self.observe_nat_source(addr, &packet);
                         return Ok(Some(packet));
                     }
                 }
@@ -464,12 +516,9 @@ fn bind_in_range(
             }
         }
     }
-    // Fall back to an ephemeral port so a busy range does not block the call.
-    // It is deliberately not claimed: the operating system picks it free.
+    // Never advertise a port outside the configured RTP range: NAT and
+    // firewall rules may only permit traffic within that range.
     if let Some(err) = last_error {
-        if let Ok(socket) = UdpSocket::bind(SocketAddrV4::new(bind_ip, 0)) {
-            return Ok((socket, None));
-        }
         return Err(err);
     }
     Err(io::Error::new(
@@ -547,6 +596,101 @@ mod tests {
         }
         assert_eq!(foreign, 0, "competing audio reached the modem");
         assert_eq!(good, 100, "negotiated audio was lost");
+    }
+
+    #[test]
+    fn nat_traversal_returns_audio_to_the_actual_udp_source() {
+        let caller = UdpSocket::bind("127.0.0.1:0").unwrap();
+        caller.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let config = RtpEndpointConfig {
+            port_range_start: 46200,
+            port_range_end: 46250,
+            ..Default::default()
+        };
+        let mut endpoint = RtpEndpoint::bind(&config).unwrap();
+        let advertised = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 3), 4008);
+        endpoint.set_remote(advertised);
+        endpoint.enable_nat_traversal(Ipv4Addr::LOCALHOST);
+        endpoint.set_receive_payload(8);
+        endpoint.start_playout();
+        endpoint.source_wait_started = Some(Instant::now() - Duration::from_millis(250));
+        let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, endpoint.port());
+        for seq in 0..3u16 {
+            caller.send_to(&build_g711(8, seq, seq as u32 * 160, 42, false, &[0xd5;160]), target).unwrap();
+            assert!(endpoint.recv().unwrap().is_some());
+            if seq < 2 { assert!(endpoint.nat_destination.is_none()); }
+        }
+        assert_eq!(endpoint.nat_destination.map(SocketAddr::V4), Some(caller.local_addr().unwrap()));
+        assert_eq!(endpoint.remote_address, Some(advertised));
+        endpoint.send_samples(8, &[0x55;160], false).unwrap();
+        let mut buffer = [0u8;2048];
+        let (len, source) = caller.recv_from(&mut buffer).unwrap();
+        assert_eq!(source.port(), endpoint.port());
+        let packet = RtpPacket::parse(&buffer[..len]).unwrap();
+        assert_eq!(packet.payload_type, 8);
+        assert_eq!(packet.payload, vec![0x55;160]);
+        endpoint.set_remote(advertised);
+        assert!(endpoint.nat_destination.is_none());
+    }
+
+    #[test]
+    fn nat_traversal_rejects_unrelated_and_incoherent_sources() {
+        let config = RtpEndpointConfig {
+            port_range_start: 46300,
+            port_range_end: 46350,
+            ..Default::default()
+        };
+        let mut endpoint = RtpEndpoint::bind(&config).unwrap();
+        endpoint.set_remote(SocketAddrV4::new(Ipv4Addr::new(10,0,0,3),4008));
+        endpoint.enable_nat_traversal(Ipv4Addr::LOCALHOST);
+        endpoint.set_receive_payload(8);
+        let legitimate = SocketAddr::from(([127,0,0,1],24000));
+        let unrelated = SocketAddr::from(([192,0,2,99],24000));
+        let alternate = SocketAddr::from(([127,0,0,1],24001));
+        let packet = |pt, seq, ssrc| RtpPacket::parse(&build_g711(pt,seq,seq as u32 * 160,ssrc,false,&[0xd5;160])).unwrap();
+        for seq in 0..3 { endpoint.observe_nat_source(unrelated, &packet(8,seq,42)); }
+        assert!(endpoint.nat_destination.is_none());
+        for seq in 0..3 { endpoint.observe_nat_source(legitimate, &packet(0,seq,42)); }
+        assert!(endpoint.nat_destination.is_none());
+        for seq in 0..3 { endpoint.observe_nat_source(legitimate, &packet(8,seq,endpoint.ssrc)); }
+        assert!(endpoint.nat_destination.is_none());
+        for seq in [1,3,5] { endpoint.observe_nat_source(legitimate, &packet(8,seq,42)); }
+        assert!(endpoint.nat_destination.is_none());
+        for seq in 10..13 { endpoint.observe_nat_source(legitimate, &packet(8,seq,42)); }
+        assert_eq!(endpoint.nat_destination.map(SocketAddr::V4), Some(legitimate));
+        for seq in 13..20 { endpoint.observe_nat_source(alternate, &packet(8,seq,42)); }
+        assert_eq!(endpoint.nat_destination.map(SocketAddr::V4), Some(legitimate));
+    }
+
+    #[test]
+    fn nat_traversal_disabled_preserves_sdp_routing() {
+        let config = RtpEndpointConfig {
+            port_range_start: 46400,
+            port_range_end: 46450,
+            ..Default::default()
+        };
+        let mut endpoint = RtpEndpoint::bind(&config).unwrap();
+        let advertised = SocketAddrV4::new(Ipv4Addr::LOCALHOST,4008);
+        endpoint.set_remote(advertised);
+        endpoint.set_receive_payload(8);
+        let source = SocketAddr::from(([127,0,0,1],24000));
+        for seq in 0..5u16 {
+            let packet = RtpPacket::parse(&build_g711(8,seq,seq as u32 * 160,42,false,&[0xd5;160])).unwrap();
+            endpoint.observe_nat_source(source,&packet);
+        }
+        assert!(endpoint.nat_destination.is_none());
+        assert_eq!(endpoint.remote_address,Some(advertised));
+    }
+
+    #[test]
+    fn occupied_rtp_range_does_not_escape_to_ephemeral_port() {
+        let occupied = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        assert!(bind_in_range(Ipv4Addr::LOCALHOST, port, port).is_err());
+        drop(occupied);
+        let (_socket, claimed) = bind_in_range(Ipv4Addr::LOCALHOST, port, port).unwrap();
+        assert_eq!(claimed, Some(port));
+        release_port(port);
     }
 
     #[test]

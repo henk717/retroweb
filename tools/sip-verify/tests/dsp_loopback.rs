@@ -12,12 +12,16 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use retroweb_sip_verify::modem_dsp::{modulations, DspEvent, ModemDsp, ModemDspConfig, ModemRole};
+use retroweb_sip_verify::modem_dsp::{modulations, DspEvent, ModemDsp, ModemDspConfig, ModemLineState, ModemRole};
 
 fn sidecar_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("RETROWEB_MODEM_DSP") {
         let path = PathBuf::from(path);
         return if path.is_file() { Some(path) } else { None };
+    }
+    let candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../third_party/modem-dsp-runtime/retroweb-modem-dsp.com");
+    if candidate.is_file() {
+        return Some(candidate);
     }
     let candidate = PathBuf::from("../modem-dsp/retroweb-modem-dsp");
     if candidate.is_file() {
@@ -86,11 +90,11 @@ impl Line {
             self.pending = b.tx_samples;
 
             // Send the test payload once the modems are in data mode.
-            if !sent_caller && !caller_text.is_empty() && self.caller.is_connected() {
+            if !sent_caller && !caller_text.is_empty() && self.caller.line_state() == ModemLineState::Connected {
                 let _ = self.caller.queue_data(caller_text);
                 sent_caller = true;
             }
-            if !sent_answerer && !answerer_text.is_empty() && self.answerer.is_connected() {
+            if !sent_answerer && !answerer_text.is_empty() && self.answerer.line_state() == ModemLineState::Connected {
                 let _ = self.answerer.queue_data(answerer_text);
                 sent_answerer = true;
             }
@@ -108,7 +112,7 @@ impl Line {
 
 fn spawn(role: ModemRole, mods: u32) -> ModemDsp {
     let path = sidecar_path().expect(
-        "the modem DSP sidecar is not built; run `make -C tools/modem-dsp` first",
+        "the modem DSP sidecar is not built; run `bash build-ape.sh --release` first",
     );
     let config = ModemDspConfig {
         program: path,
@@ -217,7 +221,7 @@ fn a_hung_up_modem_reports_the_hangup() {
     let answerer = spawn(ModemRole::Answer, modulations::V34 | modulations::V22);
     let mut line = Line::new(caller, answerer, 1);
     line.run(8000 * 20, &[], &[], &mut |_, _| {});
-    assert!(line.caller.is_connected(), "the modems never connected");
+    assert!(line.caller.line_state() == ModemLineState::Connected, "the modems never connected");
 
     // The modem hangs up the way its modulation allows, and the far end sees
     // the call end.

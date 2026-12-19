@@ -20,3 +20,34 @@ pub mod dial_plan;
 /// The modem DSP client, which only needs the standard library.
 #[path = "../../../src/modem_dsp.rs"]
 pub mod modem_dsp;
+
+/// Configuration subset required by the standalone dial-plan tests.
+pub mod config {
+    use serde::{Deserialize, Serialize};
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct SipTrunkSettings {
+        /// The provider to send the call through: `host` or `host:port`.
+        pub server: String,
+        /// The account user name at that provider.
+        pub username: String,
+        /// The account password, in plain text in the settings file.
+        pub password: String,
+        /// The domain of the account; derived from the server when empty.
+        pub realm: String,
+    }
+
+    impl SipTrunkSettings {
+        /// True when the entry names a provider to dial through.
+        pub fn is_set(&self) -> bool {
+            !self.server.trim().is_empty()
+        }
+    }
+}
+
+/// Native host detection for the non-APE verification harness.
+pub mod ape_net {
+    pub fn is_windows_host() -> bool {
+        cfg!(windows)
+    }
+}

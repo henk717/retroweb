@@ -711,6 +711,7 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
           <label>RTP ports from <input type="number" id="cfgSipRtpStart" min="1024" max="65535" style="width:82px;"> to <input type="number" id="cfgSipRtpEnd" min="1024" max="65535" style="width:82px;"></label>
           <label>Ring timeout (s): <input type="number" id="cfgSipRing" min="5" max="600" style="width:80px;"></label>
           <label><input type="checkbox" id="cfgSipTcp"> Accept SIP over TCP as well</label>
+          <label title="Learn the validated incoming RTP address and port for callers behind NAT or VPNs."><input type="checkbox" id="cfgSipNat" checked> NAT traversal (symmetric RTP)</label>
         </div>
         <div style="margin-top:8px;">
           <strong>Adapter accounts (digest authentication &mdash; an empty list accepts everyone):</strong>
@@ -1850,6 +1851,7 @@ function loadSipControls(st) {
   document.getElementById('cfgSipEnabled').checked = srv.enabled !== false;
   document.getElementById('cfgSipBind').value = srv.bind_address || '0.0.0.0:5060';
   document.getElementById('cfgSipAdvertise').value = srv.advertise_address || '';
+  document.getElementById('cfgSipNat').checked = srv.nat_traversal !== false;
   document.getElementById('cfgSipRealm').value = srv.realm || 'retroweb';
   document.getElementById('cfgSipRtpStart').value = srv.rtp_port_start || 10000;
   document.getElementById('cfgSipRtpEnd').value = srv.rtp_port_end || 10100;
@@ -2071,6 +2073,7 @@ async function saveGlobalSettings() {
   srv.enabled = document.getElementById('cfgSipEnabled').checked;
   srv.bind_address = document.getElementById('cfgSipBind').value.trim() || '0.0.0.0:5060';
   srv.advertise_address = document.getElementById('cfgSipAdvertise').value.trim();
+  srv.nat_traversal = document.getElementById('cfgSipNat').checked;
   srv.realm = document.getElementById('cfgSipRealm').value.trim() || 'retroweb';
   srv.rtp_port_start = parseInt(document.getElementById('cfgSipRtpStart').value || '10000', 10);
   srv.rtp_port_end = parseInt(document.getElementById('cfgSipRtpEnd').value || '10100', 10);

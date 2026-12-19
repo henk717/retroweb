@@ -1158,6 +1158,9 @@ pub struct SipServerSettings {
     /// The last RTP port of the media range.
     #[serde(default = "default_rtp_port_end")]
     pub rtp_port_end: u16,
+    /// Learn the caller's validated RTP source for NAT traversal.
+    #[serde(default = "default_sip_nat_traversal")]
+    pub nat_traversal: bool,
     /// Accept SIP over TCP as well as UDP.
     #[serde(default)]
     pub enable_tcp: bool,
@@ -1179,12 +1182,15 @@ impl Default for SipServerSettings {
             realm: default_sip_realm(),
             rtp_port_start: default_rtp_port_start(),
             rtp_port_end: default_rtp_port_end(),
+            nat_traversal: default_sip_nat_traversal(),
             enable_tcp: false,
             ring_timeout_seconds: default_ring_timeout(),
             accounts: Vec::new(),
         }
     }
 }
+
+fn default_sip_nat_traversal() -> bool { true }
 
 impl SipServerSettings {
 }

@@ -197,6 +197,8 @@ fn run_line(
             .parse()
             .map(|ip| std::net::SocketAddrV4::new(ip, 0))
             .unwrap_or_else(|_| std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0)),
+        // Preserve external provider media routing until separately verified.
+        nat_traversal: false,
         realm: domain.clone(),
         enable_tcp: false,
         accounts: Vec::new(),

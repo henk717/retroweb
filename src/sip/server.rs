@@ -59,6 +59,8 @@ pub struct SipServerConfig {
     pub rtp_port_end: u16,
     /// Address advertised in the SDP; the port is always the allocated one.
     pub advertise_address: SocketAddrV4,
+    /// Enable controlled symmetric RTP for inbound callers.
+    pub nat_traversal: bool,
     /// SIP realm used in the `Contact` header.
     pub realm: String,
     /// Enable the TCP signalling listener.
@@ -77,6 +79,7 @@ impl Default for SipServerConfig {
             rtp_port_start: 40000,
             rtp_port_end: 40999,
             advertise_address: SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
+            nat_traversal: true,
             realm: "retroweb".to_string(),
             enable_tcp: true,
             accounts: Vec::new(),
@@ -1125,8 +1128,13 @@ fn handle_invite(
             let remote = SocketAddrV4::new(address, port);
             tracing::info!(%remote, "the caller's RTP address from the SDP");
             media.set_remote(remote);
+            if context.config.nat_traversal {
+                media.enable_nat_traversal(*peer_v4.ip());
+            }
         }
     }
+
+    media.set_receive_payload(payload_type);
 
     let control = CallControl {
         hangup: Arc::new(AtomicBool::new(false)),

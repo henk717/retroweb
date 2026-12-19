@@ -305,6 +305,7 @@ pub(crate) fn server_config(settings: &SipServerSettings) -> Option<SipServerCon
         bind_address: bind,
         rtp_port_start: settings.rtp_port_start,
         rtp_port_end: settings.rtp_port_end,
+        nat_traversal: settings.nat_traversal,
         advertise_address: advertise,
         realm: settings.realm.clone(),
         enable_tcp: settings.enable_tcp,
