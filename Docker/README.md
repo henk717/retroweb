@@ -1,6 +1,6 @@
 # Running RetroWeb with Docker
 
-Place the release executable at `bin/retroweb.com` in the repository root. Ensure `data/config.toml` exists; for a fresh installation, copy `config.example.toml` there. Preserve existing configuration and data when upgrading.
+Place the release executable at `bin/retroweb.com` in the repository root. RetroWeb automatically generates its configuration on first startup inside the persistent `data/` directory. No manual configuration file creation is required. Preserve existing configuration and data when upgrading.
 
 Run one of the following commands from the repository root:
 
