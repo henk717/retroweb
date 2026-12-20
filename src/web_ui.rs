@@ -739,6 +739,10 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
             <label>Domain (empty = from server)<br><input id="sipLineRealm" type="text" maxlength="256" style="width:100%;"></label>
             <label title="The internal number whose service answers: 1 shaped Internet, 2 unshaped, 5 BBS, or any phone-book number."><br>Attached number<br><input id="sipLineNumber" type="text" maxlength="64" placeholder="2 or 5 or your own" style="width:100%;"></label>
             <label>Public IP (empty = auto)<br><input id="sipLineAdvertise" type="text" maxlength="64" style="width:100%;"></label>
+            <label title="REGISTER renews the provider registration; OPTIONS maintains the signalling path without renewing it.">Keep-alive method<br><select id="sipLineKeepaliveMethod" style="width:100%;"><option value="register" selected>REGISTER (recommended)</option><option value="options">OPTIONS</option><option value="disabled">Disabled</option></select></label>
+            <label>Keep-alive interval (seconds)<br><input id="sipLineKeepaliveSeconds" type="number" min="0" max="300" value="60" style="width:100%;"></label>
+            <label>Registration expiry (seconds)<br><input id="sipLineRegistrationSeconds" type="number" min="60" max="86400" value="300" style="width:100%;"></label>
+            <label>Registration refresh (seconds)<br><input id="sipLineRefreshSeconds" type="number" min="30" max="86400" value="280" style="width:100%;"></label>
             <label style="align-self:end;"><input type="checkbox" id="sipLineRegister" checked> REGISTER with the provider</label>
             <label style="align-self:end;"><input type="checkbox" id="sipLineEnabled" checked> Line enabled</label>
           </div>
@@ -1917,6 +1921,10 @@ function editSipLine(i) {
   document.getElementById('sipLineRealm').value = route.realm || '';
   document.getElementById('sipLineNumber').value = route.attached_number || '';
   document.getElementById('sipLineAdvertise').value = route.advertise_address || '';
+  document.getElementById('sipLineKeepaliveMethod').value = route.keepalive_method || 'register';
+  document.getElementById('sipLineKeepaliveSeconds').value = route.keepalive_seconds ?? 60;
+  document.getElementById('sipLineRegistrationSeconds').value = route.registration_seconds ?? 300;
+  document.getElementById('sipLineRefreshSeconds').value = route.refresh_seconds ?? 280;
   document.getElementById('sipLineRegister').checked = route.register !== false;
   document.getElementById('sipLineEnabled').checked = route.enabled !== false;
 }
@@ -1925,6 +1933,10 @@ function clearSipLineForm() {
   editingSipLine = null;
   document.getElementById('sipLineFormTitle').textContent = 'Add an external SIP line';
   for (const id of ['sipLineLabel', 'sipLineServer', 'sipLineUser', 'sipLinePass', 'sipLineRealm', 'sipLineNumber', 'sipLineAdvertise']) document.getElementById(id).value = '';
+  document.getElementById('sipLineKeepaliveMethod').value = 'register';
+  document.getElementById('sipLineKeepaliveSeconds').value = 60;
+  document.getElementById('sipLineRegistrationSeconds').value = 300;
+  document.getElementById('sipLineRefreshSeconds').value = 280;
   document.getElementById('sipLineRegister').checked = true;
   document.getElementById('sipLineEnabled').checked = true;
 }
@@ -1940,9 +1952,14 @@ function saveSipLine() {
     advertise_address: document.getElementById('sipLineAdvertise').value.trim(),
     register: document.getElementById('sipLineRegister').checked,
     enabled: document.getElementById('sipLineEnabled').checked,
-    registration_seconds: 300,
-    refresh_seconds: 280,
+    keepalive_method: document.getElementById('sipLineKeepaliveMethod').value,
+    keepalive_seconds: parseInt(document.getElementById('sipLineKeepaliveSeconds').value || '60', 10),
+    registration_seconds: parseInt(document.getElementById('sipLineRegistrationSeconds').value || '300', 10),
+    refresh_seconds: parseInt(document.getElementById('sipLineRefreshSeconds').value || '280', 10),
   };
+  if (!Number.isInteger(line.keepalive_seconds) || (line.keepalive_seconds !== 0 && (line.keepalive_seconds < 5 || line.keepalive_seconds > 300))) return showToast('Keep-alive interval must be zero or 5–300 seconds');
+  if (!Number.isInteger(line.registration_seconds) || line.registration_seconds < 60 || line.registration_seconds > 86400) return showToast('Registration expiry must be 60–86400 seconds');
+  if (!Number.isInteger(line.refresh_seconds) || line.refresh_seconds < 30 || line.refresh_seconds > line.registration_seconds) return showToast('Registration refresh must be between 30 seconds and the registration expiry');
   if (line.enabled && (!line.server || !line.username || !line.attached_number)) return showToast('An enabled line needs a provider server, an account user and an attached number');
   const lines = [...(appStatus?.settings?.sip_lines || [])];
   if (editingSipLine === null) lines.push(line); else lines[editingSipLine] = line;

@@ -1250,6 +1250,12 @@ pub struct SipLineSettings {
     /// How often the line registers again.
     #[serde(default = "default_registration_seconds")]
     pub refresh_seconds: u64,
+    /// Method used to maintain the external SIP signalling path.
+    #[serde(default)]
+    pub keepalive_method: SipKeepaliveMethod,
+    /// SIP keep-alive interval in seconds; zero disables it.
+    #[serde(default = "default_sip_keepalive_seconds")]
+    pub keepalive_seconds: u64,
     /// The public address advertised in `Contact` and SDP; discovered from
     /// the signalling socket when empty.
     #[serde(default)]
@@ -1271,6 +1277,8 @@ impl Default for SipLineSettings {
             register: true,
             registration_seconds: default_registration_seconds(),
             refresh_seconds: default_registration_seconds(),
+            keepalive_method: SipKeepaliveMethod::default(),
+            keepalive_seconds: default_sip_keepalive_seconds(),
             advertise_address: String::new(),
             attached_number: String::new(),
         }
@@ -1358,6 +1366,20 @@ fn default_ring_timeout() -> u64 {
 
 fn default_registration_seconds() -> u64 {
     300
+}
+
+/// Keep-alive strategy for an external SIP line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SipKeepaliveMethod {
+    #[default]
+    Register,
+    Options,
+    Disabled,
+}
+
+fn default_sip_keepalive_seconds() -> u64 {
+    60
 }
 
 fn default_tx_level() -> i32 {

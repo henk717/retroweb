@@ -1732,6 +1732,9 @@ pub fn apply_settings(settings: &mut RuntimeSettings) {
         line.refresh_seconds = line
             .refresh_seconds
             .clamp(30, line.registration_seconds);
+        if line.keepalive_seconds != 0 {
+            line.keepalive_seconds = line.keepalive_seconds.clamp(5, 300);
+        }
     }
     for account in &mut settings.sip_server.accounts {
         account.username = account.username.trim().chars().take(120).collect();

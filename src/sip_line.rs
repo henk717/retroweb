@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::config::{AppState, ModemDspSettings, RuntimeSettings, SipLineSettings};
+use crate::config::{AppState, ModemDspSettings, RuntimeSettings, SipKeepaliveMethod, SipLineSettings};
 use crate::modem_sip::SipModemHandler;
 use crate::sip::digest::{authorization_header, DigestChallenge, DigestCredentials};
 use crate::sip::message::SipMessage;
@@ -226,47 +226,62 @@ fn run_line(
     let call_id = format!("{}@{}", super_token(), advertise_host);
     let mut cseq: u32 = 0;
     let mut next_register = Instant::now();
+    let mut requested_expiry = line.registration_seconds.clamp(60, 86_400);
+    let mut registered_until: Option<Instant> = None;
+    let mut next_keepalive = Instant::now();
+    let keepalive = (line.keepalive_seconds != 0)
+        .then(|| Duration::from_secs(line.keepalive_seconds.clamp(5, 300)));
+
     while !stop.load(Ordering::Acquire) {
-        if line.register && Instant::now() >= next_register {
-            match register_once(
-                &server,
-                &rx,
-                provider,
-                &domain,
-                &line,
-                &call_id,
-                &mut cseq,
-                &advertise_host,
-                local_port,
-                line.registration_seconds.clamp(60, 86_400),
-                &stop,
-            ) {
-                RegisterOutcome::Registered => {
-                    tracing::info!(line = %label, "the SIP line is registered");
-                    set_line_status(&state, index, true, true, "registered".to_string());
-                    let refresh = line
-                        .refresh_seconds
-                        .min(line.registration_seconds.saturating_sub(15).max(30));
-                    next_register = Instant::now() + Duration::from_secs(refresh);
+        let now = Instant::now();
+        if registered_until.is_some_and(|deadline| now >= deadline) {
+            registered_until = None;
+            tracing::warn!(line = %label, "SIP registration expired");
+            set_line_status(&state, index, true, false, "registration expired".to_string());
+        }
+        if line.register && now >= next_register {
+            let started = Instant::now();
+            let outcome = register_once(
+                &server, &rx, provider, &domain, &line, &call_id,
+                &mut cseq, &advertise_host, local_port, requested_expiry, &stop,
+            );
+            let now = Instant::now();
+            if stop.load(Ordering::Acquire) { break; }
+            let failure = match outcome {
+                RegisterOutcome::Registered(expires) if expires > 0 => {
+                    let deadline = started + Duration::from_secs(expires);
+                    registered_until = (deadline > now).then_some(deadline);
+                    let refresh = registration_refresh(&line, expires);
+                    next_register = (started + Duration::from_secs(refresh)).max(now);
+                    next_keepalive = now + keepalive.unwrap_or(Duration::from_secs(60));
+                    tracing::debug!(line = %label, expires, refresh, "SIP registration renewed");
+                    set_line_status(&state, index, true, registered_until.is_some(),
+                        if registered_until.is_some() { "registered".to_string() } else { "registration expired".to_string() });
+                    None
                 }
-                RegisterOutcome::Rejected { status, reason } => {
-                    tracing::warn!(line = %label, status, %reason, "the SIP line registration was rejected");
-                    set_line_status(
-                        &state,
-                        index,
-                        true,
-                        false,
-                        format!("registration rejected: {status} {reason}"),
-                    );
-                    next_register = Instant::now() + REGISTER_RETRY;
+                RegisterOutcome::Registered(_) => {
+                    registered_until = None;
+                    Some("provider returned zero registration expiry".to_string())
                 }
-                RegisterOutcome::Failed(detail) => {
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    tracing::warn!(line = %label, %detail, "the SIP line registration failed");
-                    set_line_status(&state, index, true, false, detail);
-                    next_register = Instant::now() + REGISTER_RETRY;
+                RegisterOutcome::IntervalTooBrief(minimum) if minimum > requested_expiry && minimum <= 86_400 => {
+                    requested_expiry = minimum;
+                    tracing::info!(line = %label, minimum, "provider requires longer registration expiry");
+                    next_register = now;
+                    continue;
+                }
+                RegisterOutcome::IntervalTooBrief(minimum) => Some(format!("unsupported Min-Expires: {minimum}")),
+                RegisterOutcome::Rejected { status, reason } => Some(format!("registration rejected: {status} {reason}")),
+                RegisterOutcome::Failed(detail) => Some(detail),
+            };
+            if let Some(detail) = failure {
+                registered_until = registered_until.filter(|deadline| *deadline > now);
+                let valid = registered_until.is_some();
+                tracing::warn!(line = %label, %detail, valid, "SIP registration refresh failed");
+                set_line_status(&state, index, true, valid,
+                    if valid { format!("registered (retrying: {detail})") } else { detail });
+                next_register = now + REGISTER_RETRY;
+                if let Some(deadline) = registered_until {
+                    next_register = next_register.min(deadline);
                 }
             }
             continue;
@@ -274,11 +289,22 @@ fn run_line(
         if !line.register {
             set_line_status(&state, index, true, false, "listening (no registration)".to_string());
         }
-        // Sleep in short steps so the stop flag is honoured quickly.
+        if line.register && registered_until.is_some()
+            && line.keepalive_method == SipKeepaliveMethod::Options
+            && now >= next_keepalive
+        {
+            if let Some(interval) = keepalive {
+                let message = keepalive_message(&domain, &line, &advertise_host, local_port);
+                if let Err(err) = server.send_to(provider, &message) {
+                    tracing::warn!(line = %label, %err, "SIP OPTIONS keep-alive send failed");
+                } else {
+                    tracing::trace!(line = %label, %provider, "SIP OPTIONS keep-alive sent");
+                }
+                next_keepalive = now + interval;
+            }
+        }
         crate::modem_runtime::modem_pause(Duration::from_millis(250));
-        // Drain stale responses so a late answer cannot confuse the next
-        // exchange.
-        while rx.try_recv().is_ok() {}
+        drain(&rx);
     }
 
     // Unregister on the way out, so the provider stops routing calls here.
@@ -297,7 +323,8 @@ fn run_line(
 
 /// The outcome of one registration exchange.
 enum RegisterOutcome {
-    Registered,
+    Registered(u64),
+    IntervalTooBrief(u64),
     Rejected { status: u16, reason: String },
     Failed(String),
 }
@@ -346,7 +373,8 @@ fn register_once(
         ));
     }
     match status {
-        200 => RegisterOutcome::Registered,
+        200 => registration_success(&response, &request, expires),
+        423 => interval_too_brief(&response),
         401 | 407 => {
             let header = response
                 .header("www-authenticate")
@@ -380,7 +408,8 @@ fn register_once(
             }
             retry.set_header(if status == 407 { "Proxy-Authorization" } else { "Authorization" }, &auth);
             match exchange(&retry, *cseq) {
-                Some(response) if response.status == Some(200) => RegisterOutcome::Registered,
+                Some(response) if response.status == Some(200) => registration_success(&response, &retry, expires),
+                Some(response) if response.status == Some(423) => interval_too_brief(&response),
                 Some(response) => {
                     let status = response.status.unwrap_or(0);
                     if (100..=199).contains(&status) {
@@ -446,6 +475,63 @@ fn register_message(
     message
 }
 
+/// Schedule refresh before the negotiated binding expires.
+fn registration_refresh(line: &SipLineSettings, expires: u64) -> u64 {
+    let safe = expires.saturating_sub((expires / 5).max(1)).max(1);
+    let mut refresh = line.refresh_seconds.max(1).min(safe);
+    if line.keepalive_method == SipKeepaliveMethod::Register && line.keepalive_seconds != 0 {
+        refresh = refresh.min(line.keepalive_seconds.clamp(5, 300));
+    }
+    refresh
+}
+
+fn interval_too_brief(response: &SipMessage) -> RegisterOutcome {
+    match response.header("Min-Expires").and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(minimum) => RegisterOutcome::IntervalTooBrief(minimum),
+        None => RegisterOutcome::Failed("423 without a valid Min-Expires header".to_string()),
+    }
+}
+
+fn registration_success(response: &SipMessage, request: &SipMessage, requested: u64) -> RegisterOutcome {
+    if requested == 0 { return RegisterOutcome::Registered(0); }
+    let expected = request.header("Contact").unwrap_or_default();
+    let mut matched = false;
+    let contacts = response.headers_all("Contact");
+    for value in &contacts {
+        for contact in value.split(',').map(str::trim) {
+            if let Some(parameters) = contact.strip_prefix(expected) {
+                if !parameters.is_empty() && !parameters.trim_start().starts_with(';') { continue; }
+                matched = true;
+                for parameter in parameters.split(';') {
+                    if let Some((name, value)) = parameter.split_once('=') {
+                        if name.trim().eq_ignore_ascii_case("expires") {
+                            if let Ok(seconds) = value.trim().parse::<u64>() {
+                                return RegisterOutcome::Registered(seconds.min(86_400));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !contacts.is_empty() && !matched {
+        return RegisterOutcome::Failed("provider response did not confirm our Contact binding".to_string());
+    }
+    RegisterOutcome::Registered(response.header("Expires")
+        .and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(requested).min(86_400))
+}
+
+fn keepalive_message(domain: &str, line: &SipLineSettings, host: &str, port: u16) -> SipMessage {
+    let mut message = register_message(&format!("sip:{domain}"), domain, line,
+        &format!("{}@{host}", super_token()), 1, host, port, 0);
+    message.method = Some("OPTIONS".to_string());
+    message.set_header("CSeq", "1 OPTIONS");
+    message.set_header("To", &format!("<sip:{domain}>"));
+    message.headers.retain(|(name, _)| !name.eq_ignore_ascii_case("Expires"));
+    message.set_header("Content-Length", "0");
+    message
+}
+
 /// Wait for the final response to one request, identified by Call-ID and
 /// CSeq. Provisional (1xx) answers such as `100 Trying` are informational
 /// — the provider is still working — so they are remembered but the wait
@@ -487,7 +573,8 @@ fn await_response(
                     .header("CSeq")
                     .and_then(|value| value.split_whitespace().next())
                     .and_then(|value| value.parse::<u32>().ok())
-                    == Some(cseq);
+                    == Some(cseq)
+                    && message.header("CSeq").and_then(|v| v.split_whitespace().nth(1)) == Some("REGISTER");
                 if message.is_response() && id_matches && cseq_matches {
                     match message.status.unwrap_or(0) {
                         100..=199 => {
@@ -609,6 +696,70 @@ mod tests {
             realm: realm.to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn register_keepalive_is_the_default() {
+        let settings = SipLineSettings::default();
+        assert_eq!(settings.keepalive_method, SipKeepaliveMethod::Register);
+        assert_eq!(settings.keepalive_seconds, 60);
+        assert_eq!(registration_refresh(&settings, 300), 60);
+    }
+
+    #[test]
+    fn refresh_respects_negotiated_expiry_and_keepalive_method() {
+        let mut settings = SipLineSettings::default();
+        settings.refresh_seconds = 280;
+        assert_eq!(registration_refresh(&settings, 30), 24);
+        assert_eq!(registration_refresh(&settings, 300), 60);
+        settings.keepalive_method = SipKeepaliveMethod::Options;
+        assert_eq!(registration_refresh(&settings, 300), 240);
+        settings.keepalive_method = SipKeepaliveMethod::Disabled;
+        assert_eq!(registration_refresh(&settings, 300), 240);
+        settings.keepalive_method = SipKeepaliveMethod::Register;
+        settings.keepalive_seconds = 0;
+        assert_eq!(registration_refresh(&settings, 300), 240);
+        assert_eq!(registration_refresh(&settings, 5), 4);
+    }
+
+    #[test]
+    fn registration_uses_our_contact_expiry() {
+        let settings = line("sipgate.de", "");
+        let request = register_message("sip:sipgate.de", "sipgate.de", &settings,
+            "test", 1, "192.0.2.1", 41234, 300);
+        let mut response = SipMessage::response(200, "OK");
+        response.set_header("Expires", "300");
+        response.set_header("Contact", "<sip:other@192.0.2.2:5060>;expires=600");
+        response.add_header("Contact", &format!("{};expires=120", request.header("Contact").unwrap()));
+        assert!(matches!(registration_success(&response, &request, 300), RegisterOutcome::Registered(120)));
+        response.headers.retain(|(name, _)| !name.eq_ignore_ascii_case("Contact"));
+        assert!(matches!(registration_success(&response, &request, 300), RegisterOutcome::Registered(300)));
+        response.set_header("Contact", "<sip:other@192.0.2.2:5060>;expires=600");
+        assert!(matches!(registration_success(&response, &request, 300), RegisterOutcome::Failed(_)));
+    }
+
+    #[test]
+    fn registration_handles_minimum_expiry() {
+        let mut response = SipMessage::response(423, "Interval Too Brief");
+        response.set_header("Min-Expires", "600");
+        assert!(matches!(interval_too_brief(&response), RegisterOutcome::IntervalTooBrief(600)));
+        response.set_header("Min-Expires", "invalid");
+        assert!(matches!(interval_too_brief(&response), RegisterOutcome::Failed(_)));
+    }
+
+    #[test]
+    fn options_keepalive_is_an_independent_transaction() {
+        let settings = line("sipgate.de", "");
+        let first = keepalive_message("sipgate.de", &settings, "192.0.2.1", 41234);
+        let second = keepalive_message("sipgate.de", &settings, "192.0.2.1", 41234);
+        assert_eq!(first.method.as_deref(), Some("OPTIONS"));
+        assert_eq!(first.uri.as_deref(), Some("sip:sipgate.de"));
+        assert_eq!(first.header("CSeq"), Some("1 OPTIONS"));
+        assert_eq!(first.header("Content-Length"), Some("0"));
+        assert!(first.header("Expires").is_none());
+        assert!(first.header("Via").unwrap().ends_with(";rport"));
+        assert_ne!(first.header("Call-ID"), second.header("Call-ID"));
+        assert_ne!(first.header("Via"), second.header("Via"));
     }
 
     #[test]
