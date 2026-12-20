@@ -529,9 +529,14 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
     // Preserve the staged game and emulator logs if any unexpected error occurs.
     cleanup.keep = true;
     let start = Instant::now();
+    // Before COM1 opens, the guest has no session to recover. KillChild
+    // drops before CleanDir, so Windows has released its open files.
     #[cfg(feature = "dosemu-doors")]
     let _parent_guard = loop {
-        if s.stop.load(Ordering::Acquire) || s.port.disconnected() || s.timed_out() { return Ok(false); }
+        if s.stop.load(Ordering::Acquire) || s.port.disconnected() || s.timed_out() {
+            cleanup.keep = false;
+            return Ok(false);
+        }
         if let Some(status) = child.0.try_wait()? { anyhow::bail!("emulator exited before parent guard connection ({status}); staged files: {}", stage.display()); }
         match guard_listener.accept() {
             Ok((stream, _)) => break stream,
@@ -544,7 +549,10 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
     };
     tracing::info!(runtime = %stage.display(), "DOS door parent guard connected");
     let (mut socket, _) = loop {
-        if s.stop.load(Ordering::Acquire) || s.port.disconnected() || s.timed_out() { return Ok(false); }
+        if s.stop.load(Ordering::Acquire) || s.port.disconnected() || s.timed_out() {
+            cleanup.keep = false;
+            return Ok(false);
+        }
         if let Some(status) = child.0.try_wait()? { anyhow::bail!("emulator exited before serial connection ({status}); staged files: {}", stage.display()); }
         match listener.accept() {
             Ok(v) => break v,
@@ -574,6 +582,7 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
     });
     let mut exited = false;
     let mut io_error = None;
+    let mut caller_left = false;
     let mut output_closed_at: Option<Instant> = None;
     let mut output_stalled_exit = false;
     loop {
@@ -597,7 +606,18 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
                 // Prototype pacing protects the emulator's small UART FIFO from pasted bursts.
                 std::thread::park_timeout(Duration::from_millis(12));
             }
-            Ok(None) => break,
+            Ok(None) => {
+                caller_left = s.port.disconnected() || s.stop.load(Ordering::Acquire) || s.timed_out();
+                break;
+            }
+            // Only classify errors from the caller here. A broken write
+            // to the emulator socket above is still a door failure.
+            Err(e) if s.port.disconnected() || matches!(e.kind(),
+                io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset |
+                io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof) => {
+                caller_left = true;
+                break;
+            }
             Err(e) => { io_error = Some(e); break; }
         }
     }
@@ -611,7 +631,7 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
     }
     if !output.is_finished() { let _ = socket.shutdown(std::net::Shutdown::Both); }
     drop(socket);
-    match output.join() { Ok(Ok(())) => {}, Ok(Err(e)) => tracing::warn!(%e, "door output failed"), Err(_) => tracing::warn!("door output thread panicked") }
+    match output.join() { Ok(Ok(())) => {}, Ok(Err(_)) if caller_left => {}, Ok(Err(e)) => tracing::warn!(%e, "door output failed"), Err(_) => tracing::warn!("door output thread panicked") }
     // Persist game-owned files; generated batch, completion marker, drop files
     // and manifest never overwrite originals. Keep generated files in a retained
     // failure directory so the operator can inspect what happened.
@@ -627,6 +647,12 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
     if !door.multi_user { copy_tree_inner(&game_stage, &src, &mut (256 * 1024 * 1024), true)?; }
     #[cfg(not(feature = "dosemu-doors"))]
     if !door.multi_user { copy_tree(&game_stage, &src, &mut (256 * 1024 * 1024))?; }
+    if caller_left {
+        // Copy-back above must succeed before discarding a legacy stage.
+        tracing::info!(node, "DOS door ended with caller session");
+        cleanup.keep = false;
+        return Ok(false);
+    }
     if let Some(err) = io_error { anyhow::bail!("door serial input failed: {err}; staged files: {}", stage.display()); }
     if output_stalled_exit { anyhow::bail!("door COM1 disconnected but emulator did not exit; staged files: {}", stage.display()); }
     if exited && !status.success() {

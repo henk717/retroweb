@@ -152,13 +152,20 @@ pub fn spawn_modem_service(
         .spawn(move || {
             let mut active: Option<RunningModem> = None;
             let mut previous_key: Option<ModemSettingsKey> = None;
+            let mut retry_at = Instant::now();
             // Updating this switch does not tear down an active modem connection.
             let sound_enabled = Arc::new(AtomicBool::new(true));
             loop {
                 if let Ok(settings) = state.settings.try_read() {
                     sound_enabled.store(settings.modem_dial_sound_enabled, Ordering::Release);
                     let key = ModemSettingsKey::from(&*settings);
-                    if previous_key.as_ref() != Some(&key) {
+                    // A transient open/read failure used to leave the modem
+                    // permanently offline until a settings change or restart.
+                    let retry = key.enabled && !key.port.is_empty()
+                        && active.as_ref().is_none_or(|worker| worker.join.is_finished())
+                        && Instant::now() >= retry_at;
+                    if previous_key.as_ref() != Some(&key) || retry {
+                        retry_at = Instant::now() + Duration::from_secs(3);
                         if let Some(worker) = active.take() {
                             worker.stop.store(true, Ordering::Release);
                             if worker.join.join().is_err() {
@@ -252,7 +259,10 @@ fn run_serial_modem(
     tracing::info!(device = %port_name, baud_rate, "virtual Hayes modem command port ready");
 
     let mut engine = HayesCommandEngine::default();
-    let mut input = [0u8; 512];
+    // A dial terminator synchronously hands the port to the online service.
+    // Leave subsequent bytes (e.g. RIP identification) in the driver queue.
+    // Only command mode reads one byte at a time. Online mode still batches.
+    let mut input = [0u8; 1];
     while !stop.load(Ordering::Acquire) {
         match port.read(&mut input) {
             Ok(0) => modem_pause(Duration::from_millis(5)),
@@ -279,7 +289,7 @@ fn run_serial_modem(
                     }
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::TimedOut => {}
+            Err(err) if matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {}
             Err(err) => {
                 tracing::warn!(%err, "serial modem read failed");
                 return;
@@ -369,7 +379,7 @@ fn handle_modem_byte(
                         modem_mode: route.modem_mode.clone(),
                     })
             });
-            let legacy_program = if explicit_program.is_some() {
+            let legacy_program = if explicit.is_some() || matches!(planned, Some(DialKind::Bbs)) {
                 None
             } else {
                 find_program_route(routes, &number)

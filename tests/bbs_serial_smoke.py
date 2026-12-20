@@ -76,6 +76,16 @@ with tempfile.TemporaryDirectory(prefix='retroweb-bbs-') as tmp:
                         modem_custom_dials=[{'dial_number':'5','command':'/bin/cat'}])
         api(port,'POST','/_api/settings',settings)
         wait_for(lambda:'virtual Hayes modem command port ready' in log.read_text(errors='replace'))
+        # A single serial read may contain the dial command and the first
+        # terminal response. Neither should leak into the next Hayes command.
+        for dial in (b'ATD5\r', b'ATDT5\r\n'):
+            line.send(dial + b'RIPSCRIP015200\r')
+            line.until(b'CONNECT')
+            line.until(b'Enter username and password.', timeout=5)
+            line.send(b'\x07')
+            line.until(b'NO CARRIER')
+            line.send(b'AT\r')
+            line.until(b'OK')
         # A stray terminal identification and an invalid AT command must not
         # poison command mode: the next AT and actual dial still need to work.
         line.send(b'RIPSCRIP015200\r'); line.until(b'ERROR')
@@ -113,6 +123,29 @@ with tempfile.TemporaryDirectory(prefix='retroweb-bbs-') as tmp:
         assert (data/'bbs-doors').is_dir()
         assert example.read_text() == '# sysop-edited example\n'
         assert json.loads((data/'bbs/messages.json').read_text())[0]['body'] == 'Hello from serial!'
+        if '--door-hangup' in sys.argv:
+            # Exercise the real companion. Leave the guest waiting in DOS
+            # after writing a save, then hang up from Hayes command mode.
+            game = data/'bbs-doors'/'hangup'
+            game.mkdir()
+            (game/'WAIT.BAT').write_bytes(b'@echo off\r\necho saved>SAVE.DAT\r\n:again\r\npause\r\ngoto again\r\n')
+            for shared in (False, True):
+                (game/'door.toml').write_text('name="!Hangup"\nexecutable="WAIT.BAT"\nmulti_user=' + str(shared).lower() + '\n')
+                line.send(b'ATD5\rL\rAlice\rtestpass\rD\r1\r')
+                line.until(b'Starting !Hangup...')
+                def saved():
+                    directory = game if shared else next((data/'bbs').glob('.door-run-*/game'), None)
+                    return directory and any(f.name.lower() == 'save.dat' and b'saved' in f.read_bytes() for f in directory.iterdir())
+                wait_for(saved, 8)
+                time.sleep(1.15)
+                line.send(b'+++'); line.until(b'OK', timeout=4)
+                line.send(b'ATH\r'); line.until(b'NO CARRIER')
+                assert not list((data/'bbs').glob('.door-run-*'))
+                save = next(f for f in game.iterdir() if f.name.lower() == 'save.dat')
+                assert b'saved' in save.read_bytes()
+                save.unlink()
+                line.send(b'AT\r'); line.until(b'OK')
+            assert 'door working directory retained' not in log.read_text(errors='replace')
         # A long banner delay must be cancellable when the modem is disabled.
         (data/'bbs/settings.toml').write_text('idle_timeout_seconds = 10\nbanner_delay_ms = 10000\n')
         line.send(b'ATD5\r'); line.until(b'CONNECT')
