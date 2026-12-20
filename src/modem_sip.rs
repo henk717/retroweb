@@ -1532,9 +1532,9 @@ fn dsp_config(
 /// it: an explicit dial-plan route wins, then the phone-book routes, then
 /// the built-in table. A SIP caller and a serial caller reach the same
 /// services for the same number.
-pub(crate) fn serve_caller(
+fn serve_caller(
     state: &Arc<AppState>,
-    port: &mut dyn ModemPort,
+    port: &mut DspPort,
     number: &str,
     transparent_http_proxy: SocketAddrV4,
 ) {
@@ -1555,7 +1555,10 @@ pub(crate) fn serve_caller(
         .filter(|ports| ports.smtp.is_some() || ports.pop3.is_some() || ports.imap.is_some());
     let dial_plan = &settings.dial_plan;
     let routes = &settings.modem_custom_dials;
-    let stop = AtomicBool::new(false);
+    // The media thread closes this pipe before joining the data worker.
+    // A private, never-set stop flag left PPP and program routes polling EOF.
+    let pipe = Arc::clone(&port.pipe);
+    let stop = &pipe.closed;
 
     let planned = dial_plan.resolve(number);
     let explicit = dial_plan.explicit_route(number);
@@ -1596,7 +1599,7 @@ pub(crate) fn serve_caller(
                 number,
                 Some(&route.sip_trunk),
                 &route.modem_mode,
-                &stop,
+                stop,
             )
             {
                 Ok(()) => {}
@@ -1605,11 +1608,11 @@ pub(crate) fn serve_caller(
             return;
         }
         let result = if route.route_type == "telnet" {
-            crate::modem_telnet::run_telnet_dial(port, &route.command, 115_200, &stop)
+            crate::modem_telnet::run_telnet_dial(port, &route.command, 115_200, stop)
         } else if route.route_type == "console" {
-            crate::modem_runtime::run_console_dial(port, &route, 115_200, &stop)
+            crate::modem_runtime::run_console_dial(port, &route, 115_200, stop)
         } else {
-            crate::modem_runtime::run_program_dial(port, &route, 115_200, &stop)
+            crate::modem_runtime::run_program_dial(port, &route, 115_200, stop)
         };
         if let Err(err) = result {
             tracing::warn!(number = %number, %err, "custom modem dial failed");
@@ -1619,7 +1622,7 @@ pub(crate) fn serve_caller(
 
     if matches!(planned, Some(DialKind::Bbs)) {
         tracing::info!("serving the SIP caller with the bulletin board system");
-        if let Err(err) = crate::bbs::run(port, 115_200, &state.data_dir, &stop) {
+        if let Err(err) = crate::bbs::run(port, 115_200, &state.data_dir, stop) {
             tracing::warn!(%err, "the BBS session ended with an error");
         }
         return;
@@ -1648,7 +1651,7 @@ pub(crate) fn serve_caller(
             route.sip_trunk.is_set().then_some(&route.sip_trunk)
         });
         let modem_mode = explicit.map(|route| route.modem_mode.as_str()).unwrap_or("");
-        match run_sip_dial(port, &context, target, number, trunk, modem_mode, &stop) {
+        match run_sip_dial(port, &context, target, number, trunk, modem_mode, stop) {
             Ok(()) => {}
             Err(err) => tracing::warn!(number = %number, %err, "the SIP dial failed"),
         }
@@ -1676,7 +1679,7 @@ pub(crate) fn serve_caller(
         if restricted || profile.direct_network { None } else if settings.browservice_enabled { Some(settings.browservice_port) } else { None },
         policy,
         Some((&state.data_dir, settings.retro_services_only, Some(state.as_ref()))),
-        &stop,
+        stop,
     );
     if let Err(err) = result {
         tracing::warn!(%err, "the SIP PPP session ended with an error");
@@ -1795,6 +1798,46 @@ fn leg_is_alaw(payload_type: u8, side: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sip_disconnect_stops_data_workers() {
+        let dir = std::env::temp_dir().join(format!(
+            "retroweb-sip-stop-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let mut cfg = crate::config::Config::default();
+        cfg.data_dir = dir.to_string_lossy().into();
+        let state = AppState::new(&cfg, reqwest::Client::new()).unwrap();
+        let handler = SipModemHandler::new(state, ModemDspSettings::default(), dir.clone(),
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080), None);
+        let mut workers = Vec::new();
+        for number in ["1", "987654", "5"] {
+            let pipe = Arc::new(BytePipe::default());
+            let finished = Arc::new(AtomicBool::new(false));
+            let worker = handler.spawn_data_service(number, pipe.clone(),
+                Arc::new(AtomicBool::new(true)), finished.clone());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while pipe.to_modem.lock().unwrap().is_empty() {
+                assert!(Instant::now() < deadline, "no CONNECT for {number}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            workers.push((number, pipe, finished, worker));
+        }
+        // Simulate a remote BYE with a silent PPP peer and a BBS at the banner.
+        for (_, pipe, finished, _) in &workers {
+            pipe.closed.store(true, Ordering::Release);
+            finished.store(true, Ordering::Release);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while workers.iter().any(|w| !w.3.is_finished()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stuck: Vec<_> = workers.iter().filter(|w| !w.3.is_finished()).map(|w| w.0).collect();
+        assert!(stuck.is_empty(), "workers still running: {stuck:?}");
+        for (_, _, _, worker) in workers { worker.join().unwrap(); }
+        drop(handler);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(feature = "dosemu-doors")]
     #[tokio::test]
