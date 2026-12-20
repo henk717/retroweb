@@ -257,6 +257,59 @@ and messages.
 
 ## BBS setup and operation
 
+SIP and serial callers share the same accounts, message base, uploads and doors
+under `data/bbs/` and `data/bbs-doors/`. Each call gets the lowest free
+positive node number; nodes are released when the session ends. The same
+account cannot be online twice. If a previous SIP build created
+`data/bbs/bbs/` and `data/bbs/bbs-doors/`, stop RetroWeb and manually reconcile
+those files with the canonical directories (back up both before merging).
+
+Set the advertised telephone number in `data/bbs/settings.toml`, for example
+`phone_number = "+31 30 123 4567"`. This changes the banner and About screen for
+new callers, not the SIP provider, dial-plan routes or legacy number 5.
+Configure those separately.
+
+### Concurrent DOS doors
+
+Existing doors are exclusive per game, not per BBS: different games can run
+at the same time, but two private staged copies of one legacy game would lose
+updates. For a game that supports multiple nodes and DOS file locking, opt in
+per installation in its `door.toml`:
+
+```toml
+name = "My multi-node game"
+executable = "START.BAT"
+multi_user = true
+arguments = ["{node}", "{dropfile}"]
+drop_file = "DOOR.SYS"
+
+[node_files]
+"NODE{node}.DAT" = "NODE.TPL"
+```
+
+The example arguments and template must match the game's own setup. Each
+caller has a separate DOSEMU VM, COM1, private C: drive with a drop file,
+and shared E: drive pointing directly at the installed game. The game starts
+in E:\; use E: for shared files and C: for per-caller drop files. DOOR.SYS
+contains the actual node and stable account number. DORINFO1.DEF remains
+COM1-specific. The optional text template (here NODE.TPL) is expanded on
+first use of each node; {node} and {dropfile} can be used in both arguments
+and template contents. Existing node configs are never overwritten. Adjust
+the game-specific configuration and its maximum node count as necessary.
+Changes to game files are live (no copy-back). Back up saves; the game
+itself must correctly implement concurrent access. Do not mix multiple
+RetroWeb server processes using the same data directory.
+
+Shared mode uses the bundled updated DOSEMU2 backend on Windows and Linux.
+RetroWeb itself coordinates DOS share modes and byte-range locks between node
+processes through an authenticated loopback lock broker. Closing a guest
+connection releases its locks even on crashes. The separate DOS VMs are
+necessary because ordinary DOS doors are not themselves multi-session
+servers. They all run from the same installation, not copies of the game.
+Rebuild an older companion with `bash tools/dosemu/build-ape.sh --force` before
+building RetroWeb; outdated companions are refused in shared mode.
+
+
 ```text
 RetroWeb BBS — accounts, uploads and art gallery
 

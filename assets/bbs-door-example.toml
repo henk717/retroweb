@@ -17,7 +17,7 @@ name = "My DOS Door"
 executable = "GAME.EXE"
 
 # Optional DOS command-line arguments, each in its own quoted string.
-# For example, a game requiring a node argument might use ["/NODE=1"].
+# Shared games can use ["/NODE={node}", "{dropfile}"].
 arguments = []
 
 # Choose the drop file your game is configured to read. The door runner supports
@@ -27,3 +27,17 @@ drop_file = "DOOR.SYS"
 # Configure the game itself for COM1 and the same drop file. Some games need
 # extra drivers such as FOSSIL; those are not yet supported or verified here.
 # Game data may be updated during play. Back up your game files and saves.
+
+
+# Opt in only for games that support multiple independent DOS nodes and file
+# sharing/record locking. Requires updated DOSEMU2; default is exclusive legacy mode.
+# In shared mode E:\ is the installed game directory, C:\ is private to the
+# caller, and {dropfile} expands to C:\DOOR.SYS or C:\DORINFO1.DEF.
+# multi_user = true
+# arguments = ["{node}", "{dropfile}"]
+#
+# Optional game-specific text node configuration templates. For each new node
+# the first time it enters this door, create NODE<n>.DAT from NODE.TPL.
+# The template can contain {node} and {dropfile}; existing files are preserved.
+# [node_files]
+# "NODE{node}.DAT" = "NODE.TPL"

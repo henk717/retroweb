@@ -23,6 +23,8 @@ use crate::dial_plan::{DialAction, DialKind};
 
 pub(crate) trait ModemPort: Read + Write + Send {
     fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>>;
+    /// True if this transport knows that the caller has disconnected.
+    fn disconnected(&self) -> bool { false }
     /// True if the remote side asserts DTR, as presented on our DSR line.
     /// None means this port/driver cannot report a reliable modem status.
     fn client_dsr(&mut self) -> Option<bool> { None }

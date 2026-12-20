@@ -4,13 +4,17 @@ use super::Session;
 #[cfg(feature = "dosemu-doors")]
 #[path = "bbs_dosemu_runtime.rs"]
 mod dosemu_runtime;
+#[cfg(feature = "dosemu-doors")]
+#[path = "bbs_door_locks.rs"]
+mod locks;
 use serde::Deserialize;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::{Mutex, atomic::Ordering};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 #[derive(Deserialize)]
@@ -19,8 +23,112 @@ struct Door {
     executable: String,
     #[serde(default)] arguments: Vec<String>,
     #[serde(default = "default_drop")] drop_file: String,
+    // Opt in only for games designed for simultaneous callers and DOS locks.
+    #[serde(default)] multi_user: bool,
+    #[serde(default)] node_files: BTreeMap<String, String>,
+
 }
 fn default_drop() -> String { "DOOR.SYS".to_string() }
+
+// A legacy game must never have two independently staged copies that can
+// overwrite each other's saves. Shared-mode games may have multiple leases.
+static ACTIVE_DOORS: Mutex<BTreeMap<PathBuf, (bool, usize)>> = Mutex::new(BTreeMap::new());
+struct DoorLease(PathBuf);
+impl DoorLease {
+    fn acquire(path: &Path, shared: bool) -> Option<Self> {
+        let mut active = ACTIVE_DOORS.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = active.entry(path.to_owned()).or_insert((shared, 0));
+        if entry.1 != 0 && (!shared || !entry.0) { return None; }
+        entry.1 += 1;
+        Some(Self(path.to_owned()))
+    }
+}
+impl Drop for DoorLease {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_DOORS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = active.get_mut(&self.0) {
+            entry.1 -= 1;
+            if entry.1 == 0 { active.remove(&self.0); }
+        }
+    }
+}
+
+fn expand_node(value: &str, node: usize, drop_file: &str) -> String {
+    value.replace("{node}", &node.to_string()).replace("{dropfile}", &format!("C:\\{drop_file}"))
+}
+
+fn simple_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 12 && name != "." && name != ".." &&
+        name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
+// Text templates allow game-specific node records to be provisioned lazily,
+// with no overwriting previously generated or operator-configured files.
+fn prepare_node_files(src: &Path, door: &Door, node: usize) -> anyhow::Result<()> {
+    for (destination, template) in &door.node_files {
+        if !destination.contains("{node}") { anyhow::bail!("node_files destination must contain {{node}}"); }
+        let name = expand_node(destination, node, &door.drop_file);
+        if !simple_name(&name) || !simple_name(template) || special(&name) {
+            anyhow::bail!("invalid node_files filename");
+        }
+        let target = src.join(&name);
+        // DOS paths are case-insensitive, even on a case-sensitive host.
+        let existing = fs::read_dir(src)?.filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&name));
+        if let Some(existing) = existing {
+            if !existing.file_type()?.is_file() { anyhow::bail!("node file is not regular"); }
+            continue;
+        }
+        let template = src.join(template);
+        let meta = fs::symlink_metadata(&template)?;
+        if !meta.is_file() || meta.len() > 1024 * 1024 { anyhow::bail!("invalid node template"); }
+        let content = expand_node(&fs::read_to_string(template)?, node, &door.drop_file);
+        let mut out = fs::OpenOptions::new().create_new(true).write(true).open(target)?;
+        out.write_all(content.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn validate_shared_tree(path: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() || (!kind.is_file() && !kind.is_dir()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "shared door contains a non-regular file"));
+        }
+        if kind.is_dir() { validate_shared_tree(&entry.path())?; }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "dosemu-doors")]
+fn lock_broker() -> anyhow::Result<(u16, String)> {
+    static BROKER: Mutex<Option<(u16, String)>> = Mutex::new(None);
+    let mut broker = BROKER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(value) = broker.as_ref() { return Ok(value.clone()); }
+    let mut bytes = [0u8; 32];
+    openssl::rand::rand_bytes(&mut bytes)?;
+    let token = hex::encode(bytes);
+    let port = locks::start(token.clone())?;
+    *broker = Some((port, token.clone()));
+    Ok((port, token))
+}
+
+#[cfg(feature = "dosemu-doors")]
+fn shared_guest_path(path: &Path) -> anyhow::Result<String> {
+    let raw = path.to_str().ok_or_else(|| anyhow::anyhow!("shared path must be UTF-8"))?;
+    let raw = if crate::ape_net::is_windows_host() {
+        let path = raw.replace('\\', "/");
+        let path = path.strip_prefix("//?/").unwrap_or(&path);
+        if path.as_bytes().get(1) == Some(&b':') && path.as_bytes()[0].is_ascii_alphabetic() {
+            format!("/{}/{}", (path.as_bytes()[0] as char).to_ascii_lowercase(), path[2..].trim_start_matches('/'))
+        } else { path.to_owned() }
+    } else { raw.to_owned() };
+    if raw.contains(['"', '\\', '\r', '\n', '$']) || !raw.starts_with('/') {
+        anyhow::bail!("unsupported character in shared door path");
+    }
+    Ok(raw)
+}
 
 fn safe_file_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 12 && s != "." && s != ".." &&
@@ -74,12 +182,12 @@ fn copy_tree_inner(src: &Path, dst: &Path, budget: &mut u64, dos_names: bool) ->
     }
     Ok(())
 }
-fn dropfiles(dir: &Path, handle: &str, baud: u32, kind: &str) -> io::Result<()> {
-    let lines = vec!["COM1:".to_string(), baud.to_string(), "8".into(), "1".into(), baud.to_string(),
+fn dropfiles(dir: &Path, handle: &str, baud: u32, kind: &str, node: usize, user: usize) -> io::Result<()> {
+    let lines = vec!["COM1:".to_string(), baud.to_string(), "8".into(), node.to_string(), baud.to_string(),
         "Y".into(), "N".into(), "Y".into(), "Y".into(), handle.into(), "RetroWeb".into(),
         "555-0100".into(), "555-0100".into(), "".into(), "10".into(), "1".into(),
         "01-01-96".into(), "3600".into(), "60".into(), "GR".into(), "25".into(), "N".into(),
-        "".into(), "".into(), "12-31-99".into(), "1".into(), "Z".into(), "0".into(), "0".into(),
+        "".into(), "".into(), "12-31-99".into(), user.to_string(), "Z".into(), "0".into(), "0".into(),
         "0".into(), "99999".into(), "01-01-80".into(), "C:\\".into(), "C:\\".into(),
         "Retro Sysop".into(), handle.into(), "none".into(), "Y".into(), "N".into(), "Y".into(),
         "7".into(), "0".into(), "01-01-96".into(), "12:00".into(), "12:00".into(),
@@ -255,7 +363,7 @@ pub(super) fn menu(s: &mut Session<'_>, data: &Path, handle: &str, baud: u32, ri
     // honor shutdown and idle timeout rather than sleeping uninterruptibly.
     let until = Instant::now() + Duration::from_secs(3);
     while Instant::now() < until {
-        if s.stop.load(Ordering::Acquire) || s.timed_out() { return Ok(false); }
+        if s.stop.load(Ordering::Acquire) || s.port.disconnected() || s.timed_out() { return Ok(false); }
         std::thread::park_timeout(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(40)));
     }
     Ok(true)
@@ -264,6 +372,17 @@ pub(super) fn menu(s: &mut Session<'_>, data: &Path, handle: &str, baud: u32, ri
 fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str, baud: u32,
        emulator: std::ffi::OsString) -> anyhow::Result<bool> {
     let src = fs::canonicalize(path)?;
+    let Some(_lease) = DoorLease::acquire(&src, door.multi_user) else {
+        s.output("\r\nThis door is already in use. Please try again later.\r\n")?;
+        return Ok(true);
+    };
+    if door.multi_user {
+        if !cfg!(feature = "dosemu-doors") {
+            anyhow::bail!("shared doors require the bundled DOSEMU2 backend");
+        }
+        validate_shared_tree(&src)?;
+        prepare_node_files(&src, door, s.node)?;
+    }
     let runtime_root = fs::canonicalize(data.join("bbs"))?;
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
     let stage = runtime_root.join(format!(".door-run-{}-{nonce}", std::process::id()));
@@ -274,9 +393,15 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
     let game_stage = stage.join("game");
     #[cfg(not(feature = "dosemu-doors"))]
     let game_stage = stage.clone();
-    copy_tree(&src, &game_stage, &mut (256 * 1024 * 1024))?;
-    if !game_stage.join(&door.executable).is_file() { anyhow::bail!("configured door executable missing"); }
-    dropfiles(&game_stage, handle, baud, &door.drop_file)?;
+    if door.multi_user {
+        fs::create_dir_all(&game_stage)?;
+    } else {
+        copy_tree(&src, &game_stage, &mut (256 * 1024 * 1024))?;
+        if !game_stage.join(&door.executable).is_file() { anyhow::bail!("configured door executable missing"); }
+    }
+    let node = if door.multi_user { s.node } else { 1 };
+    let user = super::accounts::user_number(&data.join("bbs"), handle)?;
+    dropfiles(&game_stage, handle, baud, &door.drop_file, node, user)?;
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
@@ -316,11 +441,12 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
             format!("call {}", door.executable)
         } else { door.executable.clone() };
         for arg in &door.arguments {
+            let arg = expand_node(arg, node, &door.drop_file);
             if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-.:=\\\\".contains(&b)) {
                 anyhow::bail!("unsupported DOS door argument: {arg:?}");
             }
             line.push(' ');
-            line.push_str(arg);
+            line.push_str(&arg);
         }
         if line.len() > 120 { anyhow::bail!("DOS command line is too long"); }
         let batch = game_stage.join("RWDOOR.BAT");
@@ -332,7 +458,24 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
         }
         // This marker is written by DOS only after the door program returns to
         // the batch file. It is generated per session and is never copied back.
-        fs::write(&batch, format!("@echo off\r\n{line}\r\necho {completion_token}>RWEXIT.OK\r\n"))?;
+        let switch = if door.multi_user { "E:\r\nCD \\\r\n" } else { "" };
+        fs::write(&batch, format!("@echo off\r\n{switch}{line}\r\nC:\r\nCD \\\r\necho {completion_token}>RWEXIT.OK\r\n"))?;
+        command.env_remove("RETROWEB_MFS_BROKER_PORT").env_remove("RETROWEB_MFS_BROKER_TOKEN");
+        if door.multi_user {
+            // Appended directory disk E: is redirected by DOSEMU's MFS.
+            // Canonical path is identical in each VM: MFS lock keys must match.
+            let shared = shared_guest_path(&src)?;
+            // Old companions ignore the broker environment. Refuse them before
+            // any shared game is mounted, rather than silently losing locking.
+            let marker = b"RETROWEB_MFS_BROKER_PORT";
+            if !fs::read(&companion_path)?.windows(marker.len()).any(|w| w == marker) {
+                anyhow::bail!("shared doors require the updated DOSEMU2 companion; rebuild with tools/dosemu/build-ape.sh --force");
+            }
+            let (port, token) = lock_broker()?;
+            command.arg("-I").arg(format!("disk {{ directory \"{shared}\" }}"))
+                .env("RETROWEB_MFS_BROKER_PORT", port.to_string())
+                .env("RETROWEB_MFS_BROKER_TOKEN", token);
+        }
         let log = fs::File::create(stage.join("dosemu.log"))?;
         command.current_dir(&stage)
             .arg("--Fcmddir").arg(runtime.join("commands"))
@@ -359,7 +502,7 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
     let start = Instant::now();
     #[cfg(feature = "dosemu-doors")]
     let _parent_guard = loop {
-        if s.stop.load(Ordering::Acquire) || s.timed_out() { return Ok(false); }
+        if s.stop.load(Ordering::Acquire) || s.port.disconnected() || s.timed_out() { return Ok(false); }
         if let Some(status) = child.0.try_wait()? { anyhow::bail!("emulator exited before parent guard connection ({status}); staged files: {}", stage.display()); }
         match guard_listener.accept() {
             Ok((stream, _)) => break stream,
@@ -372,7 +515,7 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
     };
     tracing::info!(runtime = %stage.display(), "DOS door parent guard connected");
     let (mut socket, _) = loop {
-        if s.stop.load(Ordering::Acquire) || s.timed_out() { return Ok(false); }
+        if s.stop.load(Ordering::Acquire) || s.port.disconnected() || s.timed_out() { return Ok(false); }
         if let Some(status) = child.0.try_wait()? { anyhow::bail!("emulator exited before serial connection ({status}); staged files: {}", stage.display()); }
         match listener.accept() {
             Ok(v) => break v,
@@ -452,9 +595,9 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
         }
     } else { false };
     #[cfg(feature = "dosemu-doors")]
-    copy_tree_inner(&game_stage, &src, &mut (256 * 1024 * 1024), true)?;
+    if !door.multi_user { copy_tree_inner(&game_stage, &src, &mut (256 * 1024 * 1024), true)?; }
     #[cfg(not(feature = "dosemu-doors"))]
-    copy_tree(&game_stage, &src, &mut (256 * 1024 * 1024))?;
+    if !door.multi_user { copy_tree(&game_stage, &src, &mut (256 * 1024 * 1024))?; }
     if let Some(err) = io_error { anyhow::bail!("door serial input failed: {err}; staged files: {}", stage.display()); }
     if output_stalled_exit { anyhow::bail!("door COM1 disconnected but emulator did not exit; staged files: {}", stage.display()); }
     if exited && !status.success() {
@@ -474,6 +617,37 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
 #[cfg(test)]
 mod copy_tests {
     use super::*;
+    #[test]
+    fn legacy_doors_are_exclusive_and_shared_doors_can_overlap() {
+        let p = Path::new("lease-test");
+        let a = DoorLease::acquire(p, false).unwrap();
+        assert!(DoorLease::acquire(p, false).is_none());
+        assert!(DoorLease::acquire(p, true).is_none());
+        drop(a);
+        let b = DoorLease::acquire(p, true).unwrap();
+        let c = DoorLease::acquire(p, true).unwrap();
+        assert!(DoorLease::acquire(p, false).is_none());
+        drop(b); drop(c);
+        assert!(DoorLease::acquire(p, false).is_some());
+    }
+    #[test]
+    fn node_configs_and_drop_files_are_distinct() {
+        let root = std::env::temp_dir().join(format!("retroweb-nodes-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        let door: Door = toml::from_str("name='test'\nexecutable='TEST.COM'\nmulti_user=true\n[node_files]\n'NODE{node}.DAT'='NODE.TPL'").unwrap();
+        fs::write(root.join("NODE.TPL"), b"node {node}\r\n{dropfile}\r\n").unwrap();
+        prepare_node_files(&root, &door, 1).unwrap();
+        prepare_node_files(&root, &door, 2).unwrap();
+        assert_eq!(fs::read_to_string(root.join("NODE2.DAT")).unwrap(), "node 2\r\nC:\\DOOR.SYS\r\n");
+        fs::write(root.join("NODE2.DAT"), b"operator settings").unwrap();
+        prepare_node_files(&root, &door, 2).unwrap();
+        assert_eq!(fs::read(root.join("NODE2.DAT")).unwrap(), b"operator settings");
+        dropfiles(&root, "Test", 9600, "DOOR.SYS", 2, 7).unwrap();
+        let drop = fs::read_to_string(root.join("DOOR.SYS")).unwrap();
+        assert_eq!(drop.lines().nth(3), Some("2"));
+        assert_eq!(drop.lines().nth(25), Some("7"));
+        fs::remove_dir_all(root).unwrap();
+    }
     #[cfg(feature = "dosemu-doors")]
     #[test]
     fn status_one_requires_return_marker_and_exitemu_trace() {

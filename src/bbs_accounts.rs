@@ -4,6 +4,8 @@ use serde::{Deserialize,Serialize};
 use openssl::{hash::MessageDigest,pkcs5,rand::rand_bytes};
 use super::{Display,Session,RipTheme};
 
+static ACCOUNTS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const ROUNDS: usize = 180_000;
 #[derive(Serialize,Deserialize)]
 struct Account { name: String, salt: String, hash: String, iterations: usize,
@@ -41,6 +43,25 @@ fn save(path:&Path, accounts:&[Account])->io::Result<()> {
     // Same-directory rename replaces the existing file on Unix and Cosmopolitan.
     fs::rename(tmp,path)
 }
+// Re-read at commit time, not before waiting for a caller to confirm.
+fn register(path: &Path, name: &str, password: &str) -> io::Result<bool> {
+    let mut salt = [0u8; 16];
+    rand_bytes(&mut salt).map_err(|e| io::Error::other(e))?;
+    let digest = hash(password, &salt, ROUNDS)?;
+    let _guard = ACCOUNTS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut users = load(path)?;
+    if users.iter().any(|u| u.name.eq_ignore_ascii_case(name)) { return Ok(false); }
+    users.push(Account { name: name.into(), salt: hex::encode(salt), hash: hex::encode(digest),
+        iterations: ROUNDS, rip_theme: RipTheme::Desktop });
+    save(path, &users)?;
+    Ok(true)
+}
+
+pub(super) fn user_number(board: &Path, name: &str) -> io::Result<usize> {
+    load(&board.join("accounts.json"))?.iter().position(|u| u.name.eq_ignore_ascii_case(name))
+        .map(|i| i + 1).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "BBS account not found"))
+}
+
 fn secret(s:&mut Session<'_>)->io::Result<Option<String>> {
     let mut bytes=Vec::new();
     loop {
@@ -58,7 +79,7 @@ fn toolbar(s:&mut Session<'_>, display:Display, title:&str, opts:&[(&str,&str)])
     if display==Display::Rip {
         super::rip_toolbar(s,title,opts)?;
         if s.rip_theme == RipTheme::Classic {
-            s.output("!|c0E|@0F1L*  RETROWEB EXCHANGE  /  NODE 01\r\n!|c0B|@0F1YREGISTERED CALLERS  -  8 DATA / NO PARITY / 1 STOP\r\n")?;
+            s.output(&format!("!|c0E|@0F1L*  RETROWEB EXCHANGE  /  NODE {:02}\r\n!|c0B|@0F1YREGISTERED CALLERS  -  8 DATA / NO PARITY / 1 STOP\r\n", s.node))?;
         }
     } Ok(())
 }
@@ -82,7 +103,7 @@ pub(super) fn authenticate(s:&mut Session<'_>, board:&Path, display:&mut Display
         s.output("\r\nHandle (3-24 letters, digits, spaces, _ or -): ")?;
         let Some(name)=s.line(24)? else{return Ok(None)};
         if !valid_name(&name){s.output("Invalid handle.\r\n")?;continue;}
-        let mut users=load(&path)?;
+        let users=load(&path)?;
         let idx=users.iter().position(|u|u.name.eq_ignore_ascii_case(&name));
         if new && idx.is_some(){s.output("That handle is already registered.\r\n")?;continue;}
         s.output("Password (not echoed): ")?;
@@ -92,10 +113,8 @@ pub(super) fn authenticate(s:&mut Session<'_>, board:&Path, display:&mut Display
             s.output("Confirm password: ")?;
             let Some(confirm)=secret(s)? else{return Ok(None)};
             if password!=confirm {s.output("Passwords did not match.\r\n")?;continue;}
-            let mut salt=[0u8;16];rand_bytes(&mut salt).map_err(|e|io::Error::new(io::ErrorKind::Other,e))?;
-            let digest=hash(&password,&salt,ROUNDS)?;
-            users.push(Account{name:name.clone(),salt:hex::encode(salt),hash:hex::encode(digest),iterations:ROUNDS,rip_theme:RipTheme::Desktop});
-            save(&path,&users)?;s.output("Account created.\r\n")?;return Ok(Some(name));
+            if !register(&path, &name, &password)? {s.output("That handle is already registered.\r\n")?;continue;}
+            s.output("Account created.\r\n")?;return Ok(Some(name));
         }
         if let Some(i)=idx { if verify(&users[i],&password)? {return Ok(Some(users[i].name.clone()));} }
         // Delay all failed logins; do not disclose whether a handle exists.
@@ -110,6 +129,7 @@ pub(super) fn rip_theme(board:&Path, name:&str)->io::Result<RipTheme> {
     Ok(load(&board.join("accounts.json"))?.iter().find(|a|a.name.eq_ignore_ascii_case(name)).map(|a|a.rip_theme).unwrap_or_default())
 }
 pub(super) fn set_rip_theme(board:&Path, name:&str, theme:RipTheme)->io::Result<()> {
+    let _guard = ACCOUNTS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let path=board.join("accounts.json"); let mut users=load(&path)?;
     let account=users.iter_mut().find(|a|a.name.eq_ignore_ascii_case(name)).ok_or_else(||io::Error::new(io::ErrorKind::NotFound,"BBS account not found"))?;
     account.rip_theme=theme; save(&path,&users)
@@ -212,7 +232,7 @@ fn desktop_authenticate(s:&mut Session<'_>,path:&Path)->io::Result<Option<String
         if !submit {continue;}
         if !valid_name(&f.name) {f.focus=LoginFocus::User;draw_login_form(s,&f,"Username: 3-24 letters, numbers, spaces, _ or -.")?;continue;}
         if f.password.is_empty() {f.focus=LoginFocus::Password;draw_login_form(s,&f,"Please enter a password.")?;continue;}
-        let mut users=load(path)?;let idx=users.iter().position(|u|u.name.eq_ignore_ascii_case(&f.name));
+        let users=load(path)?;let idx=users.iter().position(|u|u.name.eq_ignore_ascii_case(&f.name));
         if !f.signup && idx.is_none() {
             f.signup=true; f.confirm.clear(); f.focus=LoginFocus::Confirm;
             draw_login_form(s,&f,"New username: create an account; confirm your password.")?;continue;
@@ -221,14 +241,34 @@ fn desktop_authenticate(s:&mut Session<'_>,path:&Path)->io::Result<Option<String
             if f.password.len()<6 || f.password.len()>64 {f.focus=LoginFocus::Password;draw_login_form(s,&f,"Password must have 6 to 64 characters.")?;continue;}
             if f.password!=f.confirm {f.confirm.clear();f.focus=LoginFocus::Confirm;draw_login_form(s,&f,"Passwords did not match. Please confirm again.")?;continue;}
             if idx.is_some(){f.focus=LoginFocus::User;draw_login_form(s,&f,"That handle is already registered.")?;continue;}
-            let mut salt=[0u8;16];rand_bytes(&mut salt).map_err(|e|io::Error::new(io::ErrorKind::Other,e))?;
-            let digest=hash(&f.password,&salt,ROUNDS)?;
-            users.push(Account{name:f.name.clone(),salt:hex::encode(salt),hash:hex::encode(digest),iterations:ROUNDS,rip_theme:RipTheme::Desktop});save(path,&users)?;
+            if !register(path, &f.name, &f.password)? {f.focus=LoginFocus::User;draw_login_form(s,&f,"That handle is already registered.")?;continue;}
             return Ok(Some(f.name));
         }
         if let Some(i)=idx {if verify(&users[i],&f.password)? {return Ok(Some(users[i].name.clone()));}}
         failures+=1;std::thread::park_timeout(Duration::from_secs(1));
         if failures>=6 {s.output("Too many attempts. Goodbye.\r\n")?;return Ok(None)}
         f.password.clear();f.focus=LoginFocus::Password;draw_login_form(s,&f,"Invalid handle or password.")?;
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn concurrent_signup_preserves_accounts_and_rejects_duplicate_handle() {
+        let path = std::env::temp_dir().join(format!("retroweb-signup-{}-{}.json", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::thread::scope(|scope| {
+            for name in ["Alice", "Bob"] {
+                let path = &path;
+                scope.spawn(move || assert!(register(path, name, "password123").unwrap()));
+            }
+        });
+        assert!(!register(&path, "aLiCe", "differentpassword").unwrap());
+        let accounts = load(&path).unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert!(accounts.iter().any(|a| a.name == "Alice"));
+        assert!(accounts.iter().any(|a| a.name == "Bob"));
+        fs::remove_file(path).unwrap();
     }
 }

@@ -79,6 +79,29 @@ fn ensure_arcade_asset() {
 fn bundle_dosemu() {
     let root=Path::new("third_party/dosemu-runtime");
     ensure_companion(root,"dosemu2.com","tools/dosemu/build-ape.sh","the DOSEMU2 companion APE");
+    // An older companion can still run isolated doors but would ignore the
+    // shared-game broker environment. Rebuild stale binaries when possible.
+    let companion = root.join("dosemu2.com");
+    let broker_marker = b"RETROWEB_MFS_BROKER_PORT";
+    let stale = |path: &Path| std::fs::read(path).is_ok_and(|bin|
+        !bin.windows(broker_marker.len()).any(|part| part == broker_marker));
+    if stale(&companion) {
+        if std::fs::symlink_metadata(&companion).is_ok_and(|m| m.file_type().is_symlink()) {
+            panic!("DOS runtime may not contain a symlink: {}", companion.display());
+        }
+        if env::var_os("RETROWEB_NO_RUNTIME_REBUILD").is_none() {
+            println!("cargo:warning=updating DOSEMU2 for shared multi-node doors");
+            let status = Command::new("bash").arg("tools/dosemu/build-ape.sh").arg("--force")
+                .env("OUT", PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| ".".into())).join(&companion)).status();
+            if !matches!(status, Ok(s) if s.success()) {
+                println!("cargo:warning=DOSEMU2 broker rebuild did not complete");
+            }
+        }
+        if stale(&companion) {
+            println!("cargo:warning=old DOSEMU2 companion: shared doors are disabled; rebuild with tools/dosemu/build-ape.sh --force");
+        }
+    }
+
     for f in ["dosemu2.com","commands/dosemu/EXITEMU.COM"] {println!("cargo:rerun-if-changed={}",root.join(f).display());}
     println!("cargo:rerun-if-changed={}",root.display());
     for required in ["dosemu2.com","freedos.img","NOTICE.txt","COPYING.DOSEMU.txt","DOSEMU2-MODIFIED-SOURCE.zip","commands/dosemu/EXITEMU.COM","etc/dosemu.conf","etc/global.conf"] {

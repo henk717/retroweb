@@ -1,5 +1,6 @@
 //! Serial BBS with an experimental bundled DOS door runner when enabled.
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::Mutex;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -26,9 +27,45 @@ pub(crate) fn is_bbs_number(number: &str) -> bool {
     digits == "5" || digits == "12025550144" || digits == "2025550144"
 }
 
+// Short critical sections only: never hold a board lock while waiting for input.
+static SEED_LOCK: Mutex<()> = Mutex::new(());
+static MESSAGE_LOCK: Mutex<()> = Mutex::new(());
+static CALLER_LOCK: Mutex<()> = Mutex::new(());
+static ONLINE_HANDLES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static NODES: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+struct Node(usize);
+impl Node {
+    fn acquire() -> Self {
+        let mut nodes = NODES.lock().unwrap_or_else(|e| e.into_inner());
+        let id = (1..).find(|n| !nodes.contains(n)).unwrap();
+        nodes.insert(id);
+        Self(id)
+    }
+}
+impl Drop for Node {
+    fn drop(&mut self) {
+        NODES.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+struct OnlineHandle(String);
+impl OnlineHandle {
+    fn acquire(name: &str) -> Option<Self> {
+        let name = name.to_ascii_lowercase();
+        if ONLINE_HANDLES.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone()) { Some(Self(name)) } else { None }
+    }
+}
+impl Drop for OnlineHandle {
+    fn drop(&mut self) {
+        ONLINE_HANDLES.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+fn default_phone() -> String { PHONE.into() }
 fn default_idle() -> u64 { 900 }
 fn default_banner_delay() -> u64 { 1500 }
-const DEFAULT_SETTINGS: &str = "# Idle seconds without caller input; 0 disables the timeout.\nidle_timeout_seconds = 900\n\n# Delay after CONNECT before the BBS banner; 0 disables the delay.\nbanner_delay_ms = 1500\n\n# Default caller display: ansi, text or rip. Callers may change it with V.\ndefault_display = \"ansi\"\n\n# ANSI Music requires a compatible terminal and is opt-in by default.\nansi_music = false\n";
+const DEFAULT_SETTINGS: &str = "# Idle seconds without caller input; 0 disables the timeout.\nidle_timeout_seconds = 900\n\n# Delay after CONNECT before the BBS banner; 0 disables the delay.\nbanner_delay_ms = 1500\n\n# Default caller display: ansi, text or rip. Callers may change it with V.\ndefault_display = \"ansi\"\n\n# ANSI Music requires a compatible terminal and is opt-in by default.\nansi_music = false\n\n# Public telephone number shown to callers (display only; configure SIP/dial routes separately).\nphone_number = \"+1 (202) 555-0144\"\n";
 const EXAMPLE_DOOR: &str = include_str!("../assets/bbs-door-example.toml");
 #[derive(Deserialize)]
 struct Settings {
@@ -40,9 +77,11 @@ struct Settings {
     default_display: Option<String>,
     #[serde(default)]
     ansi_music: bool,
+    #[serde(default = "default_phone")]
+    phone_number: String,
 }
 impl Default for Settings {
-    fn default() -> Self { Self { idle_timeout_seconds: default_idle(), banner_delay_ms: default_banner_delay(), default_display: None, ansi_music: false } }
+    fn default() -> Self { Self { idle_timeout_seconds: default_idle(), banner_delay_ms: default_banner_delay(), default_display: None, ansi_music: false, phone_number: default_phone() } }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -60,6 +99,7 @@ fn seed_once_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
 fn seed_once(path: &Path, contents: &str) -> io::Result<()> { seed_once_bytes(path, contents.as_bytes()) }
 
 pub(crate) fn seed_bbs_files(root: &Path) -> io::Result<()> {
+    let _seed_guard = SEED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let board = root.join("bbs");
     let example = root.join("bbs-doors").join("_example-door");
     fs::create_dir_all(&board)?;
@@ -160,6 +200,10 @@ fn settings(root: &Path) -> anyhow::Result<Settings> {
 }
 
 fn messages(path: &Path) -> anyhow::Result<Vec<Message>> {
+    let _guard = MESSAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    read_messages(path)
+}
+fn read_messages(path: &Path) -> anyhow::Result<Vec<Message>> {
     match fs::read(path) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -174,6 +218,7 @@ struct Session<'a> {
     last_input: Instant,
     ready: VecDeque<u8>,
     rip_theme: RipTheme,
+    node: usize,
 }
 
 impl<'a> Session<'a> {
@@ -191,7 +236,7 @@ impl<'a> Session<'a> {
         loop {
             if finished()? { return Ok(None); }
             if let Some(b) = self.ready.pop_front() { return Ok(Some(b)); }
-            if self.stop.load(Ordering::Acquire) || self.timed_out() { return Ok(None); }
+            if self.stop.load(Ordering::Acquire) || self.port.disconnected() || self.timed_out() { return Ok(None); }
             let mut b = [0];
             match self.port.read(&mut b) {
                 Ok(0) => std::thread::park_timeout(Duration::from_millis(5)),
@@ -250,7 +295,7 @@ impl<'a> Session<'a> {
                 let until = Instant::now() + Duration::from_secs(2);
                 self.byte_until(|| Ok(Instant::now() >= until))?
             };
-            if byte.is_none() && (self.stop.load(Ordering::Acquire) || self.timed_out()) { return Ok(None); }
+            if byte.is_none() && (self.stop.load(Ordering::Acquire) || self.port.disconnected() || self.timed_out()) { return Ok(None); }
             let mut ordinary = Vec::new();
             if let Some(b) = byte {
                 let valid_next = if candidate.len() < PREFIX.len() {
@@ -356,6 +401,13 @@ fn show_art(s: &mut Session<'_>, board: &Path, name: &str) -> io::Result<()> {
     // Artwork is operator-owned; bounded to avoid accidentally sending a huge file.
     if let Ok(f) = fs::File::open(board.join("art").join(name)) {
         let mut bytes = Vec::new(); f.take(128 * 1024).read_to_end(&mut bytes)?;
+        if name == "desktop.rip" {
+            // Only replace the stock node label; leave user art otherwise untouched.
+            let marker = b"NODE 01";
+            if let Some(i) = bytes.windows(marker.len()).position(|w| w == marker) {
+                bytes.splice(i..i+marker.len(), format!("NODE {:02}", s.node).bytes());
+            }
+        }
         s.port.write_all(&bytes)?; s.port.flush()?;
     }
     Ok(())
@@ -403,7 +455,7 @@ fn rip_desktop_window(s: &mut Session<'_>, title: &str, choices: &[(&str, &str)]
         out.push_str("\r\n!|*\r\n!|v0000HR9P\r\n!|E\r\n");
         // Wallpaper, desktop bar, and a beveled, drop-shadowed app window.
         out.push_str(&format!("!|S0101|B{}\r\n!|S0107|B{}\r\n!|c0F|L{}\r\n",xy(0,0,639,349),xy(0,0,639,19),xy(0,19,639,19)));
-        out.push_str(&format!("!|c01|@{}RETROWEB / THE EXCHANGE                          DESKTOP - NODE 01\r\n",pos(10,6)));
+        out.push_str(&format!("!|c01|@{}RETROWEB / THE EXCHANGE                          DESKTOP - NODE {:02}\r\n",pos(10,6),s.node));
         out.push_str(&format!("!|S0100|B{}\r\n!|S0107|B{}\r\n!|c0F|L{}|L{}\r\n!|c08|L{}|L{}\r\n",xy(19,35,629,331),xy(14,30,624,326),xy(14,30,624,30),xy(14,30,14,326),xy(14,326,624,326),xy(624,30,624,326)));
         out.push_str(&format!("!|S0101|B{}\r\n!|c0F|@{}{}\r\n",xy(20,35,618,54),pos(27,41),title));
         out.push_str(&format!("!|S0107|B{}\r\n!|c08|R{}\r\n",xy(24,125,615,293),xy(22,123,617,295)));
@@ -485,6 +537,7 @@ fn desktop_document(s:&mut Session<'_>,title:&str,lines:&[String],empty:&str,com
 fn remember_caller(board: &Path, name: &str) -> io::Result<()> {
     // Caller names are deliberately public; never store guest-supplied controls.
     let safe: String = name.chars().filter(|c| (' '..='~').contains(c)).take(24).collect();
+    let _guard = CALLER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut file = fs::OpenOptions::new().create(true).append(true).open(board.join("callers.log"))?;
     writeln!(file, "{safe}")
 }
@@ -524,6 +577,20 @@ fn pause_screen(s: &mut Session<'_>) -> io::Result<bool> {
     Ok(s.line(1)?.is_some())
 }
 
+fn save_message(path: &Path, handle: &str, body: String) -> anyhow::Result<()> {
+    let _guard = MESSAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = read_messages(path)?;
+    entries.push(Message { author: handle.to_owned(), body, time: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() });
+    if entries.len() > 200 { entries.drain(..entries.len()-200); }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(&entries)?)?;
+    // The board lock also protects readers during a Windows replacement.
+    #[cfg(windows)]
+    if path.exists() { fs::remove_file(path)?; }
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
 fn compose_message(s:&mut Session<'_>,display:Display,msg_path:&Path,handle:&str)->anyhow::Result<bool> {
                 if display==Display::Rip && s.rip_theme==RipTheme::Desktop {
                     desktop_input(s,"COMPOSE MESSAGE","Write a public message (up to 120 characters):","Message (one line, 120 characters; blank cancels): ")?;
@@ -533,16 +600,7 @@ fn compose_message(s:&mut Session<'_>,display:Display,msg_path:&Path,handle:&str
                 }
                 let Some(body) = (if display==Display::Rip && s.rip_theme==RipTheme::Desktop {s.form_line(120)?} else {s.line(120)?}) else { return Ok(false); };
                 if !body.is_empty() && !(display == Display::Rip && body == "~") {
-                    let mut entries = messages(msg_path)?;
-                    entries.push(Message { author: handle.to_owned(), body, time: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() });
-                    if entries.len() > 200 { entries.drain(..entries.len()-200); }
-                    let tmp = msg_path.with_extension("tmp");
-                    fs::write(&tmp, serde_json::to_vec_pretty(&entries)?)?;
-                    // Windows rename cannot replace an existing target on every runtime.
-                    // Keep the previous file until writing the temporary file has succeeded.
-                    #[cfg(windows)]
-                    if msg_path.exists() { fs::remove_file(&msg_path)?; }
-                    fs::rename(tmp, msg_path)?;
+                    save_message(msg_path, handle, body)?;
                     s.output("Message saved.\r\n")?;
                 }
     Ok(true)
@@ -567,9 +625,12 @@ pub(crate) fn run(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
                   feature = "experimental-doors")))]
     let _ = baud;
     let config = settings(data_dir)?;
+    let lease = Node::acquire();
+    let phone: String = config.phone_number.chars().filter(|c| c.is_ascii_digit() || matches!(c, ' ' | '+' | '-' | '(' | ')' | '.')).take(64).collect();
+    let phone = if phone.trim().is_empty() { PHONE } else { phone.trim() };
     let now = Instant::now();
     let mut s = Session { port, stop, idle: Duration::from_secs(config.idle_timeout_seconds),
-        last_input: now, ready: VecDeque::new(), rip_theme: RipTheme::Desktop };
+        last_input: now, ready: VecDeque::new(), rip_theme: RipTheme::Desktop, node: lease.0 };
     let connect = s.port.connect_reply();
     s.output(&connect)?;
     // Many terminal programs need time to switch from the dialer to the
@@ -577,7 +638,7 @@ pub(crate) fn run(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
     let delay = Duration::from_millis(config.banner_delay_ms.min(30_000));
     let until = Instant::now() + delay;
     while Instant::now() < until {
-        if stop.load(Ordering::Acquire) { return Ok(()); }
+        if stop.load(Ordering::Acquire) || s.port.disconnected() { return Ok(()); }
         std::thread::park_timeout(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(40)));
     }
     s.last_input = Instant::now(); // idle policy starts with the visible prompt
@@ -592,9 +653,13 @@ pub(crate) fn run(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
     // sets RIP as the default; its graphical menu is drawn after login.
     if music && display != Display::Text { play_welcome_music(&mut s, display)?; }
     if display != Display::Rip {
-        s.output(&format!("\r\n+------------------------------------------------------+\r\n|               R E T R O W E B   B B S               |\r\n|          Your doorway to the online world             |\r\n+------------------------------------------------------+\r\nDial 5 or {PHONE}  /  8-N-1\r\n"))?;
+        s.output(&format!("\r\n+------------------------------------------------------+\r\n|               R E T R O W E B   B B S               |\r\n|          Your doorway to the online world             |\r\n+------------------------------------------------------+\r\nDial 5 or {phone}  /  8-N-1\r\n"))?;
     }
     let Some(handle) = accounts::authenticate(&mut s, &board, &mut display)? else { return finish(&mut s); };
+    let Some(_online) = OnlineHandle::acquire(&handle) else {
+        s.output("\r\nThat account is already online. Please try again later.\r\n")?;
+        return finish(&mut s);
+    };
     s.rip_theme = accounts::rip_theme(&board, &handle).unwrap_or_else(|err| {
         tracing::warn!(%err, "could not load BBS RIP theme; using desktop"); RipTheme::Desktop
     });
@@ -607,7 +672,7 @@ pub(crate) fn run(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
             Display::Rip => { s.output("\r\n")?; let art = if s.rip_theme == RipTheme::Classic { "main.rip" } else { "desktop.rip" }; show_art(&mut s, &board, art)?; if s.rip_theme == RipTheme::Desktop { s.output("\x1b[0;37;44m")?; } },
             Display::Text => s.output("\r\n=== R E T R O W E B   E X C H A N G E ===\r\n")?,
         }
-        s.output(&format!("\r\nCaller: {handle}   |   Node 1   |   Public board\r\n"))?;
+        s.output(&format!("\r\nCaller: {handle}   |   Node {}   |   Public board\r\n", s.node))?;
         if display == Display::Rip {
             s.output("Click a panel or type its letter.\r\nCommand: ")?;
         } else {
@@ -738,11 +803,11 @@ pub(crate) fn run(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
             }
             Some('I') | Some('?') => {
                 if display==Display::Rip && s.rip_theme==RipTheme::Desktop {
-                    let lines=vec![format!("RetroWeb BBS - dial 5 or {PHONE}"),String::new(),"Public handles, callers and messages.".into(),"Accounts use salted password hashes.".into(),String::new(),"File downloads: XMODEM checksum or CRC.".into(),"Art and bulletins are sysop-editable.".into()];
+                    let lines=vec![format!("RetroWeb BBS - dial 5 or {phone}"),String::new(),"Public handles, callers and messages.".into(),"Accounts use salted password hashes.".into(),String::new(),"File downloads: XMODEM checksum or CRC.".into(),"Art and bulletins are sysop-editable.".into()];
                     if matches!(desktop_document(&mut s,"INFORMATION",&lines,"",false)?,DocumentAction::Disconnected) {break;}
                 } else {
                     if display == Display::Rip { rip_toolbar(&mut s, "INFORMATION", &[("[0] BACK", "0")])?; }
-                    s.output(&format!("\r\nRetroWeb BBS - dial 5 or {PHONE}\r\nPublic handles, callers and messages; no private accounts.\r\nFile downloads: XMODEM checksum or CRC. Art and bulletins are sysop-editable.\r\n"))?;
+                    s.output(&format!("\r\nRetroWeb BBS - dial 5 or {phone}\r\nPublic handles, callers and messages; no private accounts.\r\nFile downloads: XMODEM checksum or CRC. Art and bulletins are sysop-editable.\r\n"))?;
                     if !pause_screen(&mut s)? { break; }
                 }
             },
@@ -754,13 +819,42 @@ pub(crate) fn run(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
 }
 
 fn finish(s: &mut Session<'_>) -> anyhow::Result<()> {
-    if !s.stop.load(Ordering::Acquire) { s.output("\r\nNO CARRIER\r\n")?; }
+    if !s.stop.load(Ordering::Acquire) && !s.port.disconnected() { s.output("\r\nNO CARRIER\r\n")?; }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn concurrent_messages_are_not_lost() {
+        let path = std::env::temp_dir().join(format!("retroweb-message-race-{}-{}.json", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let p = &path;
+                scope.spawn(move || save_message(p, &format!("Caller {i}"), format!("Message {i}")).unwrap());
+            }
+        });
+        let saved = messages(&path).unwrap();
+        assert_eq!(saved.len(), 8);
+        for i in 0..8 { assert!(saved.iter().any(|m| m.author == format!("Caller {i}"))); }
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn concurrent_nodes_and_handles_are_released() {
+        let a = Node::acquire();
+        let b = Node::acquire();
+        assert_ne!(a.0, b.0);
+        let id = a.0;
+        drop(a);
+        assert_eq!(Node::acquire().0, id);
+        let login = OnlineHandle::acquire("Node Test").unwrap();
+        assert!(OnlineHandle::acquire("node test").is_none());
+        assert!(OnlineHandle::acquire("NODE TEST").is_none());
+        drop(login);
+        assert!(OnlineHandle::acquire("node test").is_some());
+    }
+
     #[test] fn reserved_numbers() {
         assert!(is_bbs_number("5"));
         assert!(!is_bbs_number("4"));

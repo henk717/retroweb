@@ -140,6 +140,13 @@ fn upload(s:&mut Session<'_>, board:&Path, rip:bool)->io::Result<(bool,bool)> {
     let Some(size)=(if desktop {s.form_line(10)?} else {s.line(10)?}) else{return Ok((false,false))};
     if desktop && (size.is_empty() || size=="~") {return Ok((true,false));}
     let Some(size)=size.parse::<u64>().ok().filter(|n|*n>0 && *n<=MAX_FILE_BYTES) else {s.output("Invalid size.\r\n")?;return Ok((true,true));};
+    // Reserve the review area's quota for one transfer at a time. Never block
+    // another session waiting for a slow upload.
+    static UPLOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_upload) = UPLOAD.try_lock() else {
+        s.output("Another upload is in progress. Please try again later.\r\n")?;
+        return Ok((true,true));
+    };
     let pending=board.join("uploads-pending");fs::create_dir_all(&pending)?;
     let mut pending_bytes=0u64; let mut pending_count=0usize;
     for entry in fs::read_dir(&pending)? {
@@ -148,7 +155,7 @@ fn upload(s:&mut Session<'_>, board:&Path, rip:bool)->io::Result<(bool,bool)> {
     if pending_count>=100 || pending_bytes.saturating_add(size)>256*1024*1024 {s.output("Upload review area is full; contact the sysop.\r\n")?;return Ok((true,true));}
     let dest=pending.join(&name);
     if dest.exists() || board.join("files").join(&name).exists() {s.output("A file with that name already exists.\r\n")?;return Ok((true,true));}
-    // An unguessable name isn't needed for the exclusive serial writer, but
+    // An unguessable name is not needed for the reserved upload writer, but
     // create_new ensures existing operator files are never overwritten.
     let temp=pending.join(format!(".{name}.part"));
     let mut out=match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {

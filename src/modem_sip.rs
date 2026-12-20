@@ -120,6 +120,7 @@ impl Read for DspPort {
 
 impl Write for DspPort {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if self.pipe.closed.load(Ordering::Acquire) { return Err(io::Error::from(io::ErrorKind::BrokenPipe)); }
         self.pipe.push_to_modem(buffer);
         Ok(buffer.len())
     }
@@ -136,6 +137,8 @@ impl ModemPort for DspPort {
             connected: Arc::clone(&self.connected),
         }))
     }
+
+    fn disconnected(&self) -> bool { self.pipe.closed.load(Ordering::Acquire) }
 
     fn client_baud(&mut self) -> Option<u32> {
         // The far end's modem speed is not visible over SIP.
@@ -1539,7 +1542,7 @@ pub(crate) fn serve_caller(
         Ok(settings) => settings.clone(),
         Err(_) => return,
     };
-    let bbs_data_dir = state.data_dir.join("bbs");
+    let bbs_data_dir = state.data_dir.clone();
     let mail_proxy = state
         .mail_store
         .active_ports
