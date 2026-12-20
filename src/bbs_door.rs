@@ -62,6 +62,34 @@ fn simple_name(name: &str) -> bool {
         name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
+// A DOS filename denotes one entry regardless of ASCII capitalization.
+// Refuse ambiguous host directories rather than picking a different game
+// or node file depending on filesystem enumeration order.
+fn dos_entry(dir: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+    let mut found = None;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+            if found.is_some() {
+                return Err(io::Error::new(io::ErrorKind::InvalidData,
+                    format!("ambiguous DOS filename {name:?} in {}", dir.display())));
+            }
+            found = Some(entry.path());
+        }
+    }
+    Ok(found)
+}
+
+fn dos_regular_file(dir: &Path, name: &str) -> io::Result<PathBuf> {
+    let path = dos_entry(dir, name)?.ok_or_else(|| io::Error::new(
+        io::ErrorKind::NotFound, format!("{}: DOS file not found", dir.join(name).display())))?;
+    if !fs::symlink_metadata(&path)?.file_type().is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display())));
+    }
+    Ok(path)
+}
+
 // Text templates allow game-specific node records to be provisioned lazily,
 // with no overwriting previously generated or operator-configured files.
 fn prepare_node_files(src: &Path, door: &Door, node: usize) -> anyhow::Result<()> {
@@ -73,13 +101,11 @@ fn prepare_node_files(src: &Path, door: &Door, node: usize) -> anyhow::Result<()
         }
         let target = src.join(&name);
         // DOS paths are case-insensitive, even on a case-sensitive host.
-        let existing = fs::read_dir(src)?.filter_map(Result::ok)
-            .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&name));
-        if let Some(existing) = existing {
-            if !existing.file_type()?.is_file() { anyhow::bail!("node file is not regular"); }
+        if let Some(existing) = dos_entry(src, &name)? {
+            if !fs::symlink_metadata(existing)?.file_type().is_file() { anyhow::bail!("node file is not regular"); }
             continue;
         }
-        let template = src.join(template);
+        let template = dos_regular_file(src, template)?;
         let meta = fs::symlink_metadata(&template)?;
         if !meta.is_file() || meta.len() > 1024 * 1024 { anyhow::bail!("invalid node template"); }
         let content = expand_node(&fs::read_to_string(template)?, node, &door.drop_file);
@@ -284,7 +310,7 @@ fn normal_return_evidence(game: &Path, stage: &Path, token: &str) -> io::Result<
 }
 
 fn read_door(dir: &Path) -> anyhow::Result<Door> {
-    let manifest = dir.join("door.toml");
+    let manifest = dos_regular_file(dir, "door.toml")?;
     let content = fs::read_to_string(&manifest)
         .map_err(|e| anyhow::anyhow!("cannot read door.toml: {e}"))?;
     let door: Door = toml::from_str(&content)
@@ -295,12 +321,7 @@ fn read_door(dir: &Path) -> anyhow::Result<Door> {
     if !matches!(door.drop_file.to_ascii_uppercase().as_str(), "DOOR.SYS" | "DORINFO1.DEF") {
         anyhow::bail!("unsupported drop_file {:?}: expected DOOR.SYS or DORINFO1.DEF", door.drop_file);
     }
-    let executable = dir.join(&door.executable);
-    match fs::symlink_metadata(&executable) {
-        Ok(meta) if meta.file_type().is_file() => (),
-        Ok(_) => anyhow::bail!("configured executable {} is not a regular file", executable.display()),
-        Err(e) => anyhow::bail!("configured executable {} cannot be accessed: {e}", executable.display()),
-    }
+    dos_regular_file(dir, &door.executable)?;
     Ok(door)
 }
 
@@ -372,6 +393,9 @@ pub(super) fn menu(s: &mut Session<'_>, data: &Path, handle: &str, baud: u32, ri
 fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str, baud: u32,
        emulator: std::ffi::OsString) -> anyhow::Result<bool> {
     let src = fs::canonicalize(path)?;
+    let executable = dos_regular_file(&src, &door.executable)?;
+    let executable_name = executable.file_name().and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("invalid game executable filename"))?;
     let Some(_lease) = DoorLease::acquire(&src, door.multi_user) else {
         s.output("\r\nThis door is already in use. Please try again later.\r\n")?;
         return Ok(true);
@@ -397,7 +421,7 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
         fs::create_dir_all(&game_stage)?;
     } else {
         copy_tree(&src, &game_stage, &mut (256 * 1024 * 1024))?;
-        if !game_stage.join(&door.executable).is_file() { anyhow::bail!("configured door executable missing"); }
+        dos_regular_file(&game_stage, executable_name)?;
     }
     let node = if door.multi_user { s.node } else { 1 };
     let user = super::accounts::user_number(&data.join("bbs"), handle)?;
@@ -437,9 +461,9 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
         // and line length so the manifest cannot inject commands.
         // CALL is essential: without it a nested batch replaces RWDOOR.BAT
         // and the return marker (and subsequent boot shutdown) is skipped.
-        let mut line = if door.executable.to_ascii_uppercase().ends_with(".BAT") {
-            format!("call {}", door.executable)
-        } else { door.executable.clone() };
+        let mut line = if executable_name.to_ascii_uppercase().ends_with(".BAT") {
+            format!("call {executable_name}")
+        } else { executable_name.to_owned() };
         for arg in &door.arguments {
             let arg = expand_node(arg, node, &door.drop_file);
             if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-.:=\\\\".contains(&b)) {
@@ -461,6 +485,7 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
         let switch = if door.multi_user { "E:\r\nCD \\\r\n" } else { "" };
         fs::write(&batch, format!("@echo off\r\n{switch}{line}\r\nC:\r\nCD \\\r\necho {completion_token}>RWEXIT.OK\r\n"))?;
         command.env_remove("RETROWEB_MFS_BROKER_PORT").env_remove("RETROWEB_MFS_BROKER_TOKEN");
+        let mut guest_config = format!("serial {{ com 1 device 'tcp:127.0.0.1:{port}' pseudo }} lfn_support off");
         if door.multi_user {
             // Appended directory disk E: is redirected by DOSEMU's MFS.
             // Canonical path is identical in each VM: MFS lock keys must match.
@@ -472,8 +497,10 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
                 anyhow::bail!("shared doors require the updated DOSEMU2 companion; rebuild with tools/dosemu/build-ape.sh --force");
             }
             let (port, token) = lock_broker()?;
-            command.arg("-I").arg(format!("disk {{ directory \"{shared}\" }}"))
-                .env("RETROWEB_MFS_BROKER_PORT", port.to_string())
+            // DOSEMU's option parser retains only the last -I string.
+            // Keep the shared disk and COM1 configuration in the same argument.
+            guest_config.push_str(&format!(" disk {{ directory \"{shared}\" }}"));
+            command.env("RETROWEB_MFS_BROKER_PORT", port.to_string())
                 .env("RETROWEB_MFS_BROKER_TOKEN", token);
         }
         let log = fs::File::create(stage.join("dosemu.log"))?;
@@ -484,7 +511,7 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
             .arg("--Fdrive_c").arg(&game_stage)
             .arg("-o").arg(stage.join("boot.log"))
             .arg("-n").arg(format!("-A{}", boot.display())).arg("-ks")
-            .arg("-I").arg(format!("serial {{ com 1 device 'tcp:127.0.0.1:{port}' pseudo }} lfn_support off"))
+            .arg("-I").arg(guest_config)
             .env("RETROWEB_DOSEMU_GUARD_PORT", guard_listener.local_addr()?.port().to_string())
             .stdin(Stdio::null()).stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log));
     }
@@ -492,10 +519,12 @@ fn run(s: &mut Session<'_>, data: &Path, path: &Path, door: &Door, handle: &str,
     {
         command.current_dir(&stage);
         command.arg("--headless").arg(format!("--com1=tcp:127.0.0.1:{port}"))
-            .arg(game_stage.join(&door.executable)).args(&door.arguments)
+            .arg(game_stage.join(executable_name)).args(&door.arguments)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit());
     }
-    tracing::info!(runtime = %stage.display(), emulator = %Path::new(&emulator).display(), "starting DOS door emulator");
+    tracing::info!(game = %src.display(), executable = %executable.display(),
+        shared = door.multi_user, node, runtime = %stage.display(),
+        emulator = %Path::new(&emulator).display(), "starting DOS door emulator");
     let mut child = KillChild(command.spawn()?);
     // Preserve the staged game and emulator logs if any unexpected error occurs.
     cleanup.keep = true;
@@ -631,11 +660,26 @@ mod copy_tests {
         assert!(DoorLease::acquire(p, false).is_some());
     }
     #[test]
+    fn manifest_and_executable_use_dos_case_matching() {
+        let root = std::env::temp_dir().join(format!("retroweb-case-test-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("DOOR.TOML"), "name='test'\nexecutable='TEST.COM'\n").unwrap();
+        fs::write(root.join("test.com"), b"test").unwrap();
+        let door = read_door(&root).unwrap();
+        assert_eq!(dos_regular_file(&root, &door.executable).unwrap(), root.join("test.com"));
+        // Only case-sensitive filesystems can have this ambiguous pair.
+        if !root.join("TEST.COM").exists() {
+            fs::write(root.join("TEST.COM"), b"other").unwrap();
+            assert!(read_door(&root).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn node_configs_and_drop_files_are_distinct() {
         let root = std::env::temp_dir().join(format!("retroweb-nodes-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir_all(&root).unwrap();
         let door: Door = toml::from_str("name='test'\nexecutable='TEST.COM'\nmulti_user=true\n[node_files]\n'NODE{node}.DAT'='NODE.TPL'").unwrap();
-        fs::write(root.join("NODE.TPL"), b"node {node}\r\n{dropfile}\r\n").unwrap();
+        fs::write(root.join("node.tpl"), b"node {node}\r\n{dropfile}\r\n").unwrap();
         prepare_node_files(&root, &door, 1).unwrap();
         prepare_node_files(&root, &door, 2).unwrap();
         assert_eq!(fs::read_to_string(root.join("NODE2.DAT")).unwrap(), "node 2\r\nC:\\DOOR.SYS\r\n");

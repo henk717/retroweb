@@ -1542,7 +1542,6 @@ pub(crate) fn serve_caller(
         Ok(settings) => settings.clone(),
         Err(_) => return,
     };
-    let bbs_data_dir = state.data_dir.clone();
     let mail_proxy = state
         .mail_store
         .active_ports
@@ -1620,7 +1619,7 @@ pub(crate) fn serve_caller(
 
     if matches!(planned, Some(DialKind::Bbs)) {
         tracing::info!("serving the SIP caller with the bulletin board system");
-        if let Err(err) = crate::bbs::run(port, 115_200, &bbs_data_dir, &stop) {
+        if let Err(err) = crate::bbs::run(port, 115_200, &state.data_dir, &stop) {
             tracing::warn!(%err, "the BBS session ended with an error");
         }
         return;
@@ -1796,6 +1795,126 @@ fn leg_is_alaw(payload_type: u8, side: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "dosemu-doors")]
+    #[tokio::test]
+    async fn sip_bbs_uses_shared_data_root_and_lists_installed_doors() {
+        let dir = std::env::temp_dir().join(format!(
+            "retroweb-sip-bbs-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let mut cfg = crate::config::Config::default();
+        cfg.data_dir = dir.to_string_lossy().into();
+        let state = AppState::new(&cfg, reqwest::Client::new()).unwrap();
+        std::fs::write(dir.join("bbs/settings.toml"),
+            "default_display = \"text\"\nbanner_delay_ms = 0\nidle_timeout_seconds = 3\n").unwrap();
+        let game = dir.join("bbs-doors/path-test");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("game.exe"), b"MZ").unwrap();
+        std::fs::write(game.join("door.toml"),
+            "name = \"Canonical Test Door\"\nexecutable = \"GAME.EXE\"\n").unwrap();
+
+        // Exercise the same service and byte port used by an answered SIP call.
+        for input in [
+            &b"N\rPathTester\rpassword123\rpassword123\rD\r0\rG\r"[..],
+            &b"L\rPathTester\rpassword123\rD\r0\rG\r"[..],
+        ] {
+            let pipe = Arc::new(BytePipe::default());
+            pipe.push_from_modem(input);
+            let mut port = DspPort {
+                pipe: Arc::clone(&pipe),
+                connected: Arc::new(AtomicBool::new(true)),
+            };
+            serve_caller(&state, &mut port, "5", SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080));
+            let bytes = pipe.take_to_modem(usize::MAX);
+            let output = String::from_utf8_lossy(&bytes);
+            assert!(output.contains("Welcome, PathTester!"), "{output}");
+            assert!(output.contains("Canonical Test Door"), "{output}");
+            assert!(dir.join("bbs/accounts.json").is_file());
+            assert!(!dir.join("bbs/bbs-doors").exists());
+            assert!(!dir.join("bbs/bbs").exists());
+        }
+        drop(state);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(all(feature = "dosemu-doors", target_os = "linux"))]
+    #[tokio::test]
+    #[ignore = "launches the bundled DOS emulator (requires APE execution on the host)"]
+    async fn sip_bbs_launches_doors_from_shared_data_root() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        let dir = std::env::temp_dir().join(format!(
+            "retroweb-sip-door-launch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let mut cfg = crate::config::Config::default();
+        cfg.data_dir = dir.to_string_lossy().into();
+        let state = AppState::new(&cfg, reqwest::Client::new()).unwrap();
+        std::fs::write(dir.join("bbs/settings.toml"),
+            "default_display = \"text\"\nbanner_delay_ms = 0\nidle_timeout_seconds = 20\n").unwrap();
+        let game = dir.join("bbs-doors/path-test");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("test.bat"),
+            b"@echo off\r\necho DOSEMU_LAUNCHED>LAUNCHED.TXT\r\nif exist C:\\DOOR.SYS echo DROP_FOUND>DROP.TXT\r\nif exist MIXED.DAT echo CASE_FOUND>>MIXED.DAT\r\n").unwrap();
+
+        for shared in [false, true] {
+            std::fs::write(game.join("mIxEd.DaT"), b"original\r\n").unwrap();
+            std::fs::write(game.join("door.toml"), format!(
+                "name = \"!Launch Path Test\"\nexecutable = \"TEST.BAT\"\nmulti_user = {shared}\n"
+            )).unwrap();
+            let pipe = Arc::new(BytePipe::default());
+            let input: &[u8] = if shared {
+                b"L\rPathTester\rpassword123\rD\r1\r"
+            } else {
+                b"N\rPathTester\rpassword123\rpassword123\rD\r1\r"
+            };
+            pipe.push_from_modem(input);
+            let mut port = DspPort {
+                pipe: Arc::clone(&pipe),
+                connected: Arc::new(AtomicBool::new(true)),
+            };
+            let caller_state = Arc::clone(&state);
+            let caller = std::thread::spawn(move || {
+                serve_caller(&caller_state, &mut port, "5", SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080));
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut bytes = Vec::new();
+            while Instant::now() < deadline && !caller.is_finished() {
+                bytes.extend(pipe.take_to_modem(usize::MAX));
+                if String::from_utf8_lossy(&bytes).contains("Returned to RetroWeb BBS.") {
+                    pipe.push_from_modem(b"G\r");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !String::from_utf8_lossy(&bytes).contains("Returned to RetroWeb BBS.") {
+                pipe.closed.store(true, Ordering::Release);
+            }
+            caller.join().unwrap();
+            bytes.extend(pipe.take_to_modem(usize::MAX));
+            let output = String::from_utf8_lossy(&bytes);
+            assert!(output.contains("Returned to RetroWeb BBS."), "shared={shared}: {output}, root={}", dir.display());
+            for marker in ["LAUNCHED.TXT", "DROP.TXT"] {
+                let found = std::fs::read_dir(&game).unwrap().filter_map(Result::ok)
+                    .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(marker));
+                let found = found.unwrap_or_else(|| panic!("shared={shared}: missing {marker}, root={}", dir.display()));
+                std::fs::remove_file(found.path()).unwrap();
+            }
+            let mixed = std::fs::read_to_string(game.join("mIxEd.DaT")).unwrap();
+            assert!(mixed.contains("original") && mixed.contains("CASE_FOUND"),
+                "shared={shared}: mixed-case file not updated: {mixed}");
+            assert_eq!(std::fs::read_dir(&game).unwrap().filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case("MIXED.DAT")).count(), 1);
+            assert!(!dir.join("bbs/bbs-doors").exists());
+            assert!(!dir.join("bbs/bbs").exists());
+        }
+        drop(state);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// `RETROWEB_FORCE_LAW` is process-wide, so these must not run next to any
     /// other test that reads the environment.

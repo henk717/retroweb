@@ -4,7 +4,7 @@
 # Copy the installed DOS game's files into that new folder, next to door.toml.
 # Edit the fields below to match the game's own setup instructions.
 # The executable must be a .EXE, .COM or .BAT file directly in the game folder;
-# use its exact filename, including capitalization on Linux.
+# DOS filenames are matched case-insensitively on Linux and Windows.
 #
 # The experimental portable door runner is built in; no DOSBox installation
 # or second physical COM port is needed. Do not use the folder name

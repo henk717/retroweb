@@ -795,6 +795,12 @@ impl AppState {
         std::fs::create_dir_all(data_dir.join("sites"))?;
         std::fs::create_dir_all(data_dir.join("dynamic_sites"))?;
         std::fs::create_dir_all(data_dir.join("messenger-updates"))?;
+        tracing::info!(
+            data_root = %data_dir.display(),
+            board = %data_dir.join("bbs").display(),
+            doors = %data_dir.join("bbs-doors").display(),
+            "Initializing BBS directories"
+        );
         crate::bbs::seed_bbs_files(&data_dir)?;
         std::fs::create_dir_all(data_dir.join("ftp").join("ftp.retroweb.org").join("pub"))?;
         std::fs::create_dir_all(data_dir.join("cache").join("wayback"))?;

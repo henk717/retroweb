@@ -195,7 +195,8 @@ pub(crate) fn seed_bbs_files(root: &Path) -> io::Result<()> {
 }
 
 fn settings(root: &Path) -> anyhow::Result<Settings> {
-    seed_bbs_files(root)?;
+    // AppState initializes the shared BBS directories at startup. A session
+    // must not seed a second board if it is ever given the wrong root.
     Ok(toml::from_str(&fs::read_to_string(root.join("bbs").join("settings.toml"))?)?)
 }
 
@@ -624,6 +625,12 @@ pub(crate) fn run(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
     #[cfg(not(any(feature = "dosemu-doors",
                   feature = "experimental-doors")))]
     let _ = baud;
+    tracing::info!(
+        data_root = %data_dir.display(),
+        board = %data_dir.join("bbs").display(),
+        doors = %data_dir.join("bbs-doors").display(),
+        "BBS session directories"
+    );
     let config = settings(data_dir)?;
     let lease = Node::acquire();
     let phone: String = config.phone_number.chars().filter(|c| c.is_ascii_digit() || matches!(c, ' ' | '+' | '-' | '(' | ')' | '.')).take(64).collect();
@@ -878,6 +885,14 @@ mod tests {
         seed_bbs_files(&dir).unwrap();
         assert_eq!(fs::read(art.join("welcome.ans")).unwrap(), b"custom welcome");
         assert_eq!(fs::read(art.join("main.rip")).unwrap(), b"custom RIP");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test] fn loading_settings_does_not_seed_a_nested_board() {
+        let dir = std::env::temp_dir().join(format!("retroweb-bbs-root-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        seed_bbs_files(&dir).unwrap();
+        assert!(settings(&dir.join("bbs")).is_err());
+        assert!(!dir.join("bbs/bbs").exists());
+        assert!(!dir.join("bbs/bbs-doors").exists());
         fs::remove_dir_all(dir).unwrap();
     }
     #[test] fn seed_is_non_destructive_and_old_settings_get_banner_default() {
