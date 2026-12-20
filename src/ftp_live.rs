@@ -51,7 +51,7 @@ fn credentials(url:&url::Url,req:&ParsedRequest,mode:LinkMode)->Option<(String,S
 }
 
 async fn socks_connect(proxy: std::net::SocketAddrV4, host: &str, port: u16) -> Result<TcpStream, ()> {
-    tokio::time::timeout(IDLE, async {
+    tokio::time::timeout(Duration::from_secs(8), async {
         let mut stream = TcpStream::connect(proxy).await.map_err(|_| ())?;
         stream.write_all(&[5,1,0]).await.map_err(|_| ())?;
         let mut greeting = [0u8;2];
@@ -76,17 +76,42 @@ async fn socks_connect(proxy: std::net::SocketAddrV4, host: &str, port: u16) -> 
     }).await.map_err(|_| ())?
 }
 
+/// Connect only via configured SOCKS endpoints. Resolve locally only after
+/// remote-name CONNECTs fail, and still tunnel the resulting IP via SOCKS.
+async fn socks_connect_pool(proxies: &[std::net::SocketAddrV4], host: &str, port: u16) -> Result<(TcpStream, std::net::SocketAddrV4, String), ()> {
+    for &proxy in proxies {
+        if let Ok(stream) = socks_connect(proxy, host, port).await {
+            return Ok((stream, proxy, host.to_string()));
+        }
+    }
+    if proxies.is_empty() || host.parse::<std::net::IpAddr>().is_ok() { return Err(()); }
+    let addrs = tokio::time::timeout(Duration::from_secs(3), crate::ape_net::resolve_host_once(host, port)).await.map_err(|_| ())?.map_err(|_| ())?;
+    for ip in addrs.into_iter().filter_map(|addr| match addr.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None }).take(8) {
+        let address = ip.to_string();
+        for &proxy in proxies {
+            if let Ok(stream) = socks_connect(proxy, &address, port).await {
+                return Ok((stream, proxy, address));
+            }
+        }
+    }
+    Err(())
+}
+
 struct Ftp { control:BufReader<TcpStream>, peer:SocketAddr, proxy:Option<std::net::SocketAddrV4>, host:String }
 impl Ftp {
     async fn connect(host:&str, port:u16)->Result<Self,()> {
-        let proxy = match crate::proxy::request_egress() {
-            serial_nat::egress::EgressPolicy::Direct => None,
-            serial_nat::egress::EgressPolicy::Socks5(list) if list.len()==1 => Some(list[0]),
+        let (stream, proxy, host) = match crate::proxy::request_egress() {
+            serial_nat::egress::EgressPolicy::Direct => (
+                tokio::time::timeout(IDLE,TcpStream::connect((host,port))).await.map_err(|_|())?.map_err(|_|())?, None, host.to_string()
+            ),
+            serial_nat::egress::EgressPolicy::Socks5(list) => {
+                let (stream, proxy, destination) = socks_connect_pool(&list, host, port).await?;
+                (stream, Some(proxy), destination)
+            },
             _ => return Err(()),
         };
-        let stream = if let Some(proxy) = proxy { socks_connect(proxy,host,port).await? } else { tokio::time::timeout(IDLE,TcpStream::connect((host,port))).await.map_err(|_|())?.map_err(|_|())? };
         let peer=stream.peer_addr().map_err(|_|())?;
-        let mut ftp=Self{control:BufReader::new(stream),peer,proxy,host:host.to_string()};
+        let mut ftp=Self{control:BufReader::new(stream),peer,proxy,host};
         if ftp.reply().await? != 220 {return Err(())} Ok(ftp)
     }
     async fn reply_raw(&mut self)->Result<(u16,String),()> {
@@ -277,8 +302,17 @@ async fn ftp_socks_transport_roundtrip() {
             s.write_all(&[5,0,0,1,127,0,0,1,0,0]).await.unwrap();s.write_all(b"test").await.unwrap();
         }
     });
+    let unavailable = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = match unavailable.local_addr().unwrap(){std::net::SocketAddr::V4(a)=>a,_=>unreachable!()};
+    drop(unavailable);
     for port in [21u16,49152] {
-        let mut s=socks_connect(proxy,"ftp.invalid",port).await.unwrap();let mut b=[0;4];s.read_exact(&mut b).await.unwrap();assert_eq!(&b,b"test");
+        let (mut s, selected, host)=socks_connect_pool(&[dead, proxy],"ftp.invalid",port).await.unwrap();
+        assert_eq!(selected,proxy);
+        assert_eq!(host,"ftp.invalid");
+        let mut b=[0;4];s.read_exact(&mut b).await.unwrap();assert_eq!(&b,b"test");
     }
+    let canary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    assert!(socks_connect_pool(&[dead], "127.0.0.1", canary.local_addr().unwrap().port()).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(100),canary.accept()).await.is_err());
     server.await.unwrap();
 }

@@ -134,6 +134,53 @@ mod tests {
     }
 }
 
+/// A CONNECT attempt keeps the complete ordered pool. Retrying is permitted
+/// only before the guest TCP handshake completes (no application bytes sent).
+pub(crate) struct ConnectAttempts {
+    handshake: Handshake,
+    remaining: std::collections::VecDeque<std::net::SocketAddrV4>,
+    host: String,
+    port: u16,
+    fallback_ip: Option<std::net::Ipv4Addr>,
+    proxies: Vec<std::net::SocketAddrV4>,
+}
+
+impl ConnectAttempts {
+    pub(crate) fn new(proxies: &[std::net::SocketAddrV4], host: String, port: u16, fallback_ip: Option<std::net::Ipv4Addr>)
+        -> io::Result<(std::net::TcpStream, Self)> {
+        let mut attempts = Self {
+            handshake: Handshake::new(&host, port)?,
+            remaining: proxies.iter().copied().collect(),
+            host, port, fallback_ip, proxies: proxies.to_vec(),
+        };
+        let stream = attempts.retry()?;
+        Ok((stream, attempts))
+    }
+
+    pub(crate) fn retry(&mut self) -> io::Result<std::net::TcpStream> {
+        loop {
+            while let Some(proxy) = self.remaining.pop_front() {
+                if let Ok((stream, _)) = crate::tcp::connect_nonblocking(proxy) {
+                    self.handshake = Handshake::new(&self.host, self.port)?;
+                    return Ok(stream);
+                }
+            }
+            // If proxy-side name resolution failed, retry the same pool with
+            // an IPv4 address obtained by the DNS service. Still use SOCKS.
+            let Some(ip) = self.fallback_ip.take() else { return Err(invalid()); };
+            if self.host == ip.to_string() { return Err(invalid()); }
+            self.host = ip.to_string();
+            self.remaining = self.proxies.iter().copied().collect();
+        }
+    }
+
+    pub(crate) fn poll_events(&self) -> libc::c_short { self.handshake.poll_events() }
+
+    pub(crate) fn poll(&mut self, stream: &mut (impl Read + Write)) -> io::Result<bool> {
+        self.handshake.poll(stream)
+    }
+}
+
 pub(crate) struct Association {
     control: std::net::TcpStream,
     handshake: Handshake,

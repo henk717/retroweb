@@ -198,7 +198,7 @@ async fn handle_connection_mode(stream: TcpStream, peer_addr: String, state: Arc
         let tracked = stream.peer_addr().ok().zip(stream.local_addr().ok()).and_then(|(peer, local)| serial_nat::tcp::connection_policy(peer, local));
         match (configured, tracked) {
             (serial_nat::egress::EgressPolicy::RetroOnly, _) => serial_nat::egress::EgressPolicy::RetroOnly,
-            (serial_nat::egress::EgressPolicy::Socks5(list), Some(serial_nat::egress::EgressPolicy::Socks5(selected))) if selected.len() == 1 && list.contains(&selected[0]) => serial_nat::egress::EgressPolicy::Socks5(selected),
+            (serial_nat::egress::EgressPolicy::Socks5(list), Some(serial_nat::egress::EgressPolicy::Socks5(selected))) if selected.iter().all(|p| list.contains(p)) => serial_nat::egress::EgressPolicy::Socks5(selected),
             (serial_nat::egress::EgressPolicy::Direct, Some(policy)) => policy,
             (serial_nat::egress::EgressPolicy::Direct, None) => serial_nat::egress::EgressPolicy::Direct,
             _ => serial_nat::egress::EgressPolicy::RetroOnly,
@@ -1036,7 +1036,7 @@ pub(crate) async fn route_ftp_over_http(state:&AppState,raw:&str,req:&ParsedRequ
     use serial_nat::egress::EgressPolicy;
     match (request_egress(),EgressPolicy::load(&state.data_dir,state.settings.read().await.retro_services_only)) {
         (EgressPolicy::Direct,EgressPolicy::Direct)=>{},
-        (EgressPolicy::Socks5(p),EgressPolicy::Socks5(a)) if p.len()==1 && a.contains(&p[0])=>{},
+        (EgressPolicy::Socks5(p),EgressPolicy::Socks5(a)) if !p.is_empty() && p.iter().all(|proxy| a.contains(proxy))=>{},
         _=>return egress_denied(),
     }
     crate::ftp_live::fetch(&url,req,mode).await
@@ -1234,7 +1234,7 @@ pub async fn route_retro_http(
     if matches!(configured, serial_nat::egress::EgressPolicy::RetroOnly) && !matches!(policy, serial_nat::egress::EgressPolicy::RetroOnly) { return egress_denied(); }
     if let serial_nat::egress::EgressPolicy::Socks5(ref selected) = policy {
         if let serial_nat::egress::EgressPolicy::Socks5(ref allowed) = configured {
-            if selected.len() != 1 || !allowed.contains(&selected[0]) { return egress_denied(); }
+            if !selected.iter().all(|proxy| allowed.contains(proxy)) { return egress_denied(); }
         }
     }
     if restricted && raw_url.as_deref().is_some_and(|url| is_browservice_port_url(url, true, settings.browservice_port)) { return egress_denied(); }
@@ -2252,12 +2252,12 @@ async fn fetch_direct_raw_endpoint(
     let policy = request_egress();
     let configured = serial_nat::egress::EgressPolicy::load(&state.data_dir,state.settings.read().await.retro_services_only);
     use serial_nat::egress::EgressPolicy;
-    let selected = match (&policy,&configured) {
-        (EgressPolicy::Direct,EgressPolicy::Direct) => None,
-        (EgressPolicy::Socks5(p),EgressPolicy::Socks5(a)) if p.len()==1 && a.contains(&p[0]) && backend.is_none() => Some(p[0]),
+    let proxies = match (&policy,&configured) {
+        (EgressPolicy::Direct,EgressPolicy::Direct) => &[][..],
+        (EgressPolicy::Socks5(p),EgressPolicy::Socks5(a)) if !p.is_empty() && p.iter().all(|proxy| a.contains(proxy)) && backend.is_none() => p.as_slice(),
         _ => return egress_denied(),
     };
-    let mut cache_key = if selected.is_some() { None } else { crate::raw_cache::key(req,raw_url,"domain-raw",backend) };
+    let mut cache_key = if !proxies.is_empty() { None } else { crate::raw_cache::key(req,raw_url,"domain-raw",backend) };
     if cache_key.is_some() && raw_cache_lan_destination(raw_url,backend).await { cache_key=None; }
     let target = match url::Url::parse(raw_url) {
         Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host))
@@ -2268,14 +2268,12 @@ async fn fetch_direct_raw_endpoint(
         Ok(m) => m,
         Err(_) => return HttpResponse::retro_error(400, "Bad Request", "Invalid Request Method", "The request method could not be forwarded."),
     };
-    let mut builder = crate::ape_net::http_client_builder()
-        .no_proxy().no_gzip().redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(45));
-    if let Some(backend) = backend { builder = builder.resolve(host, SocketAddr::new(backend.ip, backend.port.unwrap_or(0))); }
-    if let Some(proxy)=selected { builder=builder.proxy(match reqwest::Proxy::all(format!("socks5h://{proxy}")) { Ok(p)=>p,Err(_)=>return egress_denied() }); }
-    let client = match builder.build() {
-        Ok(client) => client,
-        Err(_) => return HttpResponse::retro_error(502, "Bad Gateway", "Raw Endpoint Setup Failed", "Could not initialize the direct upstream connection."),
+    let builder = || {
+        let mut builder = crate::ape_net::http_client_builder()
+            .no_proxy().no_gzip().redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(45));
+        if let Some(backend) = backend { builder = builder.resolve(host, SocketAddr::new(backend.ip, backend.port.unwrap_or(0))); }
+        builder
     };
     let connection_tokens: Vec<String> = req.header("connection").unwrap_or("").split(',').map(|s| s.trim().to_ascii_lowercase()).collect();
     // reqwest gives an explicit URL port precedence over a DNS override. Remove
@@ -2284,18 +2282,29 @@ async fn fetch_direct_raw_endpoint(
     let mut connect_url = target.clone();
     let original_authority = target[url::Position::BeforeHost..url::Position::AfterPort].to_string();
     if backend.and_then(|b| b.port).is_some() { let _ = connect_url.set_port(None); }
-    let mut upstream = client.request(method, connect_url);
-    if backend.and_then(|b| b.port).is_some() { upstream = upstream.header(reqwest::header::HOST, original_authority); }
-    for (name, value) in &req.headers {
-        if matches!(name.as_str(), "host" | "connection" | "proxy-connection" | "proxy-authorization" | "proxy-authenticate" | "keep-alive" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "content-length") || connection_tokens.contains(name) { continue; }
-        // Portal destinations share the Studio origin; never leak its credentials.
-        if link_mode == LinkMode::WebPortal && matches!(name.as_str(), "cookie" | "authorization" | "referer") { continue; }
-        if let (Ok(k), Ok(v)) = (reqwest::header::HeaderName::from_bytes(name.as_bytes()), reqwest::header::HeaderValue::from_str(value)) {
-            upstream = upstream.header(k, v);
+    let request = |client: reqwest::Client| {
+        let mut upstream = client.request(method.clone(), connect_url.clone());
+        if backend.and_then(|b| b.port).is_some() { upstream = upstream.header(reqwest::header::HOST, original_authority.clone()); }
+        for (name, value) in &req.headers {
+            if matches!(name.as_str(), "host" | "connection" | "proxy-connection" | "proxy-authorization" | "proxy-authenticate" | "keep-alive" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "content-length") || connection_tokens.contains(name) { continue; }
+            // Portal destinations share the Studio origin; never leak its credentials.
+            if link_mode == LinkMode::WebPortal && matches!(name.as_str(), "cookie" | "authorization" | "referer") { continue; }
+            if let (Ok(k), Ok(v)) = (reqwest::header::HeaderName::from_bytes(name.as_bytes()), reqwest::header::HeaderValue::from_str(value)) {
+                upstream = upstream.header(k, v);
+            }
         }
-    }
-    if !req.body.is_empty() { upstream = upstream.body(req.body.clone()); }
-    let mut response = match upstream.send().await {
+        if !req.body.is_empty() { upstream = upstream.body(req.body.clone()); }
+        upstream
+    };
+    let result = if proxies.is_empty() {
+        match builder().build() {
+            Ok(client) => request(client).send().await,
+            Err(error) => Err(error),
+        }
+    } else {
+        send_via_socks(proxies, builder, request).await
+    };
+    let mut response = match result {
         Ok(response) => response,
         Err(error) => {
             if let Some(cached) = load_raw_fallback(state, cache_key.as_deref(), link_mode).await { return cached; }
@@ -2395,12 +2404,35 @@ fn egress_denied() -> HttpResponse {
     HttpResponse::retro_error(403, "Forbidden", "Network Access Restricted", "This destination is unavailable under the current network policy.")
 }
 
-fn build_socks_http_client(proxy: std::net::SocketAddrV4) -> Result<reqwest::Client, reqwest::Error> {
-    crate::ape_net::http_client_builder()
-        .no_proxy()
-        .proxy(reqwest::Proxy::all(format!("socks5h://{proxy}"))?)
-        .redirect(reqwest::redirect::Policy::limited(6))
-        .build()
+fn socks_client_builder(builder: reqwest::ClientBuilder, proxy: std::net::SocketAddrV4, remote_dns: bool) -> Result<reqwest::Client, reqwest::Error> {
+    let scheme = if remote_dns { "socks5h" } else { "socks5" };
+    builder.no_proxy().proxy(reqwest::Proxy::all(format!("{scheme}://{proxy}"))?).build()
+}
+
+/// Retry connection-establishment failures only, never replay a request whose
+/// application bytes may already have reached the destination. Both DNS modes
+/// use the same explicit SOCKS endpoint; local DNS is not direct HTTP egress.
+async fn send_via_socks(
+    proxies: &[std::net::SocketAddrV4],
+    builder: impl Fn() -> reqwest::ClientBuilder,
+    request: impl Fn(reqwest::Client) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, reqwest::Error> {
+    assert!(!proxies.is_empty(), "SOCKS transport requires a configured endpoint");
+    let mut last_error = None;
+    for remote_dns in [true, false] {
+        for &proxy in proxies {
+            let client = match socks_client_builder(builder(), proxy, remote_dns) {
+                Ok(client) => client,
+                Err(error) => { last_error = Some(error); continue; }
+            };
+            match request(client).send().await {
+                Ok(response) => return Ok(response),
+                Err(error) if error.is_connect() => last_error = Some(error),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Err(last_error.expect("nonempty SOCKS pool"))
 }
 
 async fn fetch_raw_live_site_with_ip(
@@ -2412,18 +2444,18 @@ async fn fetch_raw_live_site_with_ip(
     link_mode: LinkMode,
 ) -> HttpResponse {
     let policy = request_egress();
+    let configured = serial_nat::egress::EgressPolicy::load(&state.data_dir,state.settings.read().await.retro_services_only);
+    if !policy.permitted_by(&configured) { return egress_denied(); }
     let restricted = policy.restricted();
-    let selected = match policy {
-        serial_nat::egress::EgressPolicy::Direct => None,
-        serial_nat::egress::EgressPolicy::Socks5(list) if list.len() == 1 && ip_override.is_none() => Some(list[0]),
+    let proxies = match &policy {
+        serial_nat::egress::EgressPolicy::Direct => &[][..],
+        serial_nat::egress::EgressPolicy::Socks5(list) if !list.is_empty() && ip_override.is_none() => list.as_slice(),
         _ => return egress_denied(),
     };
     let cache_url = format!("http://{host}{path_and_query}");
     let mut cache_key = if restricted { None } else { crate::raw_cache::key(req, &cache_url, "live-raw", ip_override) };
     if cache_key.is_some() && raw_cache_lan_destination(&cache_url, ip_override).await { cache_key = None; }
-    let client = if let Some(proxy) = selected {
-        match build_socks_http_client(proxy) { Ok(client) => client, Err(_) => return egress_denied() }
-    } else if let Some(ip) = ip_override {
+    let client = if let Some(ip) = ip_override {
         match build_domain_ip_client(host, ip) {
             Ok(client) => client,
             Err(error) => {
@@ -2449,21 +2481,21 @@ async fn fetch_raw_live_site_with_ip(
     } else {
         (&https_url, &http_url, 12)
     };
-    let upstream = match client
-        .get(primary_url)
-        .header("User-Agent", "RetroWeb/0.3 raw live passthrough")
-        .timeout(Duration::from_secs(primary_timeout))
-        .send()
-        .await
-    {
-        Ok(response) => Ok(response),
-        Err(_) => {
-            client
-                .get(fallback_url)
-                .header("User-Agent", "RetroWeb/0.3 raw live passthrough")
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await
+    let send = |client: reqwest::Client, url: &str, seconds| client
+        .get(url).header("User-Agent", "RetroWeb/0.3 raw live passthrough")
+        .timeout(Duration::from_secs(seconds));
+    let builder = || crate::ape_net::http_client_builder()
+        .connect_timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::limited(6));
+    let upstream = if proxies.is_empty() {
+        match send(client.clone(), primary_url, primary_timeout).send().await {
+            Ok(response) => Ok(response),
+            Err(_) => send(client, fallback_url, 10).send().await,
+        }
+    } else {
+        match send_via_socks(proxies, builder, |c| send(c, primary_url, primary_timeout)).await {
+            Ok(response) => Ok(response),
+            Err(_) => send_via_socks(proxies, builder, |c| send(c, fallback_url, 10)).await,
         }
     };
 
@@ -3832,11 +3864,81 @@ mod egress_transport_tests {
             assert!(request.starts_with(b"GET /test HTTP/1.1"));
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nretro-ok").await.unwrap();
         });
-        let client=build_socks_http_client(selected).unwrap();
-        let response=client.get("http://isolation.invalid/test").timeout(std::time::Duration::from_secs(5)).send().await.unwrap();
-        assert_eq!(response.text().await.unwrap(),"retro-ok");
+        let unavailable = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead = match unavailable.local_addr().unwrap(){std::net::SocketAddr::V4(a)=>a,_=>unreachable!()};
+        drop(unavailable);
+        let dir = std::env::temp_dir().join(format!("retroweb-socks-http-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("proxylist.txt"), format!("{dead}\n{selected}\n")).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.data_dir = dir.to_string_lossy().into_owned();
+        let state = AppState::new(&cfg, reqwest::Client::new()).unwrap();
+        let req = ParsedRequest { method: "GET".into(), raw_target: "/test".into(), version: "HTTP/1.0".into(),
+            headers: Default::default(), body: Vec::new(), target: TargetKind::Origin { path_and_query: "/test".into() } };
+        let response = REQUEST_EGRESS.scope(serial_nat::egress::EgressPolicy::Socks5(vec![dead, selected]),
+            fetch_direct_raw_endpoint(&state, "http://isolation.invalid/test", "isolation.invalid", None, &req, LinkMode::ForwardProxy)).await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"retro-ok");
+        // Removal or an empty list must not allow a stale pool or direct egress.
+        std::fs::write(dir.join("proxylist.txt"), "").unwrap();
+        for policy in [serial_nat::egress::EgressPolicy::Direct, serial_nat::egress::EgressPolicy::Socks5(vec![dead, selected])] {
+            let response = REQUEST_EGRESS.scope(policy, fetch_direct_raw_endpoint(&state, "http://isolation.invalid/test",
+                "isolation.invalid", None, &req, LinkMode::ForwardProxy)).await;
+            assert_eq!(response.status, 403);
+        }
+        let _ = std::fs::remove_dir_all(dir);
         server.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn socks_http_local_dns_fallback_still_tunnels() {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let selected = match proxy.local_addr().unwrap() { std::net::SocketAddr::V4(a) => a, _ => unreachable!() };
+        let canary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = canary.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for remote_dns in [true, false] {
+                let (mut stream, _) = proxy.accept().await.unwrap();
+                let mut greeting = [0; 3];
+                stream.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(greeting, [5,1,0]);
+                stream.write_all(&[5,0]).await.unwrap();
+                let mut hdr = [0; 4];
+                stream.read_exact(&mut hdr).await.unwrap();
+                assert_eq!(&hdr[..3], &[5,1,0]);
+                if remote_dns {
+                    assert_eq!(hdr[3], 3);
+                    let len = stream.read_u8().await.unwrap();
+                    let mut hostname = vec![0; len as usize];
+                    stream.read_exact(&mut hostname).await.unwrap();
+                    assert_eq!(hostname, b"localhost");
+                    assert_eq!(stream.read_u16().await.unwrap(), port);
+                    stream.write_all(&[5,4,0,1,0,0,0,0,0,0]).await.unwrap();
+                } else {
+                    let len = match hdr[3] { 1 => 4, 4 => 16, _ => panic!("expected locally resolved IP") };
+                    let mut ip = vec![0; len];
+                    stream.read_exact(&mut ip).await.unwrap();
+                    if len == 4 { assert_eq!(ip, [127,0,0,1]); }
+                    else { assert_eq!(ip, std::net::Ipv6Addr::LOCALHOST.octets()); }
+                    assert_eq!(stream.read_u16().await.unwrap(), port);
+                    stream.write_all(&[5,0,0,1,127,0,0,1,0,80]).await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                        assert!(request.len() < 8192);
+                    }
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+                }
+            }
+        });
+        let result = tokio::time::timeout(Duration::from_secs(5), send_via_socks(&[selected],
+            || crate::ape_net::http_client_builder().connect_timeout(Duration::from_secs(2)),
+            |c| c.get(format!("http://localhost:{port}/test")))).await.unwrap().unwrap();
+        assert_eq!(result.text().await.unwrap(), "ok");
+        server.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(100), canary.accept()).await.is_err());
+    }
+
 }
 
 #[cfg(test)]
@@ -3846,9 +3948,9 @@ async fn socks_http_failure_never_connects_directly() {
     let unavailable=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let selected=match unavailable.local_addr().unwrap(){std::net::SocketAddr::V4(a)=>a,_=>unreachable!()};
     drop(unavailable);
-    let client=build_socks_http_client(selected).unwrap();
     let url=format!("http://{}/test",canary.local_addr().unwrap());
-    assert!(client.get(url).timeout(std::time::Duration::from_secs(2)).send().await.is_err());
+    assert!(send_via_socks(&[selected], || crate::ape_net::http_client_builder()
+        .connect_timeout(Duration::from_secs(2)), |c| c.get(&url)).await.is_err());
     assert!(tokio::time::timeout(std::time::Duration::from_millis(100),canary.accept()).await.is_err());
 }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline end-to-end ProtoWeb misses and Wayback redirects through the release APE."""
 import concurrent.futures, hashlib, http.client, http.server, json, os, pathlib, socket, socketserver, subprocess, sys, tempfile, threading, time, urllib.parse
-binary=str(pathlib.Path(sys.argv[1]).resolve()); records=[]; archive=[]; lock=threading.Lock()
+binary=str(pathlib.Path(sys.argv[1]).resolve()); restricted="--restricted" in sys.argv[2:]; records=[]; archive=[]; lock=threading.Lock()
 class Server(socketserver.ThreadingTCPServer):allow_reuse_address=True;daemon_threads=True
 class Proto(http.server.BaseHTTPRequestHandler):
  def log_message(self,*a):pass
@@ -48,6 +48,9 @@ with tempfile.TemporaryDirectory(prefix='retroweb-archive-test-') as tmp:
  for s in (pw,wb):threading.Thread(target=s.serve_forever,daemon=True).start()
  # A legacy cache previously stored the target page under the wrong host.
  d=data/'cache'/'wayback'/'1998'/'amd.test';d.mkdir(parents=True);key=hashlib.sha256(b'http://amd.test/').hexdigest()
+ # An empty proxy list intentionally blocks arbitrary Internet access, but
+ # the trusted archive upstreams must continue to be reached directly.
+ if restricted:(data/'proxylist.txt').write_text('# no working SOCKS endpoints\n')
  (d/(key+'.body')).write_bytes(b'LEGACY-WRONG-BASE');(d/(key+'.meta.json')).write_text(json.dumps({'original_url':'http://amd.test/','host':'amd.test','requested_era':'1998','snapshot_ts':'1998','status':200,'content_type':'text/html','redirect_location':None,'cached_unix':1}))
  p=port();cfg=root/'config.toml';cfg.write_text(f'listen="127.0.0.1:{p}"\ndata_dir="{data}"\nmail_enabled=false\nbrowservice_enabled=false\nrss_feeds=[]\nmodem_profile="unlimited"\ndefault_era="1998"\nauto_era=false\npipeline_order=["real_protoweb","archive_org"]\nprotoweb_proxy="127.0.0.1:{pw.server_address[1]}"\n')
  log=(root/'log').open('w+');env=dict(os.environ,NO_COLOR='1',RETROWEB_TEST_WAYBACK_ORIGIN='http://127.0.0.1:'+str(wb.server_address[1]));proc=subprocess.Popen(['/bin/sh',binary,'run','-c',str(cfg)],cwd=root,stdout=log,stderr=subprocess.STDOUT,env=env)
@@ -83,6 +86,7 @@ with tempfile.TemporaryDirectory(prefix='retroweb-archive-test-') as tmp:
   st,h,b=request(p,'http://external.test/start');assert st==302 and h['location']=='http://live-target.test/start',(st,h,b)
   # No state-changing POST is replayed to Wayback.
   before=len(archive); prior=count('many.test');st,_,_=request(p,'http://many.test/post',method='POST',body=b'x=1');assert st==405 and len(archive)==before and count('many.test')==prior and not any(r[0]=='POST' and 'many.test' in r[1] for r in records),(st,records)
+  if restricted:print('PASS: trusted archives remain directly reachable with an empty SOCKS pool')
   print('PASS: session-scoped missing hosts, single-flight, safe page failures, Wayback selection/redirects, year/portal, legacy cache, POST safety')
  finally:
   proc.terminate()

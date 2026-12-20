@@ -294,7 +294,7 @@ struct TcpConn {
     key: ConnKey,
     state: TcpState,
     stream: Option<TcpStream>,
-    socks: Option<crate::socks5::Handshake>,
+    socks: Option<crate::socks5::ConnectAttempts>,
 
     // Sequence tracking (our side = remote -> guest, peer side = guest -> remote).
     snd_una: u32,
@@ -1051,7 +1051,7 @@ impl TcpProxy {
     {
         let identity = self.dns_names.as_ref().and_then(|names| names.lock().unwrap().lookup(key.remote_ip).cloned());
         let actual_ip = identity.as_ref().and_then(|(_, ip)| *ip).unwrap_or(key.remote_ip);
-        let mut target = if !self.direct_network && self.transparent_http_proxy.is_some() && key.remote_port == 21 {
+        let target = if !self.direct_network && self.transparent_http_proxy.is_some() && key.remote_port == 21 {
             self.transparent_http_proxy.unwrap()
         } else if !self.direct_network && self.transparent_http_proxy.is_some() && crate::ftp_intercept::is_passive(self.ftp_bridge_id,key.remote_ip,key.remote_port,self.gateway_ip) {
             SocketAddrV4::new(Ipv4Addr::LOCALHOST,key.remote_port)
@@ -1078,6 +1078,7 @@ impl TcpProxy {
         }
 
         let mut socks = None;
+        let mut proxy_stream = None;
         if self.egress_policy.restricted() {
             let intercepted = !self.direct_network && (
                 self.transparent_mail_proxy.is_some_and(|m| [(m.smtp,[25,2525]),(m.pop3,[110,1110]),(m.imap,[143,1143])].iter().any(|(port,aliases)| port.is_some_and(|p| target==SocketAddrV4::new(Ipv4Addr::LOCALHOST,p) && (aliases.contains(&key.remote_port)||key.remote_port==p)))) ||
@@ -1089,11 +1090,11 @@ impl TcpProxy {
             );
             if !intercepted {
                 if let crate::egress::EgressPolicy::Socks5(list) = &self.egress_policy {
-                    if let Some(proxy) = list.first() {
-                        let host = identity.as_ref().map(|(name,_)| name.clone()).unwrap_or_else(||key.remote_ip.to_string());
-                        let (host,port) = if key.remote_port == 53 && key.remote_ip == self.gateway_ip { (self.dns_target.ip().to_string(),self.dns_target.port()) } else { (host,key.remote_port) };
-                        socks = crate::socks5::Handshake::new(&host, port).ok();
-                        target = *proxy;
+                    let host = identity.as_ref().map(|(name,_)| name.clone()).unwrap_or_else(||key.remote_ip.to_string());
+                    let (host,port) = if key.remote_port == 53 { (self.dns_target.ip().to_string(),self.dns_target.port()) } else { (host,key.remote_port) };
+                    if let Ok((stream, attempts)) = crate::socks5::ConnectAttempts::new(list, host, port, identity.as_ref().and_then(|(_, ip)| *ip)) {
+                        proxy_stream = Some(stream);
+                        socks = Some(attempts);
                     }
                 }
                 if socks.is_none() {
@@ -1103,7 +1104,7 @@ impl TcpProxy {
             }
         }
 
-        let (stream, connected_now) = match connect_nonblocking(target) {
+        let (stream, connected_now) = match proxy_stream.map(|stream| Ok((stream, false))).unwrap_or_else(|| connect_nonblocking(target)) {
             Ok(pair) => pair,
             Err(e) => {
                 if self.verbose {
@@ -1331,6 +1332,13 @@ impl TcpProxy {
             match conn.state {
                 TcpState::HostConnecting => {
                     if now.duration_since(conn.created_at) >= CONNECT_TIMEOUT {
+                        if let Some(attempts) = conn.socks.as_mut() {
+                            if let Ok(stream) = attempts.retry() {
+                                conn.stream = Some(stream);
+                                conn.created_at = now;
+                                continue;
+                            }
+                        }
                         if verbose {
                             eprintln!(
                                 "[serial-nat] TCP outbound connect timeout {}:{}",
@@ -1377,6 +1385,13 @@ impl TcpProxy {
                                 emit_ip(key.remote_ip, key.guest_ip, PROTO_TCP, &syn_ack);
                             }
                             ConnectStatus::Failed(e) => {
+                                if let Some(attempts) = conn.socks.as_mut() {
+                                    if let Ok(stream) = attempts.retry() {
+                                        conn.stream = Some(stream);
+                                        conn.created_at = now;
+                                        continue;
+                                    }
+                                }
                                 if verbose {
                                     eprintln!(
                                         "[serial-nat] TCP outbound connect {}:{} failed: {e}",
@@ -1696,6 +1711,72 @@ pub(crate) fn check_nonblocking_connect(stream: &TcpStream) -> ConnectStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restricted_tcp_retries_rejected_proxy_before_guest_syn_ack() {
+        let rejected = TcpListener::bind("127.0.0.1:0").unwrap();
+        let working = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = |l: &TcpListener| match l.local_addr().unwrap() { SocketAddr::V4(a) => a, _ => unreachable!() };
+        let pool = vec![addr(&rejected), addr(&working)];
+        let reject = std::thread::spawn(move || {
+            let (mut stream, _) = rejected.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            stream.write_all(&[5, 255]).unwrap();
+        });
+        let accept = std::thread::spawn(move || {
+            let (mut stream, _) = working.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).unwrap();
+            stream.write_all(&[5, 0]).unwrap();
+            let mut request = [0; 10];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(request, [5,1,0,1,192,0,2,42,48,57]);
+            stream.write_all(&[5,0,0,1,127,0,0,1,0,0]).unwrap();
+        });
+        let guest = Ipv4Addr::new(10,3,3,7);
+        let gateway = Ipv4Addr::new(10,3,3,1);
+        let target = Ipv4Addr::new(192,0,2,42);
+        let mut tcp = TcpProxy::new(guest, gateway, SocketAddrV4::new(gateway,53), 1500, None, false, None, false, &[], false).unwrap();
+        tcp.set_egress_policy(crate::egress::EgressPolicy::Socks5(pool));
+        let syn = build_tcp_segment(TcpBuildArgs { src_ip: guest, dst_ip: target, src_port: 50001, dst_port: 12345, seq: 1, ack: 0, flags: FLAG_SYN, window: 2048, mss: Some(512), payload: &[] });
+        let mut frames = Vec::new();
+        tcp.handle_guest_tcp(guest, target, &syn, Instant::now(), &mut |_,_,_,p| frames.push(p.to_vec()));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while frames.is_empty() && Instant::now() < deadline {
+            tcp.poll(Instant::now(), |_,_,_,p| frames.push(p.to_vec()));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(frames.len(), 1);
+        assert_eq!(TcpSegment::parse(target,guest,&frames[0]).unwrap().flags, FLAG_SYN | FLAG_ACK);
+        reject.join().unwrap();
+        accept.join().unwrap();
+    }
+
+    #[test]
+    fn restricted_policy_keeps_intercepted_local_http_available_with_empty_pool() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = match listener.local_addr().unwrap() { SocketAddr::V4(a) => a, _ => unreachable!() };
+        listener.set_nonblocking(true).unwrap();
+        let guest = Ipv4Addr::new(10,3,3,7);
+        let gateway = Ipv4Addr::new(10,3,3,1);
+        let target = Ipv4Addr::new(192,0,2,42);
+        let mut tcp = TcpProxy::new(guest,gateway,SocketAddrV4::new(gateway,53),1500,Some(local),true,None,false,&[],false).unwrap();
+        let policy = crate::egress::EgressPolicy::Socks5(vec![]);
+        tcp.set_egress_policy(policy.clone());
+        let syn = build_tcp_segment(TcpBuildArgs { src_ip: guest, dst_ip: target, src_port: 50001, dst_port: 80, seq: 1, ack: 0, flags: FLAG_SYN, window: 2048, mss: Some(512), payload: &[] });
+        tcp.handle_guest_tcp(guest,target,&syn,Instant::now(),&mut |_,_,_,_| {});
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let peer = loop {
+            if let Ok((_, peer)) = listener.accept() { break peer; }
+            assert!(Instant::now() < deadline);
+            tcp.poll(Instant::now(), |_,_,_,_| {});
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(connection_policy(peer, SocketAddr::V4(local)), Some(policy));
+    }
 
     #[test]
     fn guest_ack_tracks_byte_ranges_and_not_unrelated_tabs() {
