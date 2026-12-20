@@ -98,6 +98,35 @@ fn seed_once_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
 
 fn seed_once(path: &Path, contents: &str) -> io::Result<()> { seed_once_bytes(path, contents.as_bytes()) }
 
+// Git checkouts can supply LF or CRLF. DOS terminals need a carriage
+// return for each new line. Work on bytes to keep CP437 and RIP intact.
+fn terminal_art(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte == b'\n' && out.last() != Some(&b'\r') { out.push(b'\r'); }
+        out.push(byte);
+    }
+    out
+}
+
+fn seed_art(path: &Path, stock: &[u8], previous: &[&[u8]]) -> io::Result<()> {
+    let wanted = terminal_art(stock);
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return seed_once_bytes(path, &wanted),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.is_file() || meta.len() > 128 * 1024 => return Ok(()),
+        _ => {}
+    }
+    let existing = fs::read(path)?;
+    if existing == wanted { return Ok(()); }
+    let normalized = terminal_art(&existing);
+    // Repair only recognized stock files. Never convert custom artwork.
+    if normalized == wanted || previous.iter().any(|old| !old.is_empty() && terminal_art(old) == normalized) {
+        fs::write(path, wanted)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn seed_bbs_files(root: &Path) -> io::Result<()> {
     let _seed_guard = SEED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let board = root.join("bbs");
@@ -110,7 +139,7 @@ pub(crate) fn seed_bbs_files(root: &Path) -> io::Result<()> {
     let vault = board.join("files");
     fs::create_dir_all(&art)?;
     // Separate file keeps all existing classic RIP and custom artwork intact.
-    seed_once_bytes(&art.join("desktop.rip"), include_bytes!("../assets/bbs-desktop/main.rip"))?;
+    seed_art(&art.join("desktop.rip"), include_bytes!("../assets/bbs-desktop/main.rip"), &[])?;
     fs::create_dir_all(&vault)?;
     for (name, data) in [
         ("welcome.ans", &include_bytes!("../assets/bbs-classic/welcome.ans")[..]),
@@ -121,7 +150,7 @@ pub(crate) fn seed_bbs_files(root: &Path) -> io::Result<()> {
         ("files.ans", &include_bytes!("../assets/bbs-classic/files.ans")[..]),
         ("callers.ans", &include_bytes!("../assets/bbs-classic/callers.ans")[..]),
     ] {
-        // Upgrade only byte-for-byte stock artwork from the previous release;
+        // Recognize earlier stock artwork independent of checkout line endings;
         // any sysop-modified file, even one byte different, is left untouched.
         let old: &[u8] = match name {
             "welcome.ans" => include_bytes!("../assets/bbs-classic/previous/welcome.ans"),
@@ -162,9 +191,7 @@ pub(crate) fn seed_bbs_files(root: &Path) -> io::Result<()> {
             "main.rip" => include_bytes!("../assets/bbs-classic/previous-v6/main.rip"),
             _ => &[],
         };
-        if fs::read(&path).map(|b| b == old || (!old_v2.is_empty() && b == old_v2) || (!old_v3.is_empty() && b == old_v3) || (!old_v4.is_empty() && b == old_v4) || (!old_v5.is_empty() && b == old_v5) || (!old_v6.is_empty() && b == old_v6)).unwrap_or(false) {
-            fs::write(&path, data)?;
-        } else { seed_once_bytes(&path, data)?; }
+        seed_art(&path, data, &[old, old_v2, old_v3, old_v4, old_v5, old_v6])?;
     }
     seed_once(&board.join("bulletins.txt"), "WELCOME TO THE RETROWEB EXCHANGE\n\nBe excellent to your fellow callers. Messages and caller names are public.\n\nVisit the File Vault for XMODEM downloads and the Arcade for door games.\nSysops: edit data/bbs/bulletins.txt to change this bulletin.\n")?;
     seed_once(&vault.join("WELCOME.TXT"), "Welcome to the RetroWeb BBS!\r\n\r\nThis is a sample file from the File Vault. The sysop can place more\r\nfiles in data/bbs/files/. Downloads use XMODEM checksum or CRC.\r\n")?;
@@ -870,6 +897,28 @@ mod tests {
         assert!(!is_bbs_number("42"));
         assert!(!is_bbs_number("12025550145"));
     }
+    #[test]
+    fn stock_art_repairs_lf_without_changing_custom_bytes() {
+        assert_eq!(terminal_art(b"\x1b[0m\xc9\n\xcd\r\n\rX"), b"\x1b[0m\xc9\r\n\xcd\r\n\rX");
+        let dir = std::env::temp_dir().join(format!("retroweb-art-eol-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        seed_bbs_files(&dir).unwrap();
+        let art = dir.join("bbs/art");
+        let mut originals = Vec::new();
+        for entry in fs::read_dir(&art).unwrap() {
+            let path = entry.unwrap().path();
+            let bytes = fs::read(&path).unwrap();
+            assert!(bytes.windows(2).any(|w| w == b"\r\n"));
+            assert_eq!(terminal_art(&bytes), bytes);
+            fs::write(&path, bytes.iter().copied().filter(|&b| b != b'\r').collect::<Vec<_>>()).unwrap();
+            originals.push((path, bytes));
+        }
+        seed_bbs_files(&dir).unwrap();
+        for (path, bytes) in originals { assert_eq!(fs::read(path).unwrap(), bytes); }
+        fs::write(art.join("desktop.rip"), b"!|*\ncustom\n").unwrap();
+        seed_bbs_files(&dir).unwrap();
+        assert_eq!(fs::read(art.join("desktop.rip")).unwrap(), b"!|*\ncustom\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test] fn stock_pixel_art_is_upgraded_but_custom_art_is_preserved() {
         let dir = std::env::temp_dir().join(format!("retroweb-bbs-art-upgrade-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         let art = dir.join("bbs/art"); fs::create_dir_all(&art).unwrap();
@@ -878,8 +927,8 @@ mod tests {
             ("main.rip", &include_bytes!("../assets/bbs-classic/previous-v4/main.rip")[..]),
         ] { fs::write(art.join(name), old).unwrap(); }
         seed_bbs_files(&dir).unwrap();
-        assert_eq!(fs::read(art.join("welcome.ans")).unwrap(), include_bytes!("../assets/bbs-classic/welcome.ans"));
-        assert_eq!(fs::read(art.join("main.rip")).unwrap(), include_bytes!("../assets/bbs-classic/main.rip"));
+        assert_eq!(fs::read(art.join("welcome.ans")).unwrap(), terminal_art(include_bytes!("../assets/bbs-classic/welcome.ans")));
+        assert_eq!(fs::read(art.join("main.rip")).unwrap(), terminal_art(include_bytes!("../assets/bbs-classic/main.rip")));
         fs::write(art.join("welcome.ans"), b"custom welcome").unwrap();
         fs::write(art.join("main.rip"), b"custom RIP").unwrap();
         seed_bbs_files(&dir).unwrap();

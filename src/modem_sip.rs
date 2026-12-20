@@ -1819,7 +1819,7 @@ mod tests {
         // Exercise the same service and byte port used by an answered SIP call.
         for input in [
             &b"N\rPathTester\rpassword123\rpassword123\rD\r0\rG\r"[..],
-            &b"L\rPathTester\rpassword123\rD\r0\rG\r"[..],
+            &b"L\rPathTester\rpassword123\rV\rR\rV\rA\rD\r0\rG\r"[..],
         ] {
             let pipe = Arc::new(BytePipe::default());
             pipe.push_from_modem(input);
@@ -1831,6 +1831,11 @@ mod tests {
             let bytes = pipe.take_to_modem(usize::MAX);
             let output = String::from_utf8_lossy(&bytes);
             assert!(output.contains("Welcome, PathTester!"), "{output}");
+            if input.starts_with(b"L") {
+                assert!(output.contains("ANSI display selected."));
+                assert!(output.contains("!|*\r\n!|v0000HR9P\r\n!|w0012271610\r\n"));
+                assert!(output.contains("\x1b[0m\x1b[2J\x1b[H\r\n"));
+            }
             assert!(output.contains("Canonical Test Door"), "{output}");
             assert!(dir.join("bbs/accounts.json").is_file());
             assert!(!dir.join("bbs/bbs-doors").exists());
