@@ -497,6 +497,17 @@ fn handle_modem_byte(
     true
 }
 
+/// Raw calls need a usable network path rather than silently switching to
+/// transparent services. The probe never bypasses the configured SOCKS pool.
+pub(crate) fn raw_dial_available(policy: &serial_nat::egress::EgressPolicy) -> bool {
+    use serial_nat::egress::EgressPolicy;
+    match policy {
+        EgressPolicy::Direct => true,
+        EgressPolicy::RetroOnly => false,
+        EgressPolicy::Socks5(proxies) => serial_nat::socks5::reachable_for_raw_dial(proxies),
+    }
+}
+
 /// Run a PPP session with the profile the dialling table asks for.
 ///
 /// The table describes *what* the session does; the link profile says how
@@ -522,19 +533,35 @@ pub(crate) fn run_ppp_profile(
     } else {
         None
     };
+    if profile.direct_network && !raw_dial_available(&policy) {
+        tracing::info!("raw PPP dial refused: no permitted network path");
+        write_result(port, b"BUSY")?;
+        return Ok(());
+    }
+    // A configured policy change while probing must not weaken the dial.
+    if profile.direct_network {
+        if let Some((dir, retro_only, state)) = policy_source {
+            let current = state.map_or(Some(retro_only), |state| state.settings.try_read().ok().map(|settings| settings.retro_services_only));
+            if current.is_none_or(|retro_only| serial_nat::egress::EgressPolicy::load(dir, retro_only) != policy) {
+                write_result(port, b"BUSY")?;
+                return Ok(());
+            }
+        }
+    }
     let restricted = policy.restricted();
+    let intercepted = !profile.direct_network;
     run_ppp_service_with_policy(
         port,
         baud_rate,
         shaped,
-        (restricted || profile.transparent_http_proxy).then_some(transparent_http_proxy),
-        restricted || profile.proxy_8080,
-        if profile.transparent_mail_proxy {
+        (intercepted && (restricted || profile.transparent_http_proxy)).then_some(transparent_http_proxy),
+        intercepted && (restricted || profile.proxy_8080),
+        if intercepted && profile.transparent_mail_proxy {
             transparent_mail_proxy
         } else {
             None
         },
-        profile.direct_network && !restricted,
+        profile.direct_network,
         if restricted || profile.direct_network {
             None
         } else {
@@ -582,12 +609,11 @@ pub(crate) fn run_ppp_service_with_policy(
     config.link_mode = LinkMode::Ppp;
     config.guest_ip = Ipv4Addr::new(10, 3, 3, 7);
     config.gateway_ip = Ipv4Addr::new(10, 3, 3, 1);
-    config.dns_target = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53);
     config.mtu = 1500;
     config.transparent_http_proxy = transparent_http_proxy;
     config.transparent_http_proxy_8080 = proxy_8080;
     config.transparent_mail_proxy = transparent_mail_proxy;
-    config.direct_network = direct_network && !egress_policy.restricted();
+    config.direct_network = direct_network;
     let browservice_port = if egress_policy.restricted() { None } else { browservice_port };
     let initial_policy = egress_policy.clone();
     let mut policy_checked = Instant::now();
@@ -952,6 +978,74 @@ mod tests {
         PppFrameShaper, SerialPortAdapter,
     };
     use crate::config::DialProgramRoute;
+
+    #[test]
+    fn raw_dials_return_busy_without_permitted_proxy_and_connect_when_available() {
+        use super::{run_ppp_profile, ModemPort};
+        use crate::dial_plan::PppProfile;
+        use serial_nat::egress::EgressPolicy;
+        use std::{io::{self, Read, Write}, net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener}, sync::atomic::AtomicBool, time::Duration};
+
+        #[derive(Default)]
+        struct RecordingPort(Vec<u8>);
+        impl Read for RecordingPort {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { Ok(0) }
+        }
+        impl Write for RecordingPort {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> { self.0.extend_from_slice(data); Ok(data.len()) }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        impl ModemPort for RecordingPort {
+            fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>> { Err(io::Error::from(io::ErrorKind::Unsupported)) }
+        }
+
+        let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(dead) = unavailable.local_addr().unwrap() else { unreachable!() };
+        drop(unavailable);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(working) = listener.local_addr().unwrap() else { unreachable!() };
+        let server = std::thread::spawn(move || {
+            // One availability probe for each raw profile; no guest data.
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut greeting = [0; 3];
+                stream.read_exact(&mut greeting).unwrap();
+                assert_eq!(greeting, [5,1,0]);
+                stream.write_all(&[5,0]).unwrap();
+                let mut request = [0; 10];
+                stream.read_exact(&mut request).unwrap();
+                assert_eq!(request, [5,1,0,1,1,1,1,1,1,187]);
+                stream.write_all(&[5,0,0,1,127,0,0,1,0,0]).unwrap();
+            }
+        });
+        let link = crate::config::RuntimeSettings::from_config(&crate::config::Config::default()).modem_link_profile;
+        let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080);
+        // Stop immediately after CONNECT: admission and result codes, not a modem session.
+        let stop = AtomicBool::new(true);
+        for profile in [PppProfile::raw_shaped(), PppProfile::raw_unshaped()] {
+            for (policy, expected) in [
+                (EgressPolicy::RetroOnly, b"\r\nBUSY\r\n".as_slice()),
+                (EgressPolicy::Socks5(vec![]), b"\r\nBUSY\r\n"),
+                (EgressPolicy::Socks5(vec![dead]), b"\r\nBUSY\r\n"),
+                (EgressPolicy::Socks5(vec![dead, working]), b"\r\nCONNECT\r\n"),
+                (EgressPolicy::Direct, b"\r\nCONNECT\r\n"),
+            ] {
+                let mut port = RecordingPort::default();
+                run_ppp_profile(&mut port, 115200, profile, link, local, None, Some(88),
+                    policy, None, &stop).unwrap();
+                assert_eq!(port.0, expected);
+            }
+        }
+        server.join().unwrap();
+        // Existing transparent profiles still accept calls in no-sites mode.
+        for profile in [PppProfile::full_shaped(), PppProfile::transparent_only()] {
+            let mut port = RecordingPort::default();
+            run_ppp_profile(&mut port, 115200, profile, link, local, None, Some(88),
+                EgressPolicy::RetroOnly, None, &stop).unwrap();
+            assert_eq!(port.0, b"\r\nCONNECT\r\n");
+        }
+    }
 
     #[test]
     fn ppp_service_emits_connect_and_finishes_lcp_ipcp_handshake() {

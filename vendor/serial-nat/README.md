@@ -10,7 +10,7 @@ Connect any vintage computer, retro emulator, or serial embedded device (ELKS Li
 - **Async PPP (`--ppp`, RFC 1661 / RFC 1662 / RFC 1332):** HDLC async framing + 16-bit CCITT FCS, full LCP negotiation (MRU, ACCM, Magic-Number, PFC, ACFC, Echo-Request/Reply, Protocol-Reject), and IPCP IPv4 + primary/secondary DNS assignment.
 - **Userspace IPv4 NAT & Port Forwarding:**
   - Outbound TCP & UDP NAT over standard OS sockets (no `root`, no kernel `slattach`/`pppd`, no TUN/TAP).
-  - Virtual gateway ICMP Echo (ping) + TCP/UDP `:53` DNS proxy forwarding to an upstream resolver (`--dns`).
+  - Virtual gateway ICMP Echo (ping) + TCP/UDP `:53` DNS proxy using authenticated DNS-over-HTTPS by default (Cloudflare, then Quad9); `--dns` explicitly selects a legacy upstream.
   - Inbound port forwarding (`-L HOST_PORT:GUEST_PORT`) so your host can `telnet`, `ftp`, or browse a guest web server on `127.0.0.1`.
   - Automatic TCP MSS clamping (`<= 512`) and configurable inter-byte TX pacing (`--tx-gap-us`) for non-FIFO 8250/16450 UARTs.
 

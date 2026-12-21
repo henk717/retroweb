@@ -16,3 +16,5 @@ pub mod udp;
 pub mod egress;
 
 pub mod socks5;
+
+pub mod secure_dns;

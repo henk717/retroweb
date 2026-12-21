@@ -76,17 +76,11 @@ async fn socks_connect(proxy: std::net::SocketAddrV4, host: &str, port: u16) -> 
     }).await.map_err(|_| ())?
 }
 
-/// Connect only via configured SOCKS endpoints. Resolve locally only after
-/// remote-name CONNECTs fail, and still tunnel the resulting IP via SOCKS.
+/// Resolve with DoH and connect only via configured SOCKS endpoints.
 async fn socks_connect_pool(proxies: &[std::net::SocketAddrV4], host: &str, port: u16) -> Result<(TcpStream, std::net::SocketAddrV4, String), ()> {
-    for &proxy in proxies {
-        if let Ok(stream) = socks_connect(proxy, host, port).await {
-            return Ok((stream, proxy, host.to_string()));
-        }
-    }
-    if proxies.is_empty() || host.parse::<std::net::IpAddr>().is_ok() { return Err(()); }
-    let addrs = tokio::time::timeout(Duration::from_secs(3), crate::ape_net::resolve_host_once(host, port)).await.map_err(|_| ())?.map_err(|_| ())?;
-    for ip in addrs.into_iter().filter_map(|addr| match addr.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None }).take(8) {
+    if proxies.is_empty() { return Err(()); }
+    let addrs = tokio::time::timeout(Duration::from_secs(8), serial_nat::secure_dns::lookup_ipv4(host)).await.map_err(|_| ())?.map_err(|_| ())?;
+    for ip in addrs.into_iter().take(8) {
         let address = ip.to_string();
         for &proxy in proxies {
             if let Ok(stream) = socks_connect(proxy, &address, port).await {
@@ -297,8 +291,7 @@ async fn ftp_socks_transport_roundtrip() {
         for port in [21u16,49152] {
             let (mut s,_)=listener.accept().await.unwrap();
             let mut g=[0u8;3];s.read_exact(&mut g).await.unwrap();assert_eq!(g,[5,1,0]);s.write_all(&[5,0]).await.unwrap();
-            let mut h=[0u8;5];s.read_exact(&mut h).await.unwrap();assert_eq!(&h[..4],&[5,1,0,3]);
-            let mut n=vec![0;h[4] as usize];s.read_exact(&mut n).await.unwrap();assert_eq!(n,b"ftp.invalid");assert_eq!(s.read_u16().await.unwrap(),port);
+            let mut h=[0u8;8];s.read_exact(&mut h).await.unwrap();assert_eq!(h,[5,1,0,1,192,0,2,42]);assert_eq!(s.read_u16().await.unwrap(),port);
             s.write_all(&[5,0,0,1,127,0,0,1,0,0]).await.unwrap();s.write_all(b"test").await.unwrap();
         }
     });
@@ -306,9 +299,9 @@ async fn ftp_socks_transport_roundtrip() {
     let dead = match unavailable.local_addr().unwrap(){std::net::SocketAddr::V4(a)=>a,_=>unreachable!()};
     drop(unavailable);
     for port in [21u16,49152] {
-        let (mut s, selected, host)=socks_connect_pool(&[dead, proxy],"ftp.invalid",port).await.unwrap();
+        let (mut s, selected, host)=socks_connect_pool(&[dead, proxy],"192.0.2.42",port).await.unwrap();
         assert_eq!(selected,proxy);
-        assert_eq!(host,"ftp.invalid");
+        assert_eq!(host,"192.0.2.42");
         let mut b=[0;4];s.read_exact(&mut b).await.unwrap();assert_eq!(&b,b"test");
     }
     let canary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

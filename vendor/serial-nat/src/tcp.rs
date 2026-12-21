@@ -600,6 +600,7 @@ pub struct TcpProxy {
     guest_ip: Ipv4Addr,
     gateway_ip: Ipv4Addr,
     dns_target: SocketAddrV4,
+    secure_dns: bool,
     transparent_http_proxy: Option<SocketAddrV4>,
     transparent_http_proxy_8080: bool,
     transparent_browservice_port: Option<u16>,
@@ -707,6 +708,11 @@ impl Drop for TcpProxy {
 }
 
 impl TcpProxy {
+    pub(crate) fn set_secure_dns_target(&mut self, target: Option<SocketAddrV4>) {
+        self.secure_dns = true;
+        self.dns_target = target.unwrap_or(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        self.conns.clear();
+    }
     pub(crate) fn set_egress_policy(&mut self, policy: crate::egress::EgressPolicy) { self.egress_policy = policy; }
     pub(crate) fn set_browservice_port(&mut self, port: Option<u16>) {
         self.transparent_browservice_port = port;
@@ -758,6 +764,7 @@ impl TcpProxy {
             guest_ip,
             gateway_ip,
             dns_target,
+            secure_dns: false,
             transparent_http_proxy,
             transparent_http_proxy_8080,
             transparent_browservice_port: None,
@@ -1051,7 +1058,13 @@ impl TcpProxy {
     {
         let identity = self.dns_names.as_ref().and_then(|names| names.lock().unwrap().lookup(key.remote_ip).cloned());
         let actual_ip = identity.as_ref().and_then(|(_, ip)| *ip).unwrap_or(key.remote_ip);
-        let target = if !self.direct_network && self.transparent_http_proxy.is_some() && key.remote_port == 21 {
+        let target = if self.secure_dns && key.remote_port == 53 {
+            if self.dns_target.port() == 0 {
+                self.send_syn_rst_ack(key, seg.seq, emit_ip);
+                return;
+            }
+            self.dns_target
+        } else if !self.direct_network && self.transparent_http_proxy.is_some() && key.remote_port == 21 {
             self.transparent_http_proxy.unwrap()
         } else if !self.direct_network && self.transparent_http_proxy.is_some() && crate::ftp_intercept::is_passive(self.ftp_bridge_id,key.remote_ip,key.remote_port,self.gateway_ip) {
             SocketAddrV4::new(Ipv4Addr::LOCALHOST,key.remote_port)
@@ -1080,19 +1093,34 @@ impl TcpProxy {
         let mut socks = None;
         let mut proxy_stream = None;
         if self.egress_policy.restricted() {
-            let intercepted = !self.direct_network && (
+            let intercepted = (self.secure_dns && key.remote_port == 53 && target == self.dns_target) || (!self.direct_network && (
                 self.transparent_mail_proxy.is_some_and(|m| [(m.smtp,[25,2525]),(m.pop3,[110,1110]),(m.imap,[143,1143])].iter().any(|(port,aliases)| port.is_some_and(|p| target==SocketAddrV4::new(Ipv4Addr::LOCALHOST,p) && (aliases.contains(&key.remote_port)||key.remote_port==p)))) ||
                 (crate::ftp_intercept::is_passive(self.ftp_bridge_id,key.remote_ip,key.remote_port,self.gateway_ip) && target == SocketAddrV4::new(Ipv4Addr::LOCALHOST,key.remote_port)) ||
                 (Some(target) == self.transparent_http_proxy && (matches!(key.remote_port, 21 | 80 | 443) || (key.remote_port == 8080 && self.transparent_http_proxy_8080) || (1996..=2026).contains(&key.remote_port)))
                 || (key.remote_port == 1863 && target == SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1863))
                 || aim_ppp_target(key.remote_port, false, std::env::var("RETROWEB_AIM_LISTEN").ok().as_deref()) == Some(target)
                 || xfire_ppp_target(key.remote_port, false, std::env::var("RETROWEB_XFIRE_LISTEN").ok().as_deref()) == Some(target)
-            );
+            ));
             if !intercepted {
                 if let crate::egress::EgressPolicy::Socks5(list) = &self.egress_policy {
-                    let host = identity.as_ref().map(|(name,_)| name.clone()).unwrap_or_else(||key.remote_ip.to_string());
+                    let host = if self.secure_dns {
+                        // A synthetic identity with no secure A result cannot
+                        // be resolved by a SOCKS endpoint. Internal intercepts
+                        // were handled above and still work with that identity.
+                        match identity.as_ref() {
+                            Some((_, Some(ip))) => ip.to_string(),
+                            Some((_, None)) => {
+                                self.send_syn_rst_ack(key, seg.seq, emit_ip);
+                                return;
+                            }
+                            None => key.remote_ip.to_string(),
+                        }
+                    } else {
+                        identity.as_ref().map(|(name,_)| name.clone()).unwrap_or_else(||key.remote_ip.to_string())
+                    };
                     let (host,port) = if key.remote_port == 53 { (self.dns_target.ip().to_string(),self.dns_target.port()) } else { (host,key.remote_port) };
-                    if let Ok((stream, attempts)) = crate::socks5::ConnectAttempts::new(list, host, port, identity.as_ref().and_then(|(_, ip)| *ip)) {
+                    let fallback = if key.remote_port == 53 || self.secure_dns { None } else { identity.as_ref().and_then(|(_, ip)| *ip) };
+                    if let Ok((stream, attempts)) = crate::socks5::ConnectAttempts::new(list, host, port, fallback) {
                         proxy_stream = Some(stream);
                         socks = Some(attempts);
                     }
@@ -1756,6 +1784,80 @@ mod tests {
     }
 
     #[test]
+    fn restricted_raw_ports_bypass_transparent_services_and_connect_via_socks() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(proxy_addr) = proxy.local_addr().unwrap() else { unreachable!() };
+        let intercepted = TcpListener::bind("127.0.0.1:0").unwrap();
+        intercepted.set_nonblocking(true).unwrap();
+        let SocketAddr::V4(local) = intercepted.local_addr().unwrap() else { unreachable!() };
+        let ports = [21u16, 80, 443, 1863, 8080];
+        let server = std::thread::spawn(move || {
+            for port in ports {
+                let (mut stream, _) = proxy.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut greeting = [0; 3];
+                stream.read_exact(&mut greeting).unwrap();
+                assert_eq!(greeting, [5,1,0]);
+                stream.write_all(&[5,0]).unwrap();
+                let mut request = [0;10];
+                stream.read_exact(&mut request).unwrap();
+                assert_eq!(&request[..8], &[5,1,0,1,192,0,2,42]);
+                assert_eq!(&request[8..], &port.to_be_bytes());
+                stream.write_all(&[5,0,0,1,127,0,0,1,0,0]).unwrap();
+            }
+        });
+        let guest = Ipv4Addr::new(10,3,3,7);
+        let gateway = Ipv4Addr::new(10,3,3,1);
+        let target = Ipv4Addr::new(192,0,2,42);
+        let mut tcp = TcpProxy::new(guest, gateway, SocketAddrV4::new(gateway,53), 1500,
+            Some(local), true, None, true, &[], false).unwrap();
+        tcp.set_egress_policy(crate::egress::EgressPolicy::Socks5(vec![proxy_addr]));
+        tcp.set_secure_dns_target(None);
+        for port in ports {
+            let syn = build_tcp_segment(TcpBuildArgs { src_ip: guest, dst_ip: target,
+                src_port: 50001, dst_port: port, seq: 1, ack: 0, flags: FLAG_SYN,
+                window: 2048, mss: Some(512), payload: &[] });
+            let mut frames = Vec::new();
+            tcp.handle_guest_tcp(guest,target,&syn,Instant::now(),&mut |_,_,_,p| frames.push(p.to_vec()));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while frames.is_empty() && Instant::now() < deadline {
+                tcp.poll(Instant::now(), |_,_,_,p| frames.push(p.to_vec()));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(frames.iter().any(|f| TcpSegment::parse(target,guest,f)
+                .is_some_and(|s| s.src_port == port && s.flags == FLAG_SYN | FLAG_ACK)),
+                "raw port {port} did not complete via SOCKS");
+        }
+        assert_eq!(intercepted.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn restricted_tcp_dns_uses_only_secure_loopback_gateway() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let local = match listener.local_addr().unwrap() { SocketAddr::V4(a) => a, _ => unreachable!() };
+        let guest = Ipv4Addr::new(10,3,3,7);
+        let gateway = Ipv4Addr::new(10,3,3,1);
+        let target = Ipv4Addr::new(192,0,2,42);
+        for direct in [true, false] {
+            let mut tcp = TcpProxy::new(guest, gateway, SocketAddrV4::new(gateway,53), 1500, None, false, None, direct, &[], false).unwrap();
+            tcp.set_egress_policy(crate::egress::EgressPolicy::Socks5(vec![]));
+            tcp.set_secure_dns_target(Some(local));
+            let syn = build_tcp_segment(TcpBuildArgs { src_ip: guest, dst_ip: target, src_port: 50001, dst_port: 53, seq: 1, ack: 0, flags: FLAG_SYN, window: 2048, mss: Some(512), payload: &[] });
+            let mut frames = Vec::new();
+            tcp.handle_guest_tcp(guest,target,&syn,Instant::now(),&mut |_,_,_,p| frames.push(p.to_vec()));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while frames.is_empty() && Instant::now() < deadline {
+                tcp.poll(Instant::now(), |_,_,_,p| frames.push(p.to_vec()));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(TcpSegment::parse(target,guest,&frames[0]).unwrap().flags, FLAG_SYN | FLAG_ACK);
+            assert!(listener.accept().is_ok());
+        }
+    }
+
+    #[test]
     fn restricted_policy_keeps_intercepted_local_http_available_with_empty_pool() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let local = match listener.local_addr().unwrap() { SocketAddr::V4(a) => a, _ => unreachable!() };
@@ -1924,7 +2026,7 @@ mod tests {
     #[test]
     fn direct_network_bypasses_proxy_and_gateway_shortcuts() {
         let gateway = Ipv4Addr::new(10, 3, 3, 1);
-        let dns = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53);
+        let dns = SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 53);
         let proxy = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 43210);
         let mail = MailProxyPorts {
             smtp: Some(2525),

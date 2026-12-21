@@ -135,7 +135,7 @@ pub struct PppProfile {
     pub proxy_8080: bool,
     /// Intercept the plain-text mail ports.
     pub transparent_mail_proxy: bool,
-    /// Let the guest reach the network directly.
+    /// Bypass transparent interception (egress policy still controls transport).
     pub direct_network: bool,
 }
 

@@ -11,7 +11,7 @@ use crate::ip::{build_ipv4_packet, Ipv4Packet, DEFAULT_TTL, PROTO_ICMP, PROTO_TC
 use crate::ppp::{PppConfig, PppSession, PppStats, DEFAULT_PPP_MRU};
 use crate::slip::{encode_into, SlipDecoder, DEFAULT_MAX_FRAME_LEN};
 use crate::tcp::{MailProxyPorts, PortForward, TcpProxy};
-use crate::udp::{UdpProxy, DNS_PORT};
+use crate::udp::UdpProxy;
 
 /// Serial link framing protocol.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +29,7 @@ pub enum LinkMode {
 pub struct BridgeConfig {
     pub guest_ip: Ipv4Addr,
     pub gateway_ip: Ipv4Addr,
+    /// An explicit DNS upstream; loopback port 0 selects authenticated DoH.
     pub dns_target: SocketAddrV4,
     pub mtu: usize,
     /// Optional local RetroWeb listener that receives all guest TCP port 80 traffic.
@@ -37,7 +38,8 @@ pub struct BridgeConfig {
     pub transparent_http_proxy_8080: bool,
     /// Optional internal mail services receiving plaintext SMTP/POP3/IMAP ports.
     pub transparent_mail_proxy: Option<MailProxyPorts>,
-    /// Bypass all proxy and gateway-to-host shortcuts for raw-network PPP profiles.
+    /// Bypass transparent interception and gateway-to-host shortcuts for raw-network PPP profiles.
+    /// SOCKS egress restrictions still apply.
     pub direct_network: bool,
     pub egress_policy: crate::egress::EgressPolicy,
     pub link_mode: LinkMode,
@@ -50,7 +52,7 @@ impl Default for BridgeConfig {
         Self {
             guest_ip: Ipv4Addr::new(10, 3, 3, 7),
             gateway_ip: Ipv4Addr::new(10, 3, 3, 1),
-            dns_target: SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), DNS_PORT),
+            dns_target: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
             mtu: 1024,
             transparent_http_proxy: None,
             transparent_http_proxy_8080: false,
@@ -142,7 +144,8 @@ impl Bridge {
                 verbose: config.verbose,
             }))),
         };
-        Ok(Self {
+        let use_doh = config.dns_target.port() == 0 || matches!(config.egress_policy, crate::egress::EgressPolicy::Socks5(_));
+        let mut bridge = Self {
             config,
             link,
             udp,
@@ -150,7 +153,22 @@ impl Bridge {
             next_ip_id: 1,
             tx_out: Vec::new(),
             stats: BridgeStats::default(),
-        })
+        };
+        if use_doh {
+            let target = if matches!(bridge.config.egress_policy, crate::egress::EgressPolicy::RetroOnly) { None } else { crate::secure_dns::local_target() };
+            bridge.set_secure_dns_target(target);
+        }
+        Ok(bridge)
+    }
+
+    /// DNS-only exception to a restricted SOCKS policy. Only a loopback
+    /// gateway is trusted; None disables upstream DNS instead of using SOCKS
+    /// or plaintext. Guest traffic to other ports is unchanged.
+    pub fn set_secure_dns_target(&mut self, target: Option<SocketAddrV4>) {
+        let target = target.filter(|a| a.ip().is_loopback() && a.port() != 0);
+        self.config.dns_target = target.unwrap_or(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        self.tcp.set_secure_dns_target(target);
+        self.udp.set_secure_dns_target(target);
     }
 
     /// Intercept the viewport port on proxied links only. Raw links stay raw.
@@ -288,6 +306,11 @@ impl Bridge {
 
         match pkt.protocol {
             PROTO_ICMP => {
+                // SOCKS5 has no ICMP transport. Raw restricted profiles must
+                // not invent successful external ping replies.
+                if self.config.direct_network && self.config.egress_policy.restricted() && pkt.dst != self.config.gateway_ip {
+                    return;
+                }
                 if let Some((reply, id, seq)) = handle_icmp_request(pkt.payload) {
                     if self.config.verbose {
                         eprintln!(

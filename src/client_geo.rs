@@ -541,11 +541,11 @@ mod tests {
     fn forwarded_chain_gives_the_original_client_not_the_last_hop() {
         // `[visitor, ...interior hops]`: the leftmost routable entry is the visitor.
         let (ip, src) = client_address(
-            &hdr(&[("x-forwarded-for", "8.8.4.4, 10.0.0.4, 172.16.0.9")]),
+            &hdr(&[("x-forwarded-for", "149.112.112.112, 10.0.0.4, 172.16.0.9")]),
             "10.8.0.2:1",
             true,
         );
-        assert_eq!(ip.map(|a| a.to_string()).as_deref(), Some("8.8.4.4"));
+        assert_eq!(ip.map(|a| a.to_string()).as_deref(), Some("149.112.112.112"));
         assert_eq!(src, IpSource::Forwarded);
     }
 
@@ -575,7 +575,7 @@ mod tests {
     #[test]
     fn untrusted_tunnels_are_not_believed() {
         let (ip, src) = client_address(
-            &hdr(&[("cf-connecting-ip", "1.1.1.1"), ("x-forwarded-for", "8.8.8.8")]),
+            &hdr(&[("cf-connecting-ip", "1.1.1.1"), ("x-forwarded-for", "9.9.9.9")]),
             "203.0.113.77:9",
             false,
         );
@@ -598,17 +598,17 @@ mod tests {
         for (raw, want) in [
             ("93.184.216.34", "93.184.216.34"),
             ("93.184.216.34:8080", "93.184.216.34"),
-            ("[2001:4860:4860::8888]", "2001:4860:4860::8888"),
-            ("[2001:4860:4860::8888]:443", "2001:4860:4860::8888"),
-            ("2001:4860:4860::8888", "2001:4860:4860::8888"),
-            ("::ffff:8.8.8.8", "::ffff:8.8.8.8"),
+            ("[2620:fe::fe]", "2620:fe::fe"),
+            ("[2620:fe::fe]:443", "2620:fe::fe"),
+            ("2620:fe::fe", "2620:fe::fe"),
+            ("::ffff:9.9.9.9", "::ffff:9.9.9.9"),
             ("for=\"[2001:db8::1]:8080\"", "2001:db8::1"),
             ("for=192.0.2.43", "192.0.2.43"),
-            ("  8.8.8.8  ", "8.8.8.8"),
+            ("  9.9.9.9  ", "9.9.9.9"),
         ] {
             assert_eq!(parse_addr(raw).map(|a| a.to_string()).as_deref(), Some(want), "parse {raw}");
         }
-        for junk in ["", "not-an-ip", "999.1.1.1", "1.2.3.4.5", "for=banana", "8.8.8.8:port"] {
+        for junk in ["", "not-an-ip", "999.1.1.1", "1.2.3.4.5", "for=banana", "9.9.9.9:port"] {
             assert_eq!(parse_addr(junk), None, "reject {junk}");
         }
     }
@@ -616,7 +616,7 @@ mod tests {
     #[test]
     fn only_routable_addresses_can_be_located() {
         // documentation ranges are not routable either, so they are not here
-        let global = ["8.8.8.8", "93.184.216.34", "151.101.1.69", "2001:4860:4860::8888"];
+        let global = ["9.9.9.9", "93.184.216.34", "151.101.1.69", "2620:fe::fe"];
         let local = [
             "127.0.0.1", "10.1.2.3", "172.16.5.6", "192.168.0.9", "169.254.1.1", "0.0.0.0",
             "100.64.0.1", "100.127.255.255", "192.0.0.1", "192.0.2.1", "198.18.0.1",
@@ -638,9 +638,9 @@ mod tests {
         // gets a forecast at all.
         let (ip, _) = client_address(&hdr(&[("x-forwarded-for", "::ffff:93.184.216.34")]), "127.0.0.1:1", true);
         assert_eq!(ip.map(|a| a.to_string()).as_deref(), Some("93.184.216.34"));
-        let (ip, _) = client_address(&hdr(&[("cf-connecting-ip", "[::ffff:8.8.8.8]")]), "127.0.0.1:1", true);
-        assert_eq!(ip.map(|a| a.to_string()).as_deref(), Some("8.8.8.8"));
-        assert_eq!(canonical("2001:4860:4860::8888".parse().unwrap()).to_string(), "2001:4860:4860::8888");
+        let (ip, _) = client_address(&hdr(&[("cf-connecting-ip", "[::ffff:9.9.9.9]")]), "127.0.0.1:1", true);
+        assert_eq!(ip.map(|a| a.to_string()).as_deref(), Some("9.9.9.9"));
+        assert_eq!(canonical("2620:fe::fe".parse().unwrap()).to_string(), "2620:fe::fe");
     }
 
     #[test]

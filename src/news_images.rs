@@ -91,7 +91,7 @@ mod tests {
     use super::*;
     #[test] fn public_address_filter() {
         for ip in ["127.0.0.1","10.0.0.1","169.254.169.254","192.168.1.2","100.64.1.1","::1","fc00::1","::ffff:127.0.0.1","2001:db8::1"] { assert!(!public_ip(ip.parse().unwrap()),"{ip}"); }
-        assert!(public_ip("8.8.8.8".parse().unwrap())); assert!(public_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(public_ip("9.9.9.9".parse().unwrap())); assert!(public_ip("2606:4700:4700::1111".parse().unwrap()));
     }
     #[test] fn png_to_gif_is_bounded() {
         use image::ImageEncoder;

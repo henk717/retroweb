@@ -26,7 +26,7 @@ usage:
   serial-nat [--emulator | --port PATH] [--slip | --ppp] [--baud 38400]
            [--guest-ip 10.3.3.7] [--gateway-ip 10.3.3.1]
            [--forward HOST_PORT:GUEST_PORT]... [-L HOST_PORT:GUEST_PORT]...
-           [--dns 8.8.8.8] [--mtu 1024] [--tx-gap-us 1500] [--verbose]
+           [--dns A.B.C.D[:PORT]] [--mtu 1024] [--tx-gap-us 1500] [--verbose]
 
 options:
   --emulator                    connect to 86Box COM1 PTY (build/emu/com1)
@@ -39,7 +39,7 @@ options:
   --gateway-ip A.B.C.D          virtual gateway IPv4 address (default: 10.3.3.1)
   --forward, -L SPEC            forward 127.0.0.1:HOST_PORT -> guest:GUEST_PORT
                                 (SPEC is HOST_PORT:GUEST_PORT or BIND_IP:HOST_PORT:GUEST_PORT)
-  --dns A.B.C.D[:PORT]          upstream DNS server for gateway:53 proxy (default: 8.8.8.8)
+  --dns A.B.C.D[:PORT]          explicit legacy DNS upstream (default: DoH via Cloudflare / Quad9)
   --mtu N                       link MTU in bytes (default: 1024 for SLIP, 1500 for PPP; TCP MSS clamped <= 512)
   --tx-gap-us N                 inter-byte TX pacing in microseconds for non-FIFO 8250 UARTs
                                 (default: 1500; set 0 for 16550A FIFO UARTs)
@@ -152,7 +152,7 @@ fn parse_args(args: Vec<String>) -> CliOptions {
     let mut baud: u32 = 38_400;
     let mut guest_ip = Ipv4Addr::new(10, 3, 3, 7);
     let mut gateway_ip = Ipv4Addr::new(10, 3, 3, 1);
-    let mut dns_target = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), DNS_PORT);
+    let mut dns_target = BridgeConfig::default().dns_target;
     let mut mtu_opt: Option<usize> = None;
     let mut tx_gap_us: u64 = DEFAULT_TX_GAP_US;
     let mut forwards: Vec<PortForward> = Vec::new();
@@ -497,8 +497,8 @@ mod tests {
     #[test]
     fn parse_dns_specs() {
         assert_eq!(
-            parse_dns("8.8.8.8").unwrap(),
-            SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53)
+            parse_dns("9.9.9.9").unwrap(),
+            SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 53)
         );
         assert_eq!(
             parse_dns("127.0.0.1:5353").unwrap(),

@@ -11,7 +11,7 @@
 
 [package]
 edition = "2021"
-rust-version = "1.84"
+rust-version = "1.88"
 name = "serial-nat"
 version = "0.1.0"
 authors = ["Denis Laprise <git@2ni.net>"]
@@ -53,3 +53,13 @@ path = "tests/bridge_integration.rs"
 
 [dependencies.libc]
 version = "0.2"
+
+[dependencies.reqwest]
+version = "0.12"
+default-features = false
+features = ["rustls-tls-webpki-roots", "http2", "stream"]
+
+[dependencies.tokio]
+version = "1.43"
+default-features = false
+features = ["rt", "net", "io-util", "time", "sync", "macros"]

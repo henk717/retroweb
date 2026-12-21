@@ -134,6 +134,47 @@ mod tests {
     }
 }
 
+/// Check whether at least one configured SOCKS5 endpoint can establish a
+/// TCP tunnel. Probe only through SOCKS, using fixed public DNS-provider
+/// addresses as a connectivity target; no guest data or hostname is sent.
+/// A successful probe is not a guarantee that every destination is allowed.
+pub fn reachable_for_raw_dial(proxies: &[std::net::SocketAddrV4]) -> bool {
+    use crate::tcp::{check_nonblocking_connect, connect_nonblocking, ConnectStatus};
+    use std::time::{Duration, Instant};
+
+    // Bound concurrent sockets, and give every batch a finite timeout.
+    // Retry an alternate target if the first provider is blocked.
+    for target in ["1.1.1.1", "9.9.9.9"] {
+        for batch in proxies.chunks(32) {
+            let mut attempts: Vec<_> = batch.iter().filter_map(|&proxy| {
+                let (stream, connected) = connect_nonblocking(proxy).ok()?;
+                Some((stream, connected, Handshake::new(target, 443).ok()?))
+            }).collect();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !attempts.is_empty() && Instant::now() < deadline {
+                let mut i = 0;
+                while i < attempts.len() {
+                    let (stream, connected, handshake) = &mut attempts[i];
+                    if !*connected {
+                        match check_nonblocking_connect(stream) {
+                            ConnectStatus::Connected => *connected = true,
+                            ConnectStatus::Pending => { i += 1; continue; }
+                            ConnectStatus::Failed(_) => { attempts.swap_remove(i); continue; }
+                        }
+                    }
+                    match handshake.poll(stream) {
+                        Ok(true) => return true,
+                        Ok(false) => i += 1,
+                        Err(_) => { attempts.swap_remove(i); }
+                    }
+                }
+                if !attempts.is_empty() { std::thread::sleep(Duration::from_millis(10)); }
+            }
+        }
+    }
+    false
+}
+
 /// A CONNECT attempt keeps the complete ordered pool. Retrying is permitted
 /// only before the guest TCP handshake completes (no application bytes sent).
 pub(crate) struct ConnectAttempts {

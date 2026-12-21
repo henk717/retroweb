@@ -30,7 +30,7 @@ use crate::config::{AppState, ModemDspSettings, RuntimeSettings, SipLineSettings
 use crate::dial_plan::{DialKind, DialPlan, PppProfile};
 use crate::modem_native::adapter::SipModem;
 use crate::modem_dsp::{ ModemDspConfig, ModemLineState, ModemRole};
-use crate::modem_runtime::{run_ppp_service_with_policy, ModemPort};
+use crate::modem_runtime::{raw_dial_available, run_ppp_profile, ModemPort};
 use crate::sip::server::{SipCall, SipCallHandler, SipUser};
 use crate::sip::{SipClient, SipClientConfig, SipServer, SipServerConfig};
 
@@ -402,6 +402,18 @@ impl SipCallHandler for SipModemHandler {
 
         // The call is offered first, so the terminal knows somebody is there.
         if call.respond(100).is_err() {
+            return;
+        }
+        // An unavailable raw route gets an actual SIP busy response,
+        // before answering the line or starting the modem DSP.
+        let settings = match self.state.settings.try_read() {
+            Ok(settings) => settings.clone(),
+            Err(_) => { let _ = call.respond(503); return; }
+        };
+        if raw_ppp_route(&settings, &number) && !raw_dial_available(
+            &serial_nat::egress::EgressPolicy::load(&self.state.data_dir, settings.retro_services_only)
+        ) {
+            let _ = call.respond(486);
             return;
         }
         if call.respond(180).is_err() {
@@ -1525,6 +1537,11 @@ fn dsp_config(
     }
 }
 
+fn raw_ppp_route(settings: &crate::config::RuntimeSettings, number: &str) -> bool {
+    matches!(settings.dial_plan.resolve(number), Some(DialKind::Ppp(profile)) if profile.direct_network)
+        && crate::modem_runtime::find_program_route(&settings.modem_custom_dials, number).is_none()
+}
+
 /// Serve a caller that is on the line, using the services RetroWeb already
 /// has.
 ///
@@ -1664,19 +1681,15 @@ fn serve_caller(
         Some(DialKind::Ppp(profile)) => profile,
         _ => PppProfile::full_shaped(),
     };
-    let link_profile = crate::modem_link::LinkProfile::for_modem(settings.modem_link_profile);
-    let shaped = if profile.shaped { link_profile } else { None };
     let policy = serial_nat::egress::EgressPolicy::load(&state.data_dir, settings.retro_services_only);
-    let restricted = policy.restricted();
-    let result = run_ppp_service_with_policy(
+    let result = run_ppp_profile(
         port,
         115_200,
-        shaped,
-        (restricted || profile.transparent_http_proxy).then_some(transparent_http_proxy),
-        restricted || profile.proxy_8080,
-        profile.transparent_mail_proxy.then_some(mail_proxy).flatten(),
-        profile.direct_network && !restricted,
-        if restricted || profile.direct_network { None } else if settings.browservice_enabled { Some(settings.browservice_port) } else { None },
+        profile,
+        settings.modem_link_profile,
+        transparent_http_proxy,
+        mail_proxy,
+        settings.browservice_enabled.then_some(settings.browservice_port),
         policy,
         Some((&state.data_dir, settings.retro_services_only, Some(state.as_ref()))),
         stop,
@@ -1801,6 +1814,13 @@ fn leg_is_alaw(payload_type: u8, side: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sip_raw_route_preflight_only_applies_to_raw_ppp() {
+        let settings = crate::config::RuntimeSettings::from_config(&crate::config::Config::default());
+        for number in ["3", "4"] { assert!(raw_ppp_route(&settings, number)); }
+        for number in ["1", "2"] { assert!(!raw_ppp_route(&settings, number)); }
+    }
 
     #[tokio::test]
     async fn sip_disconnect_stops_data_workers() {

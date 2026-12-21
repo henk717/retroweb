@@ -2404,14 +2404,14 @@ fn egress_denied() -> HttpResponse {
     HttpResponse::retro_error(403, "Forbidden", "Network Access Restricted", "This destination is unavailable under the current network policy.")
 }
 
-fn socks_client_builder(builder: reqwest::ClientBuilder, proxy: std::net::SocketAddrV4, remote_dns: bool) -> Result<reqwest::Client, reqwest::Error> {
-    let scheme = if remote_dns { "socks5h" } else { "socks5" };
-    builder.no_proxy().proxy(reqwest::Proxy::all(format!("{scheme}://{proxy}"))?).build()
+fn socks_client_builder(builder: reqwest::ClientBuilder, proxy: std::net::SocketAddrV4) -> Result<reqwest::Client, reqwest::Error> {
+    builder.no_proxy().proxy(reqwest::Proxy::all(format!("socks5://{proxy}"))?)
+        .dns_resolver(std::sync::Arc::new(serial_nat::secure_dns::DohResolver)).build()
 }
 
 /// Retry connection-establishment failures only, never replay a request whose
-/// application bytes may already have reached the destination. Both DNS modes
-/// use the same explicit SOCKS endpoint; local DNS is not direct HTTP egress.
+/// application bytes may already have reached the destination. DNS uses
+/// authenticated DoH, and connections always use explicit SOCKS endpoints.
 async fn send_via_socks(
     proxies: &[std::net::SocketAddrV4],
     builder: impl Fn() -> reqwest::ClientBuilder,
@@ -2419,9 +2419,8 @@ async fn send_via_socks(
 ) -> Result<reqwest::Response, reqwest::Error> {
     assert!(!proxies.is_empty(), "SOCKS transport requires a configured endpoint");
     let mut last_error = None;
-    for remote_dns in [true, false] {
-        for &proxy in proxies {
-            let client = match socks_client_builder(builder(), proxy, remote_dns) {
+    for &proxy in proxies {
+            let client = match socks_client_builder(builder(), proxy) {
                 Ok(client) => client,
                 Err(error) => { last_error = Some(error); continue; }
             };
@@ -2430,7 +2429,6 @@ async fn send_via_socks(
                 Err(error) if error.is_connect() => last_error = Some(error),
                 Err(error) => return Err(error),
             }
-        }
     }
     Err(last_error.expect("nonempty SOCKS pool"))
 }
@@ -3540,10 +3538,10 @@ mod archive_year_port_tests {
             assert!(raw_cache_lan_destination(url, None).await, "{url}");
         }
         let local: BackendAddress = "192.168.1.23:1234".parse().unwrap();
-        let public: BackendAddress = "8.8.8.8".parse().unwrap();
+        let public: BackendAddress = "9.9.9.9".parse().unwrap();
         assert!(raw_cache_lan_destination("http://www.example.com/", Some(local)).await);
         assert!(!raw_cache_lan_destination("http://www.example.com/", Some(public)).await);
-        assert!(!raw_cache_lan_destination("http://8.8.8.8/", None).await);
+        assert!(!raw_cache_lan_destination("http://9.9.9.9/", None).await);
     }
 
     #[test]
@@ -3742,14 +3740,14 @@ mod lan_gate_tests {
     #[test]
     fn public_sockets_are_not_lan_even_when_the_client_claims_otherwise() {
         for peer in [
-            "8.8.8.8:53",
+            "9.9.9.9:53",
             "172.32.0.1:8080",
             "192.169.1.1:8080",
             "169.253.0.1:8080",
             "100.64.1.1:9",
             "203.0.113.9:80",
-            "[2001:4860:4860::8888]:80",
-            "[::ffff:8.8.8.8]:80",
+            "[2620:fe::fe]:80",
+            "[::ffff:9.9.9.9]:80",
             "",
             "garbage",
             "300.1.1.1:80",
@@ -3839,7 +3837,7 @@ mod egress_transport_tests {
     use super::*;
     use tokio::io::{AsyncReadExt,AsyncWriteExt};
     #[tokio::test]
-    async fn socks_http_remote_dns_roundtrip() {
+    async fn socks_http_pool_roundtrip() {
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let selected=match listener.local_addr().unwrap(){std::net::SocketAddr::V4(a)=>a,_=>unreachable!()};
         let server=tokio::spawn(async move {
@@ -3848,13 +3846,9 @@ mod egress_transport_tests {
             stream.read_exact(&mut greeting).await.unwrap();
             assert_eq!(greeting,[5,1,0]);
             stream.write_all(&[5,0]).await.unwrap();
-            let mut header=[0u8;5];
+            let mut header=[0u8;10];
             stream.read_exact(&mut header).await.unwrap();
-            assert_eq!(&header[..4],&[5,1,0,3]);
-            let mut host=vec![0u8;header[4] as usize];
-            stream.read_exact(&mut host).await.unwrap();
-            assert_eq!(host,b"isolation.invalid");
-            assert_eq!(stream.read_u16().await.unwrap(),80);
+            assert_eq!(header,[5,1,0,1,192,0,2,42,0,80]);
             stream.write_all(&[5,0,0,1,127,0,0,1,0,80]).await.unwrap();
             let mut request=Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
@@ -3876,14 +3870,14 @@ mod egress_transport_tests {
         let req = ParsedRequest { method: "GET".into(), raw_target: "/test".into(), version: "HTTP/1.0".into(),
             headers: Default::default(), body: Vec::new(), target: TargetKind::Origin { path_and_query: "/test".into() } };
         let response = REQUEST_EGRESS.scope(serial_nat::egress::EgressPolicy::Socks5(vec![dead, selected]),
-            fetch_direct_raw_endpoint(&state, "http://isolation.invalid/test", "isolation.invalid", None, &req, LinkMode::ForwardProxy)).await;
+            fetch_direct_raw_endpoint(&state, "http://192.0.2.42/test", "192.0.2.42", None, &req, LinkMode::ForwardProxy)).await;
         assert_eq!(response.status, 200);
         assert_eq!(response.body, b"retro-ok");
         // Removal or an empty list must not allow a stale pool or direct egress.
         std::fs::write(dir.join("proxylist.txt"), "").unwrap();
         for policy in [serial_nat::egress::EgressPolicy::Direct, serial_nat::egress::EgressPolicy::Socks5(vec![dead, selected])] {
-            let response = REQUEST_EGRESS.scope(policy, fetch_direct_raw_endpoint(&state, "http://isolation.invalid/test",
-                "isolation.invalid", None, &req, LinkMode::ForwardProxy)).await;
+            let response = REQUEST_EGRESS.scope(policy, fetch_direct_raw_endpoint(&state, "http://192.0.2.42/test",
+                "192.0.2.42", None, &req, LinkMode::ForwardProxy)).await;
             assert_eq!(response.status, 403);
         }
         let _ = std::fs::remove_dir_all(dir);
@@ -3891,48 +3885,32 @@ mod egress_transport_tests {
     }
 
     #[tokio::test]
-    async fn socks_http_local_dns_fallback_still_tunnels() {
+    async fn socks_http_resolved_address_still_tunnels() {
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let selected = match proxy.local_addr().unwrap() { std::net::SocketAddr::V4(a) => a, _ => unreachable!() };
         let canary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = canary.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
-            for remote_dns in [true, false] {
-                let (mut stream, _) = proxy.accept().await.unwrap();
-                let mut greeting = [0; 3];
-                stream.read_exact(&mut greeting).await.unwrap();
-                assert_eq!(greeting, [5,1,0]);
-                stream.write_all(&[5,0]).await.unwrap();
-                let mut hdr = [0; 4];
-                stream.read_exact(&mut hdr).await.unwrap();
-                assert_eq!(&hdr[..3], &[5,1,0]);
-                if remote_dns {
-                    assert_eq!(hdr[3], 3);
-                    let len = stream.read_u8().await.unwrap();
-                    let mut hostname = vec![0; len as usize];
-                    stream.read_exact(&mut hostname).await.unwrap();
-                    assert_eq!(hostname, b"localhost");
-                    assert_eq!(stream.read_u16().await.unwrap(), port);
-                    stream.write_all(&[5,4,0,1,0,0,0,0,0,0]).await.unwrap();
-                } else {
-                    let len = match hdr[3] { 1 => 4, 4 => 16, _ => panic!("expected locally resolved IP") };
-                    let mut ip = vec![0; len];
-                    stream.read_exact(&mut ip).await.unwrap();
-                    if len == 4 { assert_eq!(ip, [127,0,0,1]); }
-                    else { assert_eq!(ip, std::net::Ipv6Addr::LOCALHOST.octets()); }
-                    assert_eq!(stream.read_u16().await.unwrap(), port);
-                    stream.write_all(&[5,0,0,1,127,0,0,1,0,80]).await.unwrap();
-                    let mut request = Vec::new();
-                    while !request.ends_with(b"\r\n\r\n") {
-                        request.push(stream.read_u8().await.unwrap());
-                        assert!(request.len() < 8192);
-                    }
-                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
-                }
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5,1,0]);
+            stream.write_all(&[5,0]).await.unwrap();
+            let mut hdr = [0; 8];
+            stream.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr, [5,1,0,1,127,0,0,1]);
+            assert_eq!(stream.read_u16().await.unwrap(), port);
+            stream.write_all(&[5,0,0,1,127,0,0,1,0,80]).await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+                assert!(request.len() < 8192);
             }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
         });
         let result = tokio::time::timeout(Duration::from_secs(5), send_via_socks(&[selected],
-            || crate::ape_net::http_client_builder().connect_timeout(Duration::from_secs(2)),
+            || crate::ape_net::http_client_builder().connect_timeout(Duration::from_secs(2))
+                .resolve("localhost", "127.0.0.1:0".parse().unwrap()),
             |c| c.get(format!("http://localhost:{port}/test")))).await.unwrap().unwrap();
         assert_eq!(result.text().await.unwrap(), "ok");
         server.await.unwrap();
