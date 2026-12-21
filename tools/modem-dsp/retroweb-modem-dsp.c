@@ -14,6 +14,8 @@
  *   CMD_AUDIO    payload: u8 alaw, u16 samples, u8 samples[]
  *                answer:  u8 alaw, u16 tx_len, u8 tx[], u16 rx_len,
  *                         u8 rx[], u16 ev_len, u8 ev[]
+ *                optional originate-only trailer on carrier/rate events:
+ *                         24-byte CMD_STATUS snapshot (no extra request).
  *   CMD_RESET    payload: u8 role, u8 alaw, i32 tx_level, i32 max_down_bps,
  *                         i32 max_up_bps, u16 rx_gain_permille, u32 modulations
  *   CMD_TXDATA   payload: u8 data[]   answer: u16 accepted
@@ -454,6 +456,8 @@ static void cap_write(const dsp_t *dsp, const uint8_t *wire_rx,
     }
 }
 
+static void encode_status(dsp_t *dsp, uint8_t answer[24]);
+
 static int handle_audio(dsp_t *dsp, const uint8_t *payload, size_t len)
 {
     uint8_t alaw;
@@ -535,6 +539,20 @@ static int handle_audio(dsp_t *dsp, const uint8_t *payload, size_t len)
     answer = append_bytes(answer, &answer_len, &answer_cap, rx, rx_len);
     answer = append_u16(answer, &answer_len, &answer_cap, (uint16_t)dsp->event_count);
     answer = append_bytes(answer, &answer_len, &answer_cap, dsp->events, dsp->event_count);
+    /* Do not make the originate host stop the sample clock to ask for
+     * diagnostic status just when V.42 detection starts. The legacy answerer
+     * audio packet and the standalone status request remain unchanged. */
+    if (answer && dsp->role == V90M_ROLE_ORIGINATE) {
+        for (i = 0; i < dsp->event_count; i++) {
+            if (dsp->events[i] == EV_CONNECTED || dsp->events[i] == EV_RATES) {
+                uint8_t status[24];
+                encode_status(dsp, status);
+                answer = append_bytes(answer, &answer_len, &answer_cap, status, sizeof status);
+                break;
+            }
+        }
+    }
+
     free(tx);
     if (!answer) {
         return 1;
@@ -586,10 +604,9 @@ static int handle_txdata(dsp_t *dsp, const uint8_t *payload, size_t len)
     return write_frame(stdout, CMD_TXDATA, 0, answer, 2);
 }
 
-static int handle_status(dsp_t *dsp)
+static void encode_status(dsp_t *dsp, uint8_t answer[24])
 {
     v90m_state state;
-    uint8_t answer[24];
     int32_t modulation, tx_bps, rx_bps, end_code;
 
     v90m_get_state(dsp->modem, &state);
@@ -610,6 +627,13 @@ static int handle_status(dsp_t *dsp)
     answer[21] = dsp->ended ? 1 : 0;
     answer[22] = 0;
     answer[23] = 0;
+
+}
+
+static int handle_status(dsp_t *dsp)
+{
+    uint8_t answer[24];
+    encode_status(dsp, answer);
     return write_frame(stdout, CMD_STATUS, 0, answer, sizeof answer);
 }
 

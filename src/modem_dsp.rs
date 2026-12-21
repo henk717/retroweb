@@ -409,6 +409,7 @@ pub struct ModemDsp {
     connected: bool,
     retraining: bool,
     ended: bool,
+    cached_status: Option<DspStatus>,
 }
 
 /// How long the sidecar may take to answer a request before the session is
@@ -474,6 +475,7 @@ impl ModemDsp {
             connected: false,
             retraining: false,
             ended: false,
+            cached_status: None,
         };
         dsp.reset()?;
         Ok(dsp)
@@ -503,6 +505,7 @@ impl ModemDsp {
         self.connected = false;
         self.retraining = false;
         self.ended = false;
+        self.cached_status = None;
         Ok(())
     }
 
@@ -548,23 +551,16 @@ impl ModemDsp {
     pub fn status(&mut self) -> io::Result<DspStatus> {
         self.write_frame(CMD_STATUS, &[])?;
         let answer = self.read_frame(CMD_STATUS, REPLY_TIMEOUT)?;
-        if answer.len() < 20 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "short answer to a status request",
-            ));
-        }
-        Ok(DspStatus {
-            connected: answer[0] != 0,
-            moving: answer[1] != 0,
-            retraining: answer[2] != 0,
-            used_v8: answer[3] != 0,
-            modulation: i32::from_le_bytes([answer[4], answer[5], answer[6], answer[7]]),
-            tx_bps: i32::from_le_bytes([answer[8], answer[9], answer[10], answer[11]]),
-            rx_bps: i32::from_le_bytes([answer[12], answer[13], answer[14], answer[15]]),
-            end_code: i32::from_le_bytes([answer[16], answer[17], answer[18], answer[19]]),
-            ended: answer.len() > 21 && answer[21] != 0,
-        })
+        let status = decode_status(&answer)?;
+        self.cached_status = Some(status);
+        Ok(status)
+    }
+
+    /// The originate sidecar includes a snapshot in carrier/rate audio
+    /// replies. Never ask for status synchronously on the outbound clock.
+    /// Older sidecars omit this optional trailer; their carrier still works.
+    pub(crate) fn cached_status(&self) -> Option<DspStatus> {
+        self.cached_status
     }
 
     /// Ask the modem to hang up the way its modulation allows.
@@ -622,6 +618,11 @@ impl ModemDsp {
             if let Some(event) = DspEvent::from_u8(byte) {
                 events.push(event);
                 self.apply_event(event);
+            }
+        }
+        if matches!(self.config.role, ModemRole::Originate) {
+            if let Some(status) = audio_status_trailer(answer, cursor) {
+                self.cached_status = Some(status);
             }
         }
         Ok(DspAudio {
@@ -725,6 +726,30 @@ impl ModemDsp {
     }
 }
 
+fn decode_status(answer: &[u8]) -> io::Result<DspStatus> {
+    if answer.len() < 20 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "short answer to a status request"));
+    }
+    Ok(DspStatus {
+        connected: answer[0] != 0,
+        moving: answer[1] != 0,
+        retraining: answer[2] != 0,
+        used_v8: answer[3] != 0,
+        modulation: i32::from_le_bytes(answer[4..8].try_into().unwrap()),
+        tx_bps: i32::from_le_bytes(answer[8..12].try_into().unwrap()),
+        rx_bps: i32::from_le_bytes(answer[12..16].try_into().unwrap()),
+        end_code: i32::from_le_bytes(answer[16..20].try_into().unwrap()),
+        ended: answer.len() > 21 && answer[21] != 0,
+    })
+}
+
+fn audio_status_trailer(answer: &[u8], cursor: usize) -> Option<DspStatus> {
+    let trailer = answer.get(cursor..)?;
+    // Exactly the optional 24-byte snapshot defined by the sidecar protocol.
+    if trailer.len() != 24 { return None; }
+    decode_status(trailer).ok()
+}
+
 /// Read one length-prefixed frame from the sidecar's stdout.
 ///
 /// The first header byte is the command the frame answers; it is returned
@@ -774,6 +799,24 @@ fn take(buffer: &[u8], cursor: &mut usize, length: usize) -> io::Result<Vec<u8>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outbound_carrier_status_is_optional_in_the_audio_frame() {
+        let mut answer = vec![0, 0, 0, 0, 0, 2, 0, 1, 4];
+        let cursor = answer.len();
+        // An older DSP still delivers normal audio/events without a trailer.
+        assert_eq!(audio_status_trailer(&answer, cursor), None);
+        let mut snapshot = [0u8; 24];
+        snapshot[..4].copy_from_slice(&[1, 1, 0, 1]);
+        snapshot[4..8].copy_from_slice(&5i32.to_le_bytes());
+        snapshot[8..12].copy_from_slice(&31_200i32.to_le_bytes());
+        snapshot[12..16].copy_from_slice(&28_800i32.to_le_bytes());
+        answer.extend_from_slice(&snapshot);
+        let status = audio_status_trailer(&answer, cursor).unwrap();
+        assert!(status.connected && status.moving && status.used_v8);
+        assert_eq!((status.tx_bps, status.rx_bps, status.modulation), (31_200, 28_800, 5));
+        assert_eq!(audio_status_trailer(&answer[..answer.len()-1], cursor), None);
+    }
 
     #[test]
     fn line_state_names_are_stable() {

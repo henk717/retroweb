@@ -1523,8 +1523,12 @@ pub(crate) fn run_sip_dial(
             // still up when the process exits never reaches teardown.
             call.media.report_arrivals("outbound", "carrier");
             let (got, late, overflow, depth) = jitter.quality();
-            match dsp.status() {
-                Ok(status) => tracing::info!(
+            // STATUS is optional diagnostics, not part of carrier setup.
+            // A standalone pipe round trip can stall the entire RTP clock
+            // during the far modem's V.42/LAPM negotiation (notably on APE
+            // Windows). Use only the snapshot already returned with audio.
+            match dsp.cached_status() {
+                Some(status) => tracing::info!(
                     number,
                     rx_bps = status.rx_bps,
                     tx_bps = status.tx_bps,
@@ -1540,8 +1544,8 @@ pub(crate) fn run_sip_dial(
                     prefetch_pkts = prefetch,
                     "the dialled call reached data mode"
                 ),
-                Err(err) => {
-                    tracing::info!(number, %err, "the dialled call reached data mode")
+                None => {
+                    tracing::info!(number, "the dialled call reached data mode (sidecar did not include rate snapshot)")
                 }
             }
         }
