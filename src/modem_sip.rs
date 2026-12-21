@@ -884,6 +884,37 @@ fn pace_media(deadline: &mut Instant, depth: usize, prefetch: usize) {
     }
 }
 
+/// Outbound clock recovery. The receive queue holds the requested standing
+/// delay, while the actual 8 kHz source can drift against our local clock.
+/// Recover that clock without dropping, inserting or resampling modem audio.
+/// This deliberately does not alter the inbound answerer's pacing.
+#[derive(Default)]
+struct OutboundClock {
+    correction_us: i64,
+}
+
+impl OutboundClock {
+    fn interval(&mut self, depth: usize, target: usize, started: bool) -> Duration {
+        if !started {
+            return Duration::from_millis(20);
+        }
+        let error = (depth as i64 - target as i64).clamp(-8, 8);
+        self.correction_us = (self.correction_us + error * 8).clamp(-2_500, 2_500);
+        let adjustment = (self.correction_us + error * 300).clamp(-2_500, 2_500);
+        Duration::from_micros((20_000 - adjustment) as u64)
+    }
+
+    fn pace(&mut self, deadline: &mut Instant, depth: usize, target: usize, started: bool) {
+        *deadline += self.interval(depth, target, started);
+        let now = Instant::now();
+        if *deadline > now {
+            std::thread::sleep(*deadline - now);
+        } else {
+            *deadline = now;
+        }
+    }
+}
+
 /// Tell the dialler the call is gone, the way a modem does.
 fn write_cleared(port: &mut dyn ModemPort) {
     let _ = port
@@ -1214,6 +1245,7 @@ pub(crate) fn run_sip_dial(
     let mut pending_start = 0usize;
     let mut pending_end = 0usize;
     let mut tick = Instant::now();
+    let mut outbound_clock = OutboundClock::default();
     // When the media loop began, i.e. when this side answered: the pickup
     // grace is measured from here so the engine clock starts on real audio.
     let media_open = Instant::now();
@@ -1479,7 +1511,18 @@ pub(crate) fn run_sip_dial(
         }
 
         timing.tick(tick_start, tick);
-        pace_media(&mut tick, jitter.queued_samples() / FRAME_SAMPLES, jitter.prefetch());
+        if dsp.is_native() {
+            // Native discovery/data uses its own framing and drains multiple
+            // received frames per tick; retain its existing pacing.
+            pace_media(&mut tick, jitter.queued_samples() / FRAME_SAMPLES, jitter.prefetch());
+        } else {
+            outbound_clock.pace(
+                &mut tick,
+                jitter.queued_samples() / FRAME_SAMPLES,
+                jitter.prefetch(),
+                stream_started,
+            );
+        }
     }
 
     call.media.report_arrivals("outbound", "teardown");
@@ -1814,6 +1857,48 @@ fn leg_is_alaw(payload_type: u8, side: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outbound_clock_stays_nominal_until_media_pickup() {
+        let mut clock = OutboundClock::default();
+        for _ in 0..100 {
+            assert_eq!(clock.interval(0, 4, false), Duration::from_millis(20));
+            assert_eq!(clock.interval(40, 4, false), Duration::from_millis(20));
+        }
+        assert_eq!(clock.interval(4, 4, true), Duration::from_millis(20));
+    }
+
+    #[test]
+    fn outbound_clock_tracks_fast_and_slow_rtp_sources() {
+        // A deterministic producer/consumer model: every remote packet is
+        // 160 samples; consume one frame per local modem tick. The clocks
+        // have different periods, so fixed 20 ms pacing would accumulate
+        // many frames (or drain the standing delay).
+        for remote_period in [18_500u64, 20_000, 21_000] {
+            let target = 4;
+            let mut clock = OutboundClock::default();
+            let mut depth = target;
+            let mut now = 0;
+            let mut next_rx = remote_period;
+            let mut settled_total = 0;
+            for tick in 0..2_000 {
+                let interval = clock.interval(depth, target, true).as_micros() as u64;
+                assert!((17_500..=22_500).contains(&interval));
+                now += interval;
+                while next_rx <= now {
+                    depth += 1;
+                    next_rx += remote_period;
+                }
+                assert!(depth > 0, "modem playout starved");
+                depth -= 1;
+                if tick >= 1_000 {
+                    assert!(depth.abs_diff(target) <= 2, "queue drifted");
+                    settled_total += interval;
+                }
+            }
+            assert!((settled_total / 1_000).abs_diff(remote_period) <= 100);
+        }
+    }
 
     #[test]
     fn sip_raw_route_preflight_only_applies_to_raw_ppp() {
