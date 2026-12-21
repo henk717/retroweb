@@ -56,6 +56,66 @@ pub(crate) fn serial_target(value: &str) -> Option<String> {
     None
 }
 
+/// Resolve an operator-configured serial phone-book entry, with the same
+/// precedence as the Hayes dial plan. Return the raw target even if invalid
+/// so a broken serial route fails busy rather than becoming PPP or a program.
+pub(crate) fn number_target<'a>(
+    plan: &'a crate::dial_plan::DialPlan,
+    routes: &'a [crate::config::DialProgramRoute],
+    number: &str,
+) -> Option<&'a str> {
+    if let Some(route) = plan.explicit_route(number) {
+        return (route.action == crate::dial_plan::DialAction::Program
+            && route.route_type == "serial")
+            .then_some(route.command.as_str());
+    }
+    if plan.is_bbs_number(number) {
+        return None;
+    }
+    if matches!(number.trim(), "1" | "2" | "3" | "4") {
+        return None;
+    }
+    routes
+        .iter()
+        .find(|route| {
+            route.dial_number.trim() == number.trim()
+                && (route.route_type == "serial" || !route.command.trim().is_empty())
+        })
+        .filter(|route| route.route_type == "serial")
+        .map(|route| route.command.as_str())
+}
+
+pub(crate) fn configured_ports(settings: &crate::config::RuntimeSettings) -> Vec<String> {
+    let mut ports: Vec<_> = settings
+        .dial_plan
+        .routes
+        .iter()
+        .map(|route| route.number.as_str())
+        .chain(
+            settings
+                .modem_custom_dials
+                .iter()
+                .map(|route| route.dial_number.as_str()),
+        )
+        .filter_map(|number| {
+            number_target(&settings.dial_plan, &settings.modem_custom_dials, number)
+        })
+        .filter_map(serial_target)
+        .collect();
+    // Direct external attachments were supported by the initial serial
+    // implementation; keep existing configurations working.
+    ports.extend(
+        settings
+            .sip_lines
+            .iter()
+            .filter(|line| line.enabled)
+            .filter_map(|line| serial_target(&line.attached_number)),
+    );
+    ports.sort();
+    ports.dedup();
+    ports
+}
+
 #[derive(Default)]
 pub(crate) struct IncomingCall {
     pub pipe: Arc<BytePipe>,
@@ -148,6 +208,63 @@ fn retryable(err: &io::Error) -> bool {
         err.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
     )
+}
+
+/// Dial an internal serial extension from another local Hayes port. SIP
+/// callers use the DSP; two local DTEs can exchange the octets directly.
+pub(crate) fn dial_local(
+    port: &mut dyn ModemPort,
+    registry: &Registry,
+    target: &str,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let Some(reservation) = serial_target(target).and_then(|device| registry.offer(&device)) else {
+        return send(port, b"\r\nBUSY\r\n");
+    };
+    let call = &reservation.0;
+    let alive = || !call.closed() && !stop.load(Ordering::Acquire);
+    let deadline = Instant::now() + timeout;
+    let mut input = [0u8; 1024];
+    // The calling Hayes port is already in its online adapter. Let a local
+    // DTR drop or an abort byte cancel ringing, rather than leaving it busy.
+    while alive() && !call.accepted.load(Ordering::Acquire) && Instant::now() < deadline {
+        match port.read(&mut input[..1]) {
+            Ok(0) => modem_pause(Duration::from_millis(5)),
+            Ok(_) if matches!(input[0], b'\r' | b'\n') => {}
+            Ok(_) => return send(port, b"\r\nNO CARRIER\r\n"),
+            Err(err) if retryable(&err) => {}
+            Err(err) if err.kind() == io::ErrorKind::ConnectionAborted => {
+                return send(port, b"\r\nNO CARRIER\r\n");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if !alive() || !call.accepted.load(Ordering::Acquire) {
+        return send(port, b"\r\nNO ANSWER\r\n");
+    }
+    let reply = port.connect_reply();
+    send(port, reply.as_bytes())?;
+    call.connected.store(true, Ordering::Release);
+    while alive() {
+        let data = call.pipe.take_to_modem(input.len());
+        if !data.is_empty() {
+            send(port, &data)?;
+        }
+        if call.pipe.from_modem_len() < 64 * 1024 {
+            match port.read(&mut input) {
+                Ok(0) => modem_pause(Duration::from_millis(5)),
+                Ok(n) => call.pipe.push_from_modem(&input[..n]),
+                Err(err) if retryable(&err) => {}
+                Err(err) if err.kind() == io::ErrorKind::ConnectionAborted => break,
+                Err(err) => return Err(err),
+            }
+        } else {
+            modem_pause(Duration::from_millis(5));
+        }
+    }
+    call.close();
+    send(port, b"\r\nNO CARRIER\r\n")
 }
 
 /// One serial worker owns the port and AT engine throughout ringing, training
@@ -359,6 +476,72 @@ mod tests {
     }
 
     #[test]
+    fn phone_book_extension_starts_without_external_lines_and_respects_precedence() {
+        use crate::config::{Config, DialProgramRoute, RuntimeSettings, SipLineSettings};
+        use crate::dial_plan::{DialAction, DialRoute};
+        let mut settings = RuntimeSettings::from_config(&Config::default());
+        settings.modem_custom_dials = vec![
+            DialProgramRoute {
+                dial_number: "1337".into(),
+                route_type: "serial".into(),
+                command: "COM3".into(),
+                ..Default::default()
+            },
+            DialProgramRoute {
+                dial_number: "1338".into(),
+                route_type: "serial".into(),
+                command: r"\\.\COM3".into(),
+                ..Default::default()
+            },
+            DialProgramRoute {
+                dial_number: "4".into(),
+                route_type: "serial".into(),
+                command: "COM4".into(),
+                ..Default::default()
+            },
+        ];
+        assert!(settings.sip_lines.is_empty());
+        assert_eq!(
+            number_target(&settings.dial_plan, &settings.modem_custom_dials, "1337"),
+            Some("COM3")
+        );
+        assert_eq!(configured_ports(&settings), ["COM3"]);
+        assert_eq!(
+            number_target(&settings.dial_plan, &settings.modem_custom_dials, "4"),
+            None
+        );
+        // An external SIP line attached to 1337 resolves the same port; no
+        // additional worker or device ownership is introduced.
+        settings.sip_lines.push(SipLineSettings {
+            enabled: true,
+            attached_number: "1337".into(),
+            ..Default::default()
+        });
+        assert_eq!(configured_ports(&settings), ["COM3"]);
+        settings.dial_plan.routes.push(DialRoute {
+            number: "1337".into(),
+            action: DialAction::Program,
+            label: String::new(),
+            route_type: "serial".into(),
+            command: "COM8".into(),
+            target: String::new(),
+            sip_trunk: Default::default(),
+            modem_mode: String::new(),
+        });
+        assert_eq!(
+            number_target(&settings.dial_plan, &settings.modem_custom_dials, "1337"),
+            Some("COM8")
+        );
+        assert_eq!(configured_ports(&settings), ["COM3", "COM8"]);
+        settings.dial_plan.routes[0].action = DialAction::Bbs;
+        assert_eq!(
+            number_target(&settings.dial_plan, &settings.modem_custom_dials, "1337"),
+            None
+        );
+        assert_eq!(configured_ports(&settings), ["COM3"]);
+    }
+
+    #[test]
     fn one_incoming_call_per_port_and_cancel_releases_it() {
         let registry = Registry::default();
         let inbox = Arc::new(Inbox::default());
@@ -454,6 +637,66 @@ mod tests {
         worker.join().unwrap();
         assert!(client.saw(b"\r\n3\r\n"));
         assert!(!client.carrier.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn local_serial_dial_rings_same_extension_and_bridges_both_directions() {
+        let registry = Arc::new(Registry::default());
+        let inbox = Arc::new(Inbox::default());
+        registry.insert("COM3".into(), inbox.clone());
+        inbox.idle();
+        let caller = Fake::default();
+        let mut caller_port = caller.clone();
+        let caller_registry = registry.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let caller_stop = stop.clone();
+        let dial = thread::spawn(move || {
+            dial_local(
+                &mut caller_port,
+                &caller_registry,
+                "COM3",
+                Duration::from_secs(3),
+                &caller_stop,
+            )
+            .unwrap();
+        });
+        let mut pending = None;
+        wait(|| {
+            inbox.idle();
+            // The test stands in for the serial worker: peek only until an
+            // offer is actually queued, then consume it atomically.
+            if inbox.0.lock().unwrap().pending.is_some() {
+                pending = inbox.take();
+            }
+            pending.is_some()
+        });
+        let call = pending.unwrap();
+        assert!(registry.offer("COM3").is_none());
+        let target = Fake::default();
+        let mut target_port = target.clone();
+        let worker_call = call.clone();
+        let answerer = thread::spawn(move || {
+            serve(
+                &mut target_port,
+                &mut HayesCommandEngine::default(),
+                &worker_call,
+                &AtomicBool::new(false),
+                9600,
+                None,
+            )
+            .unwrap();
+        });
+        wait(|| target.saw(b"RING"));
+        assert!(!caller.saw(b"CONNECT"));
+        target.send(b"ATA\r");
+        wait(|| caller.saw(b"CONNECT") && target.saw(b"CONNECT 9600"));
+        caller.send(b"\x00\xffLOCAL-DIAL");
+        target.send(b"\xfeLOCAL-ANSWER\x00");
+        wait(|| target.saw(b"\x00\xffLOCAL-DIAL") && caller.saw(b"\xfeLOCAL-ANSWER\x00"));
+        stop.store(true, Ordering::Release);
+        dial.join().unwrap();
+        answerer.join().unwrap();
+        assert!(caller.saw(b"NO CARRIER") && target.saw(b"NO CARRIER"));
     }
 
     #[test]

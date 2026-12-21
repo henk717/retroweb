@@ -427,15 +427,22 @@ In Studio, open **Proxy & Vintage Setup → Phone Numbers** to add, edit, or del
 
 ### Answer incoming SIP calls on a serial port
 
-In Studio's **External SIP lines**, set **Attached number / serial port** to
-a local serial device (for example `COM3` on Windows or `/dev/ttyUSB0` on Linux)
-instead of an internal number. Set **Serial baud** to the speed selected in
-the DOS game or BBS (e.g. 9600 or 19200); all serial destinations use this
-setting, 8 data bits, no parity, one stop bit. The port opens automatically
-while the SIP line is enabled, even without the separate virtual modem
-checkbox. Multiple lines targeting the same port share one Hayes modem;
-a second call, an unavailable port, or a port occupied by an outbound call
-gets SIP busy. A physical port must not also be owned by another application.
+In Studio's **Phone Numbers**, add an internal number (for example
+`1337`) with destination type **Serial modem (incoming calls)**. Enter a
+local serial device (for example `COM3` on Windows or `/dev/ttyUSB0` on
+Linux). Set **Serial baud** to the speed selected in the DOS game or BBS
+(e.g. 9600 or 19200); all serial destinations use this setting, 8 data bits,
+no parity, one stop bit. The port opens automatically while the phone-book
+route exists, even without the separate virtual modem checkbox or an
+external SIP account.
+
+Dial `1337` on the built-in SIP server to reach the PC. To expose the same
+extension to an external provider, set that line's **Attached number** to
+`1337`. A second local Hayes modem can also dial the internal extension
+directly. The legacy direct serial attachment on external lines remains
+supported. All routes to the same port share one Hayes modem; a second
+call, an unavailable port, or a port occupied by an outbound call gets
+busy. A physical port must not also be owned by another application.
 
 Connect the vintage PC using a null-modem cable or a virtual null-modem
 pair. The serial modem accepts normal AT initialization commands while

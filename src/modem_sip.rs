@@ -52,6 +52,10 @@ impl BytePipe {
         }
     }
 
+    pub(crate) fn from_modem_len(&self) -> usize {
+        self.from_modem.lock().map(|queue| queue.len()).unwrap_or(usize::MAX)
+    }
+
     pub(crate) fn to_modem_len(&self) -> usize {
         self.to_modem.lock().map(|queue| queue.len()).unwrap_or(usize::MAX)
     }
@@ -420,16 +424,17 @@ impl SipCallHandler for SipModemHandler {
             Ok(settings) => settings.clone(),
             Err(_) => { let _ = call.respond(503); return; }
         };
-        // A serial destination is only taken from a trusted, configured
-        // external line, never from an arbitrary SIP Request-URI.
-        if self.fixed_number.as_deref().is_some_and(|target|
-            crate::modem_inbound::looks_like_serial_target(target) &&
-            crate::modem_inbound::serial_target(target).is_none()) {
-            let _ = call.respond(486);
-            return;
-        }
-        let serial = if let Some(device) = self.fixed_number.as_deref().and_then(crate::modem_inbound::serial_target) {
-            match self.state.serial_incoming.offer(&device) {
+        // A serial device is always chosen by the trusted phone book, not
+        // by the SIP Request-URI itself. External lines resolve the attached
+        // internal extension in precisely the same way. Retain the former
+        // direct serial attachment syntax for existing configurations.
+        let serial_target = crate::modem_inbound::number_target(
+            &settings.dial_plan, &settings.modem_custom_dials, &number,
+        ).or_else(|| self.fixed_number.as_deref().filter(|target|
+            crate::modem_inbound::looks_like_serial_target(target)));
+        let serial = if let Some(target) = serial_target {
+            match crate::modem_inbound::serial_target(target)
+                .and_then(|device| self.state.serial_incoming.offer(&device)) {
                 Some(reservation) => Some(reservation),
                 None => { let _ = call.respond(486); return; }
             }
@@ -1694,6 +1699,11 @@ fn serve_caller(
     };
 
     if let Some(route) = explicit_program.or(legacy_program) {
+        if route.route_type == "serial" {
+            // Serial calls must reserve their destination before answering.
+            // Never interpret a serial-device path as an executable command.
+            return;
+        }
         tracing::info!(number = %number, "serving the SIP caller with a program");
         if route.route_type == "sip" {
             // A phone-book entry that dials out over VoIP.

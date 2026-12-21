@@ -84,7 +84,7 @@ pub struct DialRoute {
     #[serde(default)]
     pub sip_trunk: crate::config::SipTrunkSettings,
     /// The route flavour for [`DialAction::Program`]: `program`, `telnet`
-    /// or `console`.
+    /// `console` or `serial`.
     #[serde(default)]
     pub route_type: String,
     /// Rate and modulation tier for [`DialAction::Sip`], mirroring

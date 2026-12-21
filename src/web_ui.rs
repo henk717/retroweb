@@ -649,7 +649,7 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
 
       <div id="phoneDirectory" class="groupbox">
         <h3>📞 Phone Numbers</h3>
-        <p>Assign a number to a Telnet BBS or a host program. Dial it using your normal modem software, for example <b>ATDT5551234</b>.</p>
+        <p>Assign a number to a Telnet BBS, SIP call, serial modem or host program. Dial it using your normal modem software, for example <b>ATDT5551234</b>.</p>
         <p>Built-in numbers: <b>1</b> shaped Internet, <b>2</b> unshaped Internet, <b>3</b> shaped direct network, <b>4</b> unshaped direct network, <b>5</b> RetroWeb BBS (also 202-555-0144). Other unassigned numbers retain the existing Internet behavior.</p>
         <div style="overflow:auto;"><table class="win-table"><thead><tr><th>Number</th><th>Name</th><th>Destination</th><th>Address / Command</th><th>Actions</th></tr></thead><tbody id="phoneRoutesBody"></tbody></table></div>
         <div class="cat-save"><button class="win-btn primary save-sec" data-save="global" onclick="saveFromSection(this)" title="Save this category. RetroWeb keeps one settings document, so this commits every pending change on the page.">💾 Save<span class="dot"></span></button><span class="cat-save-hint">saves every RetroWeb setting</span></div>
@@ -659,7 +659,7 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;">
           <label>Phone number<br><input id="phoneNumber" type="text" inputmode="numeric" placeholder="5551234" maxlength="64" style="width:100%"></label>
           <label>Name (optional)<br><input id="phoneLabel" type="text" placeholder="My favorite BBS" maxlength="120" style="width:100%"></label>
-          <label>Destination type<br><select id="phoneType" onchange="updatePhoneType()" style="width:100%"><option value="telnet">Telnet server</option><option value="sip">SIP call (VoIP)</option><option value="console">Interactive console (Windows / Linux)</option><option value="program">Host program (legacy pipes)</option></select></label>
+          <label>Destination type<br><select id="phoneType" onchange="updatePhoneType()" style="width:100%"><option value="telnet">Telnet server</option><option value="sip">SIP call (VoIP)</option><option value="serial">Serial modem (incoming calls)</option><option value="console">Interactive console (Windows / Linux)</option><option value="program">Host program (legacy pipes)</option></select></label>
           <label id="phoneTargetLabel">Telnet host and port<br><input id="phoneTarget" type="text" placeholder="bbs.example.org:23" maxlength="4096" style="width:100%"></label>
         </div>
         <div id="phoneSipWrap" style="display:none;margin-top:8px;border:1px solid #bbb;padding:8px;">
@@ -699,9 +699,8 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
           <b>Inbound server:</b> analog telephone adapters (a Linksys PAP2T-NA for example)
           register here and dial the internal numbers &mdash; point the adapter's SIP server at
           this host. <b>External lines:</b> RetroWeb registers an account at a SIP provider and
-          the attached number or serial port answers calls that reach the account, so the line becomes a
-          real modem on that account. For serial destinations, use the Serial baud setting above.
-          The connected PC can answer with ATA or ATS0.
+          the attached internal number answers calls that reach the account, so the line becomes a
+          real modem on that account. To reach a real PC, create a Serial modem destination in Phone Numbers above, then attach its internal number here.
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;align-items:center;">
           <label><input type="checkbox" id="cfgSipEnabled"> Enable inbound SIP server (applies live)</label>
@@ -737,7 +736,7 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
             <label>Account user<br><input id="sipLineUser" type="text" maxlength="120" placeholder="1234567" style="width:100%;"></label>
             <label>Password<br><input id="sipLinePass" type="text" maxlength="256" style="width:100%;"></label>
             <label>Domain (empty = from server)<br><input id="sipLineRealm" type="text" maxlength="256" style="width:100%;"></label>
-            <label title="An internal number (1–5 or a phone-book number), or a serial port such as COM3 or /dev/ttyUSB0. Serial ports act as Hayes modems and use the Serial baud setting."><br>Attached number / serial port<br><input id="sipLineNumber" type="text" maxlength="256" placeholder="2, 5, COM3, /dev/ttyUSB0" style="width:100%;"></label>
+            <label title="The internal number whose service answers: 1–5 or any phone-book number, including a serial modem extension. Previously configured direct serial ports also still work."><br>Attached number<br><input id="sipLineNumber" type="text" maxlength="256" placeholder="2, 5 or 1337" style="width:100%;"></label>
             <label>Public IP (empty = auto)<br><input id="sipLineAdvertise" type="text" maxlength="64" style="width:100%;"></label>
             <label title="REGISTER renews the provider registration; OPTIONS maintains the signalling path without renewing it.">Keep-alive method<br><select id="sipLineKeepaliveMethod" style="width:100%;"><option value="register" selected>REGISTER (recommended)</option><option value="options">OPTIONS</option><option value="disabled">Disabled</option></select></label>
             <label>Keep-alive interval (seconds)<br><input id="sipLineKeepaliveSeconds" type="number" min="0" max="300" value="60" style="width:100%;"></label>
@@ -1780,9 +1779,9 @@ function updatePhoneType() {
   const type = document.getElementById('phoneType').value;
   const label = document.getElementById('phoneTargetLabel');
   document.getElementById('phoneSipWrap').style.display = type === 'sip' ? '' : 'none';
-  label.firstChild.textContent = type === 'telnet' ? 'Telnet host and port' : type === 'sip' ? 'Phone number or SIP address' : 'Host executable / command';
-  document.getElementById('phoneTarget').placeholder = type === 'telnet' ? 'bbs.example.org:23' : type === 'sip' ? '0015551234567 or bob@sip.example.org' : '"C:\\BBS\\server.exe" --option';
-  document.getElementById('phoneHelp').textContent = type === 'telnet' ? 'Use a host name or IP address and optional port (default 23). Telnet negotiation is handled by RetroWeb.' : type === 'sip' ? 'A phone number is dialled through the provider configured for this number (or your SIP line when none is set); a user@host address or sip: URI is called directly. The modem DSP bridges the call, so any dial-up service answers: another RetroWeb, a BBS or an ISP.' : type === 'console' ? 'Run an interactive host console program, such as cmd.exe on Windows or lynx on Linux. Windows 10 1809 or later is required. Use an ANSI terminal with CP437 encoding. Quote executable paths containing spaces.' : 'For stream-based programs using stdin and stdout. Quote paths containing spaces. Existing program routes keep using this mode.';
+  label.firstChild.textContent = type === 'telnet' ? 'Telnet host and port' : type === 'sip' ? 'Phone number or SIP address' : type === 'serial' ? 'Serial port' : 'Host executable / command';
+  document.getElementById('phoneTarget').placeholder = type === 'telnet' ? 'bbs.example.org:23' : type === 'sip' ? '0015551234567 or bob@sip.example.org' : type === 'serial' ? 'COM3 or /dev/ttyUSB0' : '"C:\\BBS\\server.exe" --option';
+  document.getElementById('phoneHelp').textContent = type === 'telnet' ? 'Use a host name or IP address and optional port (default 23). Telnet negotiation is handled by RetroWeb.' : type === 'sip' ? 'A phone number is dialled through the provider configured for this number (or your SIP line when none is set); a user@host address or sip: URI is called directly. The modem DSP bridges the call, so any dial-up service answers: another RetroWeb, a BBS or an ISP.' : type === 'serial' ? 'Assign a local serial port to this internal number. SIP callers can ring the connected PC; configure the PC to answer with ATA or ATS0. Uses the Serial baud setting.' : type === 'console' ? 'Run an interactive host console program, such as cmd.exe on Windows or lynx on Linux. Windows 10 1809 or later is required. Use an ANSI terminal with CP437 encoding. Quote executable paths containing spaces.' : 'For stream-based programs using stdin and stdout. Quote paths containing spaces. Existing program routes keep using this mode.';
 }
 function clearPhoneForm() {
   editingPhone = null;
@@ -1799,7 +1798,7 @@ function phoneModeTag(mode) {
 }
 function renderPhoneRoutes(routes) {
   const body = document.getElementById('phoneRoutesBody');
-  body.innerHTML = routes.length ? routes.map((r,i) => `<tr><td>${esc(r.dial_number)}</td><td>${esc(r.label || '')}</td><td>${r.route_type === 'telnet' ? 'Telnet' : r.route_type === 'sip' ? 'SIP call' + phoneModeTag(r.modem_mode) : r.route_type === 'console' ? 'Interactive console' : 'Host program (pipes)'}</td><td style="word-break:break-all">${esc(r.command)}${r.route_type === 'sip' && r.sip_trunk && r.sip_trunk.server ? ' <span style="color:#666;">via ' + esc(r.sip_trunk.server) + '</span>' : ''}</td><td><button class="win-btn" onclick="editPhone(${i})">Edit</button> <button class="win-btn" onclick="deletePhone(${i})">Delete</button></td></tr>`).join('') : '<tr><td colspan="5">No custom numbers yet.</td></tr>';
+  body.innerHTML = routes.length ? routes.map((r,i) => `<tr><td>${esc(r.dial_number)}</td><td>${esc(r.label || '')}</td><td>${r.route_type === 'telnet' ? 'Telnet' : r.route_type === 'sip' ? 'SIP call' + phoneModeTag(r.modem_mode) : r.route_type === 'console' ? 'Interactive console' : r.route_type === 'serial' ? 'Serial modem' : 'Host program (pipes)'}</td><td style="word-break:break-all">${esc(r.command)}${r.route_type === 'sip' && r.sip_trunk && r.sip_trunk.server ? ' <span style="color:#666;">via ' + esc(r.sip_trunk.server) + '</span>' : ''}</td><td><button class="win-btn" onclick="editPhone(${i})">Edit</button> <button class="win-btn" onclick="deletePhone(${i})">Delete</button></td></tr>`).join('') : '<tr><td colspan="5">No custom numbers yet.</td></tr>';
 }
 function editPhone(i) {
   const route = (appStatus?.settings?.modem_custom_dials || [])[i]; if (!route) return;
@@ -1807,7 +1806,7 @@ function editPhone(i) {
   document.getElementById('phoneFormTitle').textContent = 'Edit phone number';
   document.getElementById('phoneNumber').value = route.dial_number;
   document.getElementById('phoneLabel').value = route.label || '';
-  document.getElementById('phoneType').value = route.route_type === 'telnet' ? 'telnet' : route.route_type === 'console' ? 'console' : route.route_type === 'sip' ? 'sip' : 'program';
+  document.getElementById('phoneType').value = route.route_type === 'telnet' ? 'telnet' : route.route_type === 'console' ? 'console' : route.route_type === 'sip' ? 'sip' : route.route_type === 'serial' ? 'serial' : 'program';
   document.getElementById('phoneTarget').value = route.command;
   const t = route.sip_trunk || {};
   document.getElementById('phoneTrunkServer').value = t.server || '';
@@ -2436,7 +2435,7 @@ pub async fn handle_web_ui_or_api(
                 // were unreachable legacy routes. Only validate additions/changes.
                 if cur.modem_custom_dials.contains(route) { continue; }
                 let number = route.dial_number.trim();
-                if number.is_empty() || number.len()>64 || !number.bytes().all(|b| b.is_ascii_digit()) || matches!(number,"1"|"2"|"3"|"4") || crate::bbs::is_bbs_number(number) || route.command.trim().is_empty() || route.command.len()>4096 || route.label.len()>120 || !matches!(route.route_type.as_str(),"program"|"console"|"telnet"|"sip") || routes.iter().enumerate().any(|(j,r)| i!=j && r.dial_number.trim()==number) {
+                if number.is_empty() || number.len()>64 || !number.bytes().all(|b| b.is_ascii_digit()) || matches!(number,"1"|"2"|"3"|"4") || crate::bbs::is_bbs_number(number) || route.command.trim().is_empty() || route.command.len()>4096 || route.label.len()>120 || !matches!(route.route_type.as_str(),"program"|"console"|"telnet"|"sip"|"serial") || routes.iter().enumerate().any(|(j,r)| i!=j && r.dial_number.trim()==number) {
                     return HttpResponse::error_json(400, "Bad Request", "Invalid, duplicate, or reserved phone number or destination");
                 }
                 let trunk = &route.sip_trunk;
@@ -2445,6 +2444,9 @@ pub async fn handle_web_ui_or_api(
                 }
                 if route.route_type == "sip" && trunk.is_set() && trunk.username.trim().is_empty() {
                     return HttpResponse::error_json(400, "Bad Request", "A SIP provider needs an account user name");
+                }
+                if route.route_type == "serial" && crate::modem_inbound::serial_target(&route.command).is_none() {
+                    return HttpResponse::error_json(400, "Bad Request", "Invalid serial port (use a COM port or /dev/ device)");
                 }
                 if route.route_type == "telnet" && !crate::modem_telnet::valid_target(&route.command) {
                     return HttpResponse::error_json(400, "Bad Request", "Invalid Telnet host or port");

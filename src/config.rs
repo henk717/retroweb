@@ -778,7 +778,7 @@ pub struct AppState {
     pub mitm_authority: Arc<MitmAuthority>,
     /// The live SIP state; written by the SIP manager threads.
     pub sip_status: Arc<std::sync::Mutex<SipStatus>>,
-    pub(crate) serial_incoming: crate::modem_inbound::Registry,
+    pub(crate) serial_incoming: Arc<crate::modem_inbound::Registry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

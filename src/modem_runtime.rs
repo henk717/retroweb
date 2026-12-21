@@ -84,6 +84,11 @@ fn open_modem_port(port_name: &str, baud_rate: u32, exclusive: bool) -> anyhow::
         )?));
     }
 
+    // Cosmopolitan's POSIX ioctl bridge does not support TIOCEXCL here.
+    // Use the existing virtual modem's shared open mode on APE; the manager
+    // and Inbox still enforce one worker and one call per serial device.
+    #[cfg(all(feature = "ape", target_os = "linux"))]
+    let exclusive = { let _ = exclusive; false };
     let port = serialport::new(port_name, baud_rate)
         .data_bits(serialport::DataBits::Eight)
         .parity(serialport::Parity::None)
@@ -110,12 +115,7 @@ struct ModemSettingsKey {
 
 impl From<&RuntimeSettings> for ModemSettingsKey {
     fn from(settings: &RuntimeSettings) -> Self {
-        let mut incoming_ports: Vec<_> = settings.sip_lines.iter()
-            .filter(|line| line.enabled)
-            .filter_map(|line| crate::modem_inbound::serial_target(&line.attached_number))
-            .collect();
-        incoming_ports.sort();
-        incoming_ports.dedup();
+        let incoming_ports = crate::modem_inbound::configured_ports(settings);
         Self {
             incoming_ports,
             retro_services_only: settings.retro_services_only,
@@ -224,6 +224,7 @@ pub fn spawn_modem_service(
                             let browservice_port = key.browservice_port;
                             let retro_services_only = key.retro_services_only;
                             let worker_port = port_name.clone();
+                            let serial_registry = state.serial_incoming.clone();
                             let result = thread::Builder::new()
                                 .name("retroweb-serial-modem".into())
                                 .spawn(move || {
@@ -231,7 +232,7 @@ pub fn spawn_modem_service(
                                         worker_port, baud_rate, link_profile, browservice_port,
                                         transparent_http_proxy, transparent_mail_proxy, routes,
                                         dial_plan, bbs_data_dir, retro_services_only, sip_dial,
-                                        worker_sound, worker_stop, incoming,
+                                        worker_sound, worker_stop, incoming, serial_registry,
                                     )
                                 });
                             match result {
@@ -269,6 +270,7 @@ fn run_serial_modem(
     sound_enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     incoming: Option<Arc<crate::modem_inbound::Inbox>>,
+    serial_registry: Arc<crate::modem_inbound::Registry>,
 ) {
     let mut port = match open_modem_port(&port_name, baud_rate, incoming.is_some()) {
         Ok(port) => port,
@@ -325,6 +327,7 @@ fn run_serial_modem(
                         &sound_enabled,
                         &stop,
                         incoming.is_some(),
+                        &serial_registry,
                     ) {
                         return;
                     }
@@ -357,6 +360,7 @@ fn handle_modem_byte(
     sound_enabled: &AtomicBool,
     stop: &AtomicBool,
     inbound_port: bool,
+    serial_registry: &crate::modem_inbound::Registry,
 ) -> bool {
     let Some(reply) = engine.feed_byte(byte) else {
         return true;
@@ -404,11 +408,20 @@ fn handle_modem_byte(
             // DTR can pulse or stay low during Windows PPP setup; do not treat
             // it as a lost caller for PPP destinations. Text calls retain DSR
             // hangup detection, including for a closed virtual COM peer.
-            let monitor_dsr = matches!(planned, Some(DialKind::Bbs))
+            let local_serial = crate::modem_inbound::number_target(dial_plan, routes, &number);
+            let monitor_dsr = local_serial.is_some() || matches!(planned, Some(DialKind::Bbs))
                 || find_program_route(routes, &number).is_some();
             let mut online = crate::modem_online::OnlinePort::new(port, engine, baud_rate, monitor_dsr);
             if inbound_port { online.manage_carrier(); }
             let port = &mut online as &mut dyn ModemPort;
+            if let Some(target) = local_serial {
+                let timeout = Duration::from_secs(sip_dial.sip.ring_timeout_seconds.clamp(1, 120));
+                if let Err(err) = crate::modem_inbound::dial_local(port, serial_registry, target, timeout, stop) {
+                    tracing::warn!(dial = %number, %err, "local serial dial failed");
+                    let _ = write_result(port, b"NO CARRIER");
+                }
+                return true;
+            }
             // An explicit route wins over the built-in table and over the
             // legacy custom dials.
             let explicit_program = explicit.and_then(|route| {
@@ -438,6 +451,12 @@ fn handle_modem_byte(
                 return false;
             }
             if let Some(route) = explicit_program.or_else(|| legacy_program.cloned()) {
+                if route.route_type == "serial" {
+                    // A serial route is never a host executable, even if an
+                    // invalid or conflicting configuration reached this branch.
+                    let _ = write_result(port, b"BUSY");
+                    return true;
+                }
                 if route.route_type == "sip" {
                     // A phone-book entry that dials out over VoIP.
                     tracing::info!(dial = %number, target = %route.command, "dialling a SIP number");
@@ -1500,20 +1519,26 @@ mod tests {
         let inbox = Arc::new(crate::modem_inbound::Inbox::default());
         state.serial_incoming.insert(device.clone(),inbox.clone());
         let proxy = SocketAddrV4::new(Ipv4Addr::LOCALHOST,8080);
-        let handler = SipModemHandler::new(state.clone(),dsp,dir.clone(),proxy,Some(device.clone()));
+        state.settings.try_write().unwrap().modem_custom_dials.push(DialProgramRoute {
+            dial_number: "1337".into(), route_type: "serial".into(), command: device.clone(), ..Default::default()
+        });
+        let attached = std::env::var("RETROWEB_TEST_SERIAL_ATTACHED").ok().map(|_| "1337".to_string());
+        let dialled = if attached.is_some() { "5551234" } else { "1337" };
+        let handler = SipModemHandler::new(state.clone(),dsp,dir.clone(),proxy,attached);
         let mut server = SipServer::start(SipServerConfig {
             bind_address: "127.0.0.1:0".parse().unwrap(), enable_tcp:false,
             rtp_port_start: 45000, rtp_port_end: 45100, ..Default::default()
         }, Arc::new(handler)).unwrap();
-        let target = format!("sip:42@127.0.0.1:{}",server.local_port());
+        let target = format!("sip:{dialled}@127.0.0.1:{}",server.local_port());
         let stop = Arc::new(AtomicBool::new(false));
         let serial_stop = stop.clone();
         let serial_ctx = ctx.clone();
         let serial_dir = dir.clone();
+        let serial_registry = state.serial_incoming.clone();
         let serial = std::thread::spawn(move || {
             run_serial_modem(device, 9600, Default::default(), None, proxy, None,
                 vec![], Default::default(), serial_dir, false, serial_ctx,
-                Arc::new(AtomicBool::new(false)), serial_stop, Some(inbox));
+                Arc::new(AtomicBool::new(false)), serial_stop, Some(inbox), serial_registry);
         });
         // Wait for the worker to open and configure the port, then initialise
         // it as DOS BBS/game software would before any call arrives.
