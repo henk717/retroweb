@@ -366,6 +366,29 @@ impl HayesCommandEngine {
         }
     }
 
+    pub(crate) fn incoming_ring(&mut self) -> (Vec<u8>, bool) {
+        self.registers[1] = self.registers[1].saturating_add(1);
+        let autoanswer = self.registers[0] != 0 && self.registers[1] >= self.registers[0];
+        (self.format_result(2), autoanswer)
+    }
+
+    pub(crate) fn clear_rings(&mut self) {
+        self.registers[1] = 0;
+    }
+
+    pub(crate) fn incoming_result(&self, code: u8) -> Vec<u8> {
+        self.format_result(code)
+    }
+
+    pub(crate) fn incoming_connect(&self, baud: u32) -> Vec<u8> {
+        if self.quiet || !self.verbose { return self.format_result(1); }
+        let mut result = vec![self.registers[3], self.registers[4]];
+        let text = if self.x_result == 0 { "CONNECT".to_owned() } else { format!("CONNECT {baud}") };
+        result.extend_from_slice(text.as_bytes());
+        result.extend([self.registers[3], self.registers[4]]);
+        result
+    }
+
     pub fn register(&self, index: usize) -> Option<u8> {
         self.registers.get(index).copied()
     }

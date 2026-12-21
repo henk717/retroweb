@@ -30,14 +30,23 @@ impl ModemPort for OutputClone { fn try_clone_modem_port(&self)->io::Result<Box<
 pub(crate) struct OnlinePort<'a> {
     port:&'a mut dyn ModemPort, engine:&'a mut HayesCommandEngine, client_baud:Option<u32>,
     output:Arc<Mutex<OutputState>>, ready:VecDeque<u8>, last_input:Instant,
-    plus_at:Instant, pluses:u8, monitor_dsr:bool, dsr_seen_high:bool, low_since:Option<Instant>,
+    plus_at:Instant, pluses:u8, monitor_dsr:bool, dsr_seen_high:bool, low_since:Option<Instant>, manage_carrier:bool,
 }
 impl<'a> OnlinePort<'a> {
     pub(crate) fn new(port:&'a mut dyn ModemPort,engine:&'a mut HayesCommandEngine,_baud:u32,monitor_dsr:bool)->Self {
         let now=Instant::now();let high=monitor_dsr && matches!(port.client_dsr(),Some(true));
         let client_baud=port.client_baud().filter(|n|*n>0);
         tracing::debug!(dsr=high,"online serial caller status at connect");
-        Self{port,engine,client_baud,output:Arc::new(Mutex::new(OutputState::default())),ready:VecDeque::new(),last_input:now,plus_at:now,pluses:0,monitor_dsr,dsr_seen_high:high,low_since:None}
+        Self{port,engine,client_baud,output:Arc::new(Mutex::new(OutputState::default())),ready:VecDeque::new(),last_input:now,plus_at:now,pluses:0,monitor_dsr,dsr_seen_high:high,low_since:None,manage_carrier:false}
+    }
+    pub(crate) fn manage_carrier(&mut self) { self.manage_carrier = true; }
+    /// Incoming serial sessions report their final result through the Hayes
+    /// engine after releasing this adapter, even when escaped to command mode.
+    pub(crate) fn finish_inbound(&mut self) {
+        if let Ok(mut st) = self.output.lock() {
+            st.command = false;
+            st.held.clear();
+        }
     }
     fn carrier(&mut self)->io::Result<()> {
         // PPP dialers may toggle or leave DTR low while establishing a link.
@@ -117,11 +126,19 @@ impl Write for OnlinePort<'_> {
     fn flush(&mut self)->io::Result<()> {let st=self.output.lock().map_err(|_|io::Error::other("online output lock poisoned"))?;if st.command {Ok(())}else{self.port.flush()}}
 }
 impl ModemPort for OnlinePort<'_> {
+    fn connect_reply(&mut self) -> String {
+        if self.manage_carrier { self.port.set_carrier(true); }
+        match self.client_baud {
+            Some(speed) => format!("\r\nCONNECT {speed}\r\n"),
+            None => "\r\nCONNECT\r\n".to_string(),
+        }
+    }
     fn client_baud(&mut self)->Option<u32>{self.client_baud}
     fn try_clone_modem_port(&self)->io::Result<Box<dyn ModemPort>> {Ok(Box::new(OutputClone{port:self.port.try_clone_modem_port()?,state:self.output.clone()}))}
 }
 impl Drop for OnlinePort<'_> {
     fn drop(&mut self) {
+        if self.manage_carrier { self.port.set_carrier(false); }
         // A peer may exit while the caller is in escaped command mode. Discard
         // buffered online data, but never hide the disconnect result in it.
         if let Ok(mut st)=self.output.lock() {

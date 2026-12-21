@@ -40,6 +40,7 @@ macro_rules! win_fn_type {
 }
 
 win_fn_type!(CreateFileW, (*const u16, u32, u32, *mut c_void, u32, u32, *mut c_void) -> *mut c_void);
+win_fn_type!(EscapeCommFunction, (*mut c_void, u32) -> i32);
 win_fn_type!(GetCommModemStatus, (*mut c_void, *mut u32) -> i32);
 win_fn_type!(GetCommState, (*mut c_void, *mut Dcb) -> i32);
 win_fn_type!(SetCommState, (*mut c_void, *const Dcb) -> i32);
@@ -91,6 +92,7 @@ struct WinApi {
     create_file: CreateFileW,
     get_comm_state: GetCommState,
     get_comm_modem_status: GetCommModemStatus,
+    escape_comm_function: EscapeCommFunction,
     set_comm_state: SetCommState,
     set_comm_timeouts: SetCommTimeouts,
     setup_comm: SetupComm,
@@ -138,6 +140,7 @@ impl WinApi {
             create_file: symbol!("CreateFileW", CreateFileW),
             get_comm_state: symbol!("GetCommState", GetCommState),
             get_comm_modem_status: symbol!("GetCommModemStatus", GetCommModemStatus),
+            escape_comm_function: symbol!("EscapeCommFunction", EscapeCommFunction),
             set_comm_state: symbol!("SetCommState", SetCommState),
             set_comm_timeouts: symbol!("SetCommTimeouts", SetCommTimeouts),
             setup_comm: symbol!("SetupComm", SetupComm),
@@ -309,6 +312,12 @@ impl WindowsSerialPort {
         // SAFETY: valid serial handle; discard stale bytes at open.
         unsafe { (self.api.purge_comm)(self.handle, PURGE_RXCLEAR | PURGE_TXCLEAR) };
         Ok(())
+    }
+
+    pub(crate) fn set_carrier(&self, active: bool) {
+        // SETDTR / CLRDTR: a full-handshake null-modem cable routes this
+        // output to the PC's DCD/DSR input.
+        unsafe { (self.api.escape_comm_function)(self.handle, if active { 5 } else { 6 }); }
     }
 
     pub(crate) fn client_dsr(&self) -> Option<bool> {

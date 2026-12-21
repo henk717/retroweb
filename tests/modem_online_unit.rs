@@ -30,7 +30,7 @@ mod modem {
   Some(CommandReply{bytes:b"\r\nOK\r\n".to_vec(),action})
  } }
 }
-mod modem_runtime {use std::io::{self,Read,Write}; pub(crate) trait ModemPort:Read+Write+Send {fn try_clone_modem_port(&self)->io::Result<Box<dyn ModemPort>>;fn client_dsr(&mut self)->Option<bool>{None} fn client_baud(&mut self)->Option<u32>{None} fn connect_reply(&mut self)->String {match self.client_baud(){Some(n)=>format!("\r\nCONNECT {n}\r\n"),None=>"\r\nCONNECT\r\n".into()}}}}
+mod modem_runtime {use std::io::{self,Read,Write}; pub(crate) trait ModemPort:Read+Write+Send {fn try_clone_modem_port(&self)->io::Result<Box<dyn ModemPort>>;fn client_dsr(&mut self)->Option<bool>{None} fn client_baud(&mut self)->Option<u32>{None} fn set_carrier(&mut self,_active:bool){} fn connect_reply(&mut self)->String {match self.client_baud(){Some(n)=>format!("\r\nCONNECT {n}\r\n"),None=>"\r\nCONNECT\r\n".into()}}}}
 // The implementation logs through tracing; replace only the macro for this standalone test.
 extern crate self as tracing;
 #[macro_export] macro_rules! debug {($($x:tt)*)=>{}}

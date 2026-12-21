@@ -425,6 +425,35 @@ byte-for-byte stock image is upgraded; customized artwork is preserved.
 
 In Studio, open **Proxy & Vintage Setup → Phone Numbers** to add, edit, or delete a dial number. Select a Telnet host and optional port (default 23), an interactive console command (Windows 10 1809+ or Linux, ANSI/CP437 terminal, 80x25), or a host program using stdin/stdout pipes. On Windows console mode runs an executable with arguments directly; on Linux it runs a shell command. Commands run with RetroWeb’s user permissions. The Telnet connection is unencrypted. Changes restart the virtual modem and disconnect the current call. Built-in numbers 1–5 and the BBS aliases remain reserved. Existing custom program routes are preserved. While online, pause for at least one second, type `+++` without Enter, and pause another second to enter modem command mode; then use `ATH` or `ATZ` to hang up, or `ATO` to return online. For text/console calls a virtual null-modem can also disconnect when the caller drops DTR if its driver maps that signal to the RetroWeb port’s DSR; unsupported or permanently low DSR is ignored. PPP uses LCP termination/timeout instead because some PPP dialers toggle DTR during setup.
 
+### Answer incoming SIP calls on a serial port
+
+In Studio's **External SIP lines**, set **Attached number / serial port** to
+a local serial device (for example `COM3` on Windows or `/dev/ttyUSB0` on Linux)
+instead of an internal number. Set **Serial baud** to the speed selected in
+the DOS game or BBS (e.g. 9600 or 19200); all serial destinations use this
+setting, 8 data bits, no parity, one stop bit. The port opens automatically
+while the SIP line is enabled, even without the separate virtual modem
+checkbox. Multiple lines targeting the same port share one Hayes modem;
+a second call, an unavailable port, or a port occupied by an outbound call
+gets SIP busy. A physical port must not also be owned by another application.
+
+Connect the vintage PC using a null-modem cable or a virtual null-modem
+pair. The serial modem accepts normal AT initialization commands while
+idle. Set `ATS0=1` for auto-answer or wait for `RING` and send `ATA` for
+manual answer. RetroWeb only returns `CONNECT` once the remote modem has
+trained, then carries the raw serial bytes (including binary DOS game data)
+in both directions. `NO CARRIER` follows a disconnect. During an active
+call, the guard-time Hayes escape, `ATH`, and `ATO` work as on other modem
+routes. The same port can dial out using the existing phone book.
+
+For hardware carrier detection, the null-modem cable/driver must route
+RetroWeb's DTR output to the PC's DCD input (often tied to DSR) and the PC's
+DTR to RetroWeb's DSR. A three-wire cable does not carry these signals:
+use the text result codes instead. RetroWeb does not emulate a separate
+physical RI signal or RTS/CTS flow control. For games that assume the
+modem's DTE speed equals the configured serial speed, match the baud rates
+on both ends. The modem's actual negotiated line speed can be different.
+
 ### Searching cached pages
 
 RetroWeb builds a compact, disk-backed search index in the background for eligible cached HTML and local-site pages. Google, MSN and the other startpage search interfaces use it automatically. The Control Panel shows indexing progress and database size. See Cached-page search for coverage, privacy safeguards, storage behavior and limitations.

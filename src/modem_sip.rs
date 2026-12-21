@@ -42,17 +42,27 @@ const FRAME_SAMPLES: usize = 160;
 pub struct BytePipe {
     to_modem: Mutex<VecDeque<u8>>,
     from_modem: Mutex<VecDeque<u8>>,
-    closed: AtomicBool,
+    pub(crate) closed: AtomicBool,
 }
 
 impl BytePipe {
-    fn push_to_modem(&self, bytes: &[u8]) {
+    pub(crate) fn push_to_modem(&self, bytes: &[u8]) {
         if let Ok(mut queue) = self.to_modem.lock() {
             queue.extend(bytes.iter().copied());
         }
     }
 
-    fn push_from_modem(&self, bytes: &[u8]) {
+    pub(crate) fn to_modem_len(&self) -> usize {
+        self.to_modem.lock().map(|queue| queue.len()).unwrap_or(usize::MAX)
+    }
+
+    pub(crate) fn take_from_modem(&self, limit: usize) -> Vec<u8> {
+        let Ok(mut queue) = self.from_modem.lock() else { return Vec::new(); };
+        let count = queue.len().min(limit);
+        queue.drain(..count).collect()
+    }
+
+    pub(crate) fn push_from_modem(&self, bytes: &[u8]) {
         if let Ok(mut queue) = self.from_modem.lock() {
             queue.extend(bytes.iter().copied());
         }
@@ -66,7 +76,7 @@ impl BytePipe {
         }
     }
 
-    fn take_to_modem(&self, limit: usize) -> Vec<u8> {
+    pub(crate) fn take_to_modem(&self, limit: usize) -> Vec<u8> {
         let mut queue = match self.to_modem.lock() {
             Ok(queue) => queue,
             Err(_) => return Vec::new(),
@@ -410,12 +420,28 @@ impl SipCallHandler for SipModemHandler {
             Ok(settings) => settings.clone(),
             Err(_) => { let _ = call.respond(503); return; }
         };
-        if raw_ppp_route(&settings, &number) && !raw_dial_available(
-            &serial_nat::egress::EgressPolicy::load(&self.state.data_dir, settings.retro_services_only)
-        ) {
+        // A serial destination is only taken from a trusted, configured
+        // external line, never from an arbitrary SIP Request-URI.
+        if self.fixed_number.as_deref().is_some_and(|target|
+            crate::modem_inbound::looks_like_serial_target(target) &&
+            crate::modem_inbound::serial_target(target).is_none()) {
             let _ = call.respond(486);
             return;
         }
+        let serial = if let Some(device) = self.fixed_number.as_deref().and_then(crate::modem_inbound::serial_target) {
+            match self.state.serial_incoming.offer(&device) {
+                Some(reservation) => Some(reservation),
+                None => { let _ = call.respond(486); return; }
+            }
+        } else {
+            if raw_ppp_route(&settings, &number) && !raw_dial_available(
+                &serial_nat::egress::EgressPolicy::load(&self.state.data_dir, settings.retro_services_only)
+            ) {
+                let _ = call.respond(486);
+                return;
+            }
+            None
+        };
         if call.respond(180).is_err() {
             return;
         }
@@ -428,6 +454,22 @@ impl SipCallHandler for SipModemHandler {
             let _ = call.respond(503);
             return;
         };
+
+        if let Some(serial) = &serial {
+            // Keep the SIP call ringing until the PC answers with ATA or S0.
+            let deadline = Instant::now() +
+                Duration::from_secs(settings.sip_server.ring_timeout_seconds.clamp(1, 120));
+            while !serial.0.accepted.load(Ordering::Acquire)
+                && !serial.0.closed() && !call.control.hangup_requested()
+                && Instant::now() < deadline {
+                crate::modem_runtime::modem_pause(Duration::from_millis(10));
+            }
+            if call.control.hangup_requested() { return; }
+            if serial.0.closed() || !serial.0.accepted.load(Ordering::Acquire) {
+                let _ = call.respond(480);
+                return;
+            }
+        }
 
         // The modem answers the tones. The DSP is the answering modem here:
         // the caller's modem is the one that dials.
@@ -449,23 +491,30 @@ impl SipCallHandler for SipModemHandler {
 
         // The line goes off-hook now, so the terminal lets the caller's
         // modem start dialling.
+        if serial.as_ref().is_some_and(|s| s.0.closed() || call.control.hangup_requested()) {
+            let _ = dsp.shutdown();
+            return;
+        }
         if call.answer().is_err() {
             let _ = dsp.shutdown();
             return;
         }
 
-        let pipe = Arc::new(BytePipe::default());
-        let connected = Arc::new(AtomicBool::new(false));
+        let (pipe, connected) = if let Some(serial) = &serial {
+            (serial.0.pipe.clone(), serial.0.connected.clone())
+        } else {
+            (Arc::new(BytePipe::default()), Arc::new(AtomicBool::new(false)))
+        };
         let finished = Arc::new(AtomicBool::new(false));
 
-        // The data services run on their own thread; the media loop stays on
-        // this one so the modem keeps its timing.
-        let service = self.spawn_data_service(
+        // Internal services retain their existing workers. A serial call
+        // already has a dedicated port owner, waiting for this DSP's carrier.
+        let service = serial.is_none().then(|| self.spawn_data_service(
             &number,
             Arc::clone(&pipe),
             Arc::clone(&connected),
             Arc::clone(&finished),
-        );
+        ));
 
         let payload_type = call.payload_type;
         let alaw = leg_is_alaw(payload_type, "answer");
@@ -514,13 +563,14 @@ impl SipCallHandler for SipModemHandler {
         let mut service_done_at = None;
         loop {
             let tick_start = Instant::now();
-            if call.control.hangup_requested() || finished.load(Ordering::Acquire) {
+            if call.control.hangup_requested() || finished.load(Ordering::Acquire)
+                || serial.as_ref().is_some_and(|s| s.0.closed()) {
 
                 break;
             }
             // A completed service must release the line. Allow its final
             // queued bytes to cross the modem before bounded teardown.
-            if service.is_finished() {
+            if service.as_ref().is_some_and(|worker| worker.is_finished()) {
                 let done = service_done_at.get_or_insert_with(Instant::now);
                 if done.elapsed() >= Duration::from_secs(5) {
                     tracing::info!("SIP service completion grace expired");
@@ -720,7 +770,7 @@ impl SipCallHandler for SipModemHandler {
         let _ = dsp.shutdown();
         pipe.closed.store(true, Ordering::Release);
         finished.store(true, Ordering::Release);
-        let _ = service.join();
+        if let Some(service) = service { let _ = service.join(); }
         if let Err(err) = call.send_bye() { tracing::warn!(%err, "inbound SIP termination unconfirmed"); }
     }
 
@@ -1783,7 +1833,9 @@ pub fn apply_settings(settings: &mut RuntimeSettings) {
         line.username = line.username.trim().chars().take(120).collect();
         line.realm = line.realm.trim().chars().take(256).collect();
         line.advertise_address = line.advertise_address.trim().chars().take(64).collect();
-        line.attached_number = line.attached_number.trim().chars().take(64).collect();
+        let destination = line.attached_number.trim();
+        let limit = if destination.starts_with("/dev/") { 256 } else { 64 };
+        line.attached_number = destination.chars().take(limit).collect();
         line.registration_seconds = line.registration_seconds.clamp(60, 86_400);
         line.refresh_seconds = line
             .refresh_seconds

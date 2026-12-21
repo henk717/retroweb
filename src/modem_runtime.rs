@@ -30,6 +30,8 @@ pub(crate) trait ModemPort: Read + Write + Send {
     fn client_dsr(&mut self) -> Option<bool> { None }
     /// Peer DTE speed, only when the transport can report it reliably.
     fn client_baud(&mut self) -> Option<u32> { None }
+    /// Null-modem wiring carries local DTR to the peer DCD/DSR.
+    fn set_carrier(&mut self, _active: bool) {}
     fn connect_reply(&mut self) -> String {
         match self.client_baud().filter(|speed| *speed > 0) {
             Some(speed) => format!("\r\nCONNECT {speed}\r\n"),
@@ -58,6 +60,7 @@ impl Write for SerialPortAdapter {
 
 impl ModemPort for SerialPortAdapter {
     fn client_dsr(&mut self) -> Option<bool> { self.0.read_data_set_ready().ok() }
+    fn set_carrier(&mut self, active: bool) { let _ = self.0.write_data_terminal_ready(active); }
     fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>> {
         Ok(Box::new(Self(self.0.try_clone()?)))
     }
@@ -67,12 +70,13 @@ impl ModemPort for SerialPortAdapter {
 impl ModemPort for crate::modem_windows::WindowsSerialPort {
     fn client_baud(&mut self) -> Option<u32> { crate::modem_windows::WindowsSerialPort::client_baud(self) }
     fn client_dsr(&mut self) -> Option<bool> { crate::modem_windows::WindowsSerialPort::client_dsr(self) }
+    fn set_carrier(&mut self, active: bool) { crate::modem_windows::WindowsSerialPort::set_carrier(self, active); }
     fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>> {
         Ok(Box::new(self.try_clone_port()?))
     }
 }
 
-fn open_modem_port(port_name: &str, baud_rate: u32) -> anyhow::Result<Box<dyn ModemPort>> {
+fn open_modem_port(port_name: &str, baud_rate: u32, exclusive: bool) -> anyhow::Result<Box<dyn ModemPort>> {
     #[cfg(all(feature = "ape", target_os = "linux"))]
     if crate::ape_net::is_windows_host() {
         return Ok(Box::new(crate::modem_windows::WindowsSerialPort::open(
@@ -85,7 +89,7 @@ fn open_modem_port(port_name: &str, baud_rate: u32) -> anyhow::Result<Box<dyn Mo
         .parity(serialport::Parity::None)
         .stop_bits(serialport::StopBits::One)
         .flow_control(serialport::FlowControl::None)
-        .exclusive(false)
+        .exclusive(exclusive)
         .timeout(Duration::from_millis(5))
         .open()?;
     Ok(Box::new(SerialPortAdapter(port)))
@@ -101,14 +105,23 @@ struct ModemSettingsKey {
     browservice_port: Option<u16>,
     routes: Vec<DialProgramRoute>,
     dial_plan: crate::dial_plan::DialPlan,
+    incoming_ports: Vec<String>,
 }
 
 impl From<&RuntimeSettings> for ModemSettingsKey {
     fn from(settings: &RuntimeSettings) -> Self {
+        let mut incoming_ports: Vec<_> = settings.sip_lines.iter()
+            .filter(|line| line.enabled)
+            .filter_map(|line| crate::modem_inbound::serial_target(&line.attached_number))
+            .collect();
+        incoming_ports.sort();
+        incoming_ports.dedup();
         Self {
+            incoming_ports,
             retro_services_only: settings.retro_services_only,
             enabled: settings.virtual_modem_enabled,
-            port: settings.modem_serial_port.trim().to_string(),
+            port: crate::modem_inbound::serial_target(&settings.modem_serial_port)
+                .unwrap_or_else(|| settings.modem_serial_port.trim().to_string()),
             baud_rate: settings.modem_baud_rate.clamp(1200, 921_600),
             link_profile: settings.modem_link_profile,
             browservice_port: if settings.browservice_enabled { Some(settings.browservice_port) } else { None },
@@ -150,75 +163,82 @@ pub fn spawn_modem_service(
     let spawn_result = thread::Builder::new()
         .name("retroweb-modem-manager".into())
         .spawn(move || {
-            let mut active: Option<RunningModem> = None;
+            let mut active = std::collections::HashMap::<String, RunningModem>::new();
             let mut previous_key: Option<ModemSettingsKey> = None;
             let mut retry_at = Instant::now();
-            // Updating this switch does not tear down an active modem connection.
             let sound_enabled = Arc::new(AtomicBool::new(true));
             loop {
-                if let Ok(settings) = state.settings.try_read() {
+                // Clone the settings before joining workers, without holding the
+                // runtime settings lock across a serial or SIP operation.
+                if let Ok(settings) = state.settings.try_read().map(|settings| settings.clone()) {
                     sound_enabled.store(settings.modem_dial_sound_enabled, Ordering::Release);
-                    let key = ModemSettingsKey::from(&*settings);
-                    // A transient open/read failure used to leave the modem
-                    // permanently offline until a settings change or restart.
-                    let retry = key.enabled && !key.port.is_empty()
-                        && active.as_ref().is_none_or(|worker| worker.join.is_finished())
-                        && Instant::now() >= retry_at;
-                    if previous_key.as_ref() != Some(&key) || retry {
-                        retry_at = Instant::now() + Duration::from_secs(3);
-                        if let Some(worker) = active.take() {
+                    let key = ModemSettingsKey::from(&settings);
+                    let changed = previous_key.as_ref() != Some(&key);
+                    if changed {
+                        for (port, worker) in active.drain() {
+                            state.serial_incoming.remove(&port);
                             worker.stop.store(true, Ordering::Release);
                             if worker.join.join().is_err() {
                                 tracing::warn!("virtual modem worker panicked while restarting");
                             }
                         }
-                        if key.enabled {
-                            if key.port.is_empty() {
-                                tracing::warn!("virtual modem is enabled but no serial device is configured");
-                            } else {
-                                let stop = Arc::new(AtomicBool::new(false));
-                                let worker_stop = Arc::clone(&stop);
-                                let worker_sound = Arc::clone(&sound_enabled);
-                                let routes = settings.modem_custom_dials.clone();
-                                let dial_plan = settings.dial_plan.clone();
-                                let port_name = key.port.clone();
-                                let bbs_data_dir = state.data_dir.clone();
-                                let sip_dial = crate::modem_sip::SipDialContext {
-                                    data_dir: state.data_dir.clone(),
-                                    dsp: settings.modem_dsp.clone(),
-                                    sip: settings.sip_server.clone(),
-                                    lines: settings.sip_lines.clone(),
-                                    speaker: std::sync::Arc::new(
-                                        crate::modem_sound::SpeakerSettings::default(),
-                                    ),
-                                    sound: settings.modem_dial_sound_enabled,
-                                    latency_ms: settings.modem_latency_ms,
-                                };
-                                let baud_rate = key.baud_rate;
-                                let link_profile = key.link_profile;
-                                let browservice_port = key.browservice_port;
-                                match thread::Builder::new()
-                                    .name("retroweb-serial-modem".into())
-                                    .spawn(move || {
-                                        run_serial_modem(
-                                            port_name,
-                                            baud_rate,
-                                            link_profile,
-                                            browservice_port,
-                                            transparent_http_proxy,
-                                            transparent_mail_proxy,
-                                            routes,
-                                            dial_plan,
-                                            bbs_data_dir,
-                                            key.retro_services_only,
-                                            sip_dial,
-                                            worker_sound,
-                                            worker_stop,
-                                        )
-                                    })
-                                {
-                                    Ok(join) => active = Some(RunningModem { stop, join }),
-                                    Err(err) => tracing::error!(%err, "failed to start virtual modem worker"),
+                    }
+                    if changed || Instant::now() >= retry_at {
+                        retry_at = Instant::now() + Duration::from_secs(3);
+                        let mut ports = key.incoming_ports.clone();
+                        if key.enabled && !key.port.is_empty() && !ports.contains(&key.port) {
+                            ports.push(key.port.clone());
+                        } else if key.enabled && key.port.is_empty() {
+                            tracing::warn!("virtual modem is enabled but no serial device is configured");
+                        }
+                        for port_name in ports {
+                            if active.get(&port_name).is_some_and(|worker| !worker.join.is_finished()) {
+                                continue;
+                            }
+                            if let Some(worker) = active.remove(&port_name) {
+                                state.serial_incoming.remove(&port_name);
+                                let _ = worker.join.join();
+                            }
+                            let incoming = key.incoming_ports.contains(&port_name)
+                                .then(|| Arc::new(crate::modem_inbound::Inbox::default()));
+                            if let Some(inbox) = &incoming {
+                                state.serial_incoming.insert(port_name.clone(), inbox.clone());
+                            }
+                            let stop = Arc::new(AtomicBool::new(false));
+                            let worker_stop = stop.clone();
+                            let worker_sound = sound_enabled.clone();
+                            let routes = settings.modem_custom_dials.clone();
+                            let dial_plan = settings.dial_plan.clone();
+                            let bbs_data_dir = state.data_dir.clone();
+                            let sip_dial = crate::modem_sip::SipDialContext {
+                                data_dir: state.data_dir.clone(),
+                                dsp: settings.modem_dsp.clone(),
+                                sip: settings.sip_server.clone(),
+                                lines: settings.sip_lines.clone(),
+                                speaker: Arc::new(crate::modem_sound::SpeakerSettings::default()),
+                                sound: settings.modem_dial_sound_enabled,
+                                latency_ms: settings.modem_latency_ms,
+                            };
+                            let baud_rate = key.baud_rate;
+                            let link_profile = key.link_profile;
+                            let browservice_port = key.browservice_port;
+                            let retro_services_only = key.retro_services_only;
+                            let worker_port = port_name.clone();
+                            let result = thread::Builder::new()
+                                .name("retroweb-serial-modem".into())
+                                .spawn(move || {
+                                    run_serial_modem(
+                                        worker_port, baud_rate, link_profile, browservice_port,
+                                        transparent_http_proxy, transparent_mail_proxy, routes,
+                                        dial_plan, bbs_data_dir, retro_services_only, sip_dial,
+                                        worker_sound, worker_stop, incoming,
+                                    )
+                                });
+                            match result {
+                                Ok(join) => { active.insert(port_name, RunningModem { stop, join }); }
+                                Err(err) => {
+                                    state.serial_incoming.remove(&port_name);
+                                    tracing::error!(%err, "failed to start virtual modem worker");
                                 }
                             }
                         }
@@ -248,8 +268,9 @@ fn run_serial_modem(
     sip_dial: crate::modem_sip::SipDialContext,
     sound_enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    incoming: Option<Arc<crate::modem_inbound::Inbox>>,
 ) {
-    let mut port = match open_modem_port(&port_name, baud_rate) {
+    let mut port = match open_modem_port(&port_name, baud_rate, incoming.is_some()) {
         Ok(port) => port,
         Err(err) => {
             tracing::error!(device = %port_name, %err, "failed to open virtual modem serial device");
@@ -258,13 +279,32 @@ fn run_serial_modem(
     };
     tracing::info!(device = %port_name, baud_rate, "virtual Hayes modem command port ready");
 
+    struct CloseInbox(Option<Arc<crate::modem_inbound::Inbox>>);
+    impl Drop for CloseInbox {
+        fn drop(&mut self) { if let Some(inbox) = &self.0 { inbox.shutdown(); } }
+    }
+    let _close_inbox = CloseInbox(incoming.clone());
+    if incoming.is_some() { port.set_carrier(false); }
     let mut engine = HayesCommandEngine::default();
     // A dial terminator synchronously hands the port to the online service.
     // Leave subsequent bytes (e.g. RIP identification) in the driver queue.
     // Only command mode reads one byte at a time. Online mode still batches.
     let mut input = [0u8; 1];
     while !stop.load(Ordering::Acquire) {
-        match port.read(&mut input) {
+        if let Some(inbox) = &incoming { inbox.idle(); }
+        let read = port.read(&mut input);
+        // Atomically stop accepting incoming calls while processing a local
+        // command (including a potentially long outbound dial). If a call
+        // won the race, the byte already read is still handed to its engine.
+        if let Some(call) = incoming.as_ref().and_then(|inbox| inbox.take()) {
+            let initial = matches!(&read, Ok(1)).then_some(input[0]);
+            if let Err(err) = crate::modem_inbound::serve(&mut *port, &mut engine, &call, &stop, baud_rate, initial) {
+                tracing::warn!(%err, "incoming serial call ended with a serial error");
+                return;
+            }
+            continue;
+        }
+        match read {
             Ok(0) => modem_pause(Duration::from_millis(5)),
             Ok(n) => {
                 for &byte in &input[..n] {
@@ -284,6 +324,7 @@ fn run_serial_modem(
                         &sip_dial,
                         &sound_enabled,
                         &stop,
+                        incoming.is_some(),
                     ) {
                         return;
                     }
@@ -315,6 +356,7 @@ fn handle_modem_byte(
     sip_dial: &crate::modem_sip::SipDialContext,
     sound_enabled: &AtomicBool,
     stop: &AtomicBool,
+    inbound_port: bool,
 ) -> bool {
     let Some(reply) = engine.feed_byte(byte) else {
         return true;
@@ -365,6 +407,7 @@ fn handle_modem_byte(
             let monitor_dsr = matches!(planned, Some(DialKind::Bbs))
                 || find_program_route(routes, &number).is_some();
             let mut online = crate::modem_online::OnlinePort::new(port, engine, baud_rate, monitor_dsr);
+            if inbound_port { online.manage_carrier(); }
             let port = &mut online as &mut dyn ModemPort;
             // An explicit route wins over the built-in table and over the
             // legacy custom dials.
@@ -468,6 +511,11 @@ fn handle_modem_byte(
                     let _ = write_result(port, b"NO CARRIER");
                 }
             }
+        }
+        Some(ModemAction::Answer) if inbound_port => {
+            // This is a real incoming modem port, not the legacy local ATA->PPP
+            // shortcut. Without a ringing call there is no remote carrier.
+            let _ = port.write_all(&engine.incoming_result(3)).and_then(|()| port.flush());
         }
         Some(ModemAction::Answer) => {
             let mut online = crate::modem_online::OnlinePort::new(port, engine, baud_rate, false);
@@ -1373,6 +1421,146 @@ mod tests {
             ..Default::default()
         }];
         assert!(find_program_route(&routes, "42").is_none());
+    }
+
+    /// Full local SIP/DSP-to-serial integration. Run with the built sidecar
+    /// via RETROWEB_MODEM_DSP; no configured accounts or public network used.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires a built modem DSP and takes several seconds of real-time training"]
+    fn inbound_serial_sip_loopback() {
+        use super::{run_serial_modem, ModemPort};
+        use crate::modem_sip::{SipDialContext, SipModemHandler, run_sip_dial};
+        use crate::sip::{SipServer, SipServerConfig};
+        use std::{collections::VecDeque, ffi::CStr, fs::File, io::{self, Read, Write},
+            net::{Ipv4Addr, SocketAddrV4}, os::fd::{AsRawFd, FromRawFd},
+            sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+        let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).try_init();
+
+        #[derive(Default, Clone)]
+        struct Caller {
+            input: Arc<Mutex<VecDeque<u8>>>,
+            output: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Read for Caller {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let mut queue = self.input.lock().unwrap();
+                let n = buf.len().min(queue.len());
+                if n == 0 { return Err(io::ErrorKind::TimedOut.into()); }
+                for b in &mut buf[..n] { *b = queue.pop_front().unwrap(); }
+                Ok(n)
+            }
+        }
+        impl Write for Caller {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.output.lock().unwrap().extend(buf); Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        impl ModemPort for Caller {
+            fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>> { Ok(Box::new(self.clone())) }
+        }
+
+        fn read_until(file: &mut File, needle: &[u8], timeout: Duration) -> bool {
+            let end = Instant::now() + timeout;
+            let mut output = Vec::new();
+            let mut buf = [0u8; 1024];
+            while Instant::now() < end {
+                let mut fd = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                if unsafe { libc::poll(&mut fd, 1, 50) } > 0 {
+                    if let Ok(n) = file.read(&mut buf) {
+                        output.extend_from_slice(&buf[..n]);
+                        if output.windows(needle.len()).any(|w| w == needle) { return true; }
+                    }
+                }
+            }
+            false
+        }
+
+        let dir = std::env::temp_dir().join(format!("retroweb-serial-loopback-{}",std::process::id()));
+        let mut cfg = crate::config::Config::default();
+        cfg.data_dir = dir.to_string_lossy().into();
+        let state = crate::config::AppState::new(&cfg, reqwest::Client::new()).unwrap();
+        let mut dsp = crate::config::ModemDspSettings::default();
+        dsp.program = std::env::var("RETROWEB_MODEM_DSP").expect("build and specify sidecar");
+        let ctx = SipDialContext {
+            data_dir: dir.clone(), dsp: dsp.clone(), sip: crate::config::SipServerSettings::default(),
+            lines: vec![], speaker: Arc::new(crate::modem_sound::SpeakerSettings::default()),
+            sound: false, latency_ms: 80,
+        };
+
+        let (mut master_fd, mut slave_fd) = (-1,-1);
+        assert_eq!(unsafe { libc::openpty(&mut master_fd, &mut slave_fd, std::ptr::null_mut(),
+            std::ptr::null_mut(), std::ptr::null_mut()) }, 0);
+        let mut name = [0i8;256];
+        assert_eq!(unsafe { libc::ttyname_r(slave_fd, name.as_mut_ptr(), name.len()) },0);
+        let device = unsafe { CStr::from_ptr(name.as_ptr()) }.to_string_lossy().into_owned();
+        let mut master = unsafe { File::from_raw_fd(master_fd) };
+        let slave = unsafe { File::from_raw_fd(slave_fd) };
+        let inbox = Arc::new(crate::modem_inbound::Inbox::default());
+        state.serial_incoming.insert(device.clone(),inbox.clone());
+        let proxy = SocketAddrV4::new(Ipv4Addr::LOCALHOST,8080);
+        let handler = SipModemHandler::new(state.clone(),dsp,dir.clone(),proxy,Some(device.clone()));
+        let mut server = SipServer::start(SipServerConfig {
+            bind_address: "127.0.0.1:0".parse().unwrap(), enable_tcp:false,
+            rtp_port_start: 45000, rtp_port_end: 45100, ..Default::default()
+        }, Arc::new(handler)).unwrap();
+        let target = format!("sip:42@127.0.0.1:{}",server.local_port());
+        let stop = Arc::new(AtomicBool::new(false));
+        let serial_stop = stop.clone();
+        let serial_ctx = ctx.clone();
+        let serial_dir = dir.clone();
+        let serial = std::thread::spawn(move || {
+            run_serial_modem(device, 9600, Default::default(), None, proxy, None,
+                vec![], Default::default(), serial_dir, false, serial_ctx,
+                Arc::new(AtomicBool::new(false)), serial_stop, Some(inbox));
+        });
+        // Wait for the worker to open and configure the port, then initialise
+        // it as DOS BBS/game software would before any call arrives.
+        std::thread::sleep(Duration::from_millis(250));
+        drop(slave);
+        master.write_all(b"ATZ\rATS0=0\r").unwrap();
+        let ready = read_until(&mut master,b"OK",Duration::from_secs(3));
+        let caller = Caller::default();
+        let mut dial_port = caller.clone();
+        let dial_stop = stop.clone();
+        let dial = std::thread::spawn(move || {
+            run_sip_dial(&mut dial_port,&ctx,&target,"42",None,"v34_33600",&dial_stop)
+        });
+        let result = (|| -> Result<(), &'static str> {
+            if !ready { return Err("serial AT initialisation failed"); }
+            if !read_until(&mut master,b"RING",Duration::from_secs(10)) { return Err("no RING"); }
+            if caller.output.lock().unwrap().windows(7).any(|w|w==b"CONNECT") {
+                return Err("caller connected before ATA");
+            }
+            master.write_all(b"ATA\r").map_err(|_|"ATA write failed")?;
+            if !read_until(&mut master,b"CONNECT 9600",Duration::from_secs(55)) { return Err("serial carrier failed"); }
+            let deadline = Instant::now()+Duration::from_secs(10);
+            while !caller.output.lock().unwrap().windows(7).any(|w|w==b"CONNECT") {
+                if Instant::now()>=deadline {return Err("caller carrier failed");}
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            caller.input.lock().unwrap().extend(b"\x00\xffDOS-GAME\x80");
+            if !read_until(&mut master,b"\x00\xffDOS-GAME\x80",Duration::from_secs(8)) { return Err("caller-to-PC bytes lost"); }
+            master.write_all(b"\xfePC-GAME\x00").map_err(|_|"serial write failed")?;
+            let deadline = Instant::now()+Duration::from_secs(8);
+            while !caller.output.lock().unwrap().windows(9).any(|w|w==b"\xfePC-GAME\x00") {
+                if Instant::now()>=deadline {return Err("PC-to-caller bytes lost");}
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            eprintln!("SERIAL_LOOPBACK: CONNECT plus bidirectional binary data");
+            Ok(())
+        })();
+        stop.store(true,Ordering::Release);
+        let dial_result=dial.join().unwrap();
+        let cleared = read_until(&mut master,b"NO CARRIER",Duration::from_secs(5));
+        serial.join().unwrap();
+        server.shutdown();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+        result.unwrap();
+        dial_result.unwrap();
+        assert!(cleared,"serial modem did not report NO CARRIER");
     }
 
     #[cfg(unix)]

@@ -699,9 +699,9 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
           <b>Inbound server:</b> analog telephone adapters (a Linksys PAP2T-NA for example)
           register here and dial the internal numbers &mdash; point the adapter's SIP server at
           this host. <b>External lines:</b> RetroWeb registers an account at a SIP provider and
-          the attached number answers the calls that reach the account, so the number becomes a
-          real modem on that account. Callers on either path reach the same services as the
-          serial modem: built-in numbers and the phone book above.
+          the attached number or serial port answers calls that reach the account, so the line becomes a
+          real modem on that account. For serial destinations, use the Serial baud setting above.
+          The connected PC can answer with ATA or ATS0.
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;align-items:center;">
           <label><input type="checkbox" id="cfgSipEnabled"> Enable inbound SIP server (applies live)</label>
@@ -725,10 +725,10 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
           </div>
         </div>
         <div style="margin-top:8px;">
-          <strong>External SIP lines (the account's phone number reaches the attached number):</strong>
+          <strong>External SIP lines (the account’s phone number reaches its destination):</strong>
           <div style="font-size:11px;color:#333;">Passwords are never shown. Leave a password field blank to keep the stored password.</div>
           <div class="bevel-in" style="max-height:130px;overflow:auto;margin:4px 0;">
-            <table class="win-table"><thead><tr><th>On</th><th>Name</th><th>Provider</th><th>Account</th><th>Attached&nbsp;number</th><th>State</th><th>Actions</th></tr></thead><tbody id="sipLinesBody"></tbody></table>
+            <table class="win-table"><thead><tr><th>On</th><th>Name</th><th>Provider</th><th>Account</th><th>Destination</th><th>State</th><th>Actions</th></tr></thead><tbody id="sipLinesBody"></tbody></table>
           </div>
           <h4 id="sipLineFormTitle" style="margin:6px 0 2px;">Add an external SIP line</h4>
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:8px;">
@@ -737,7 +737,7 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
             <label>Account user<br><input id="sipLineUser" type="text" maxlength="120" placeholder="1234567" style="width:100%;"></label>
             <label>Password<br><input id="sipLinePass" type="text" maxlength="256" style="width:100%;"></label>
             <label>Domain (empty = from server)<br><input id="sipLineRealm" type="text" maxlength="256" style="width:100%;"></label>
-            <label title="The internal number whose service answers: 1 shaped Internet, 2 unshaped, 5 BBS, or any phone-book number."><br>Attached number<br><input id="sipLineNumber" type="text" maxlength="64" placeholder="2 or 5 or your own" style="width:100%;"></label>
+            <label title="An internal number (1–5 or a phone-book number), or a serial port such as COM3 or /dev/ttyUSB0. Serial ports act as Hayes modems and use the Serial baud setting."><br>Attached number / serial port<br><input id="sipLineNumber" type="text" maxlength="256" placeholder="2, 5, COM3, /dev/ttyUSB0" style="width:100%;"></label>
             <label>Public IP (empty = auto)<br><input id="sipLineAdvertise" type="text" maxlength="64" style="width:100%;"></label>
             <label title="REGISTER renews the provider registration; OPTIONS maintains the signalling path without renewing it.">Keep-alive method<br><select id="sipLineKeepaliveMethod" style="width:100%;"><option value="register" selected>REGISTER (recommended)</option><option value="options">OPTIONS</option><option value="disabled">Disabled</option></select></label>
             <label>Keep-alive interval (seconds)<br><input id="sipLineKeepaliveSeconds" type="number" min="0" max="300" value="60" style="width:100%;"></label>
@@ -1960,7 +1960,7 @@ function saveSipLine() {
   if (!Number.isInteger(line.keepalive_seconds) || (line.keepalive_seconds !== 0 && (line.keepalive_seconds < 5 || line.keepalive_seconds > 300))) return showToast('Keep-alive interval must be zero or 5–300 seconds');
   if (!Number.isInteger(line.registration_seconds) || line.registration_seconds < 60 || line.registration_seconds > 86400) return showToast('Registration expiry must be 60–86400 seconds');
   if (!Number.isInteger(line.refresh_seconds) || line.refresh_seconds < 30 || line.refresh_seconds > line.registration_seconds) return showToast('Registration refresh must be between 30 seconds and the registration expiry');
-  if (line.enabled && (!line.server || !line.username || !line.attached_number)) return showToast('An enabled line needs a provider server, an account user and an attached number');
+  if (line.enabled && (!line.server || !line.username || !line.attached_number)) return showToast('An enabled line needs a provider server, an account user and an attached number or serial port');
   const lines = [...(appStatus?.settings?.sip_lines || [])];
   if (editingSipLine === null) lines.push(line); else lines[editingSipLine] = line;
   appStatus.settings.sip_lines = lines;
@@ -2597,8 +2597,12 @@ pub async fn handle_web_ui_or_api(
                         return HttpResponse::error_json(
                             400,
                             "Bad Request",
-                            "an enabled SIP line needs a provider server, an account user and an attached number",
+                            "an enabled SIP line needs a provider server, an account user and an attached number or serial port",
                         );
+                    }
+                    if crate::modem_inbound::looks_like_serial_target(&line.attached_number)
+                        && crate::modem_inbound::serial_target(&line.attached_number).is_none() {
+                        return HttpResponse::error_json(400, "Bad Request", "Invalid attached serial port");
                     }
                     if !line.advertise_address.trim().is_empty()
                         && line.advertise_address.trim().parse::<std::net::Ipv4Addr>().is_err()

@@ -778,6 +778,7 @@ pub struct AppState {
     pub mitm_authority: Arc<MitmAuthority>,
     /// The live SIP state; written by the SIP manager threads.
     pub sip_status: Arc<std::sync::Mutex<SipStatus>>,
+    pub(crate) serial_incoming: crate::modem_inbound::Registry,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -888,6 +889,7 @@ impl AppState {
             egress_cache: RwLock::new(None),
             mitm_authority,
             sip_status: Arc::new(std::sync::Mutex::new(SipStatus::default())),
+            serial_incoming: Default::default(),
         }))
     }
 
@@ -1260,7 +1262,7 @@ pub struct SipLineSettings {
     /// the signalling socket when empty.
     #[serde(default)]
     pub advertise_address: String,
-    /// The internal number whose service answers calls on this line.
+    /// The internal number or serial port whose modem answers calls on this line.
     #[serde(default)]
     pub attached_number: String,
 }
