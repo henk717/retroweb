@@ -1254,6 +1254,9 @@ pub(crate) fn run_sip_dial(
             "this number names an unknown modem mode, dialling with the configured modulations"
         );
     }
+    apply_outbound_pcm_gain(&mut dsp_config, &context.dsp);
+    tracing::info!(number, receive_gain_permille = dsp_config.rx_gain_permille,
+        "the outbound modem receive gain");
     let mut dsp = match SipModem::spawn(dsp_config,modem_mode) {
         Ok(dsp) => dsp,
         Err(err) => {
@@ -1639,6 +1642,15 @@ fn dsp_config(
     }
 }
 
+/// Keep conventional and answering gain independent. PCM gain defaults
+/// to unity but can be tuned for a particular digital path.
+fn apply_outbound_pcm_gain(config: &mut ModemDspConfig, settings: &ModemDspSettings) {
+    use crate::modem_dsp::modulations::{V90, V92};
+    if config.role == ModemRole::Originate && config.modulations & (V90 | V92) != 0 {
+        config.rx_gain_permille = settings.pcm_rx_gain_permille.clamp(100, 4_000);
+    }
+}
+
 fn raw_ppp_route(settings: &crate::config::RuntimeSettings, number: &str) -> bool {
     matches!(settings.dial_plan.resolve(number), Some(DialKind::Ppp(profile)) if profile.direct_network)
         && crate::modem_runtime::find_program_route(&settings.modem_custom_dials, number).is_none()
@@ -1869,8 +1881,9 @@ pub fn apply_settings(settings: &mut RuntimeSettings) {
         .max(settings.sip_server.rtp_port_start);
     settings.modem_dsp.tx_level = settings.modem_dsp.tx_level.clamp(0, 32_767);
     settings.modem_dsp.rx_gain_permille = settings.modem_dsp.rx_gain_permille.clamp(100, 4_000);
-    settings.modem_dsp.max_down_bps = settings.modem_dsp.max_down_bps.clamp(0, 33_600);
-    settings.modem_dsp.max_up_bps = settings.modem_dsp.max_up_bps.clamp(0, 33_600);
+    settings.modem_dsp.pcm_rx_gain_permille = settings.modem_dsp.pcm_rx_gain_permille.clamp(100, 4_000);
+    settings.modem_dsp.max_down_bps = settings.modem_dsp.max_down_bps.clamp(0, 56_000);
+    settings.modem_dsp.max_up_bps = settings.modem_dsp.max_up_bps.clamp(0, 48_000);
 }
 
 /// The G.711 law one leg must use, from the payload type its SDP negotiated.
@@ -2194,6 +2207,38 @@ mod tests {
         );
         assert_eq!(config.role, ModemRole::Answer);
         assert_eq!(config.rx_gain_permille, 1000);
+    }
+
+    #[test]
+    fn sip_settings_preserve_full_pcm_rate_ceilings() {
+        let mut settings = RuntimeSettings::from_config(&crate::config::Config::default());
+        settings.modem_dsp.max_down_bps = 56_000;
+        settings.modem_dsp.max_up_bps = 48_000;
+        apply_settings(&mut settings);
+        assert_eq!((settings.modem_dsp.max_down_bps, settings.modem_dsp.max_up_bps),
+            (56_000, 48_000));
+        settings.modem_dsp.max_down_bps = 99_999;
+        settings.modem_dsp.max_up_bps = 99_999;
+        apply_settings(&mut settings);
+        assert_eq!((settings.modem_dsp.max_down_bps, settings.modem_dsp.max_up_bps),
+            (56_000, 48_000));
+    }
+
+    #[test]
+    fn pcm_receive_gain_only_changes_outbound_pcm_calls() {
+        use crate::modem_dsp::modulations::{PCM, SAFE};
+        let mut settings = ModemDspSettings::default();
+        assert_eq!(settings.pcm_rx_gain_permille, 1000);
+        let legacy: ModemDspSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.pcm_rx_gain_permille, 1000);
+        settings.pcm_rx_gain_permille = 500;
+        for (role, mask, expected) in [(ModemRole::Answer, PCM, 1000),
+            (ModemRole::Originate, SAFE, 1000), (ModemRole::Originate, PCM, 500)] {
+            let mut cfg = dsp_config(&settings, PathBuf::new(), role);
+            cfg.modulations = mask;
+            apply_outbound_pcm_gain(&mut cfg, &settings);
+            assert_eq!(cfg.rx_gain_permille, expected);
+        }
     }
 
     #[test]

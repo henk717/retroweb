@@ -497,10 +497,10 @@ pub struct DialProgramRoute {
     /// Provider credentials for `sip` routes; empty means "use the SIP line".
     #[serde(default)]
     pub sip_trunk: SipTrunkSettings,
-    /// Rate and modulation tier for a SIP route: empty or `auto` keeps the
-    /// global modem DSP settings; otherwise one of `v34_33600`, `v34_28800`,
-    /// `v34_19200`, `v32_14400`, `v22_9600`, `v22_4800`, `v22_2400`, `v22_1200`, `v21_300`, or the reserved
-    /// `retroweb`. An unrecognised name behaves as `auto` and is logged.
+    /// Rate and modulation tier for a SIP route. Empty and `auto` offer
+    /// V.92/V.90 and the conventional ladder.
+    /// Explicit rates include `v92_56k`, `v90_56k` and the V.34/lower tiers.
+    /// Unrecognised names keep the global settings and are logged.
     /// See `modem_dsp::modulations::plan_for_mode`.
     #[serde(default)]
     pub modem_mode: String,
@@ -997,22 +997,22 @@ mod modem_settings_tests {
     #[test]
     fn a_phone_number_without_a_mode_defaults_to_auto() {
         // Entries written before the modem-mode dropdown existed carry no
-        // modem_mode; they must still parse and must not cap anything.
+        // modem_mode; they must still parse and use Automatic.
         let routes: Vec<super::DialProgramRoute> = serde_json::from_str(
             r#"[{"label":"Loopback","route_type":"sip","dial_number":"127127","command":"127127"}]"#,
         )
         .unwrap();
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].modem_mode, "");
-        assert!(crate::modem_dsp::modulations::plan_for_mode(&routes[0].modem_mode).is_none());
+        assert_eq!(crate::modem_dsp::modulations::plan_for_mode(&routes[0].modem_mode),
+            crate::modem_dsp::modulations::plan_for_mode("auto"));
         // A saved mode round-trips.
         let routes: Vec<super::DialProgramRoute> = serde_json::from_str(
             r#"[{"route_type":"sip","dial_number":"127127","command":"127127","modem_mode":"voip33"}]"#,
         )
         .unwrap();
         assert_eq!(routes[0].modem_mode, "voip33");
-        // A legacy name has no plan today, so it behaves as auto rather than
-        // silently dialling with a crippled mask.
+        // An unknown legacy name still leaves global settings alone.
         assert!(crate::modem_dsp::modulations::plan_for_mode("voip33").is_none());
         assert!(crate::modem_dsp::modulations::plan_for_mode("v34_19200").is_some());
     }
@@ -1325,6 +1325,11 @@ pub struct ModemDspSettings {
     /// full scale, and a clipped training burst shows up as `NO CARRIER`.
     #[serde(default = "default_rx_gain")]
     pub rx_gain_permille: u16,
+    /// Separate receive gain for outbound calls offering PCM, in per mille.
+    /// 1000 is unity (0 dB), preserving the received signal amplitude.
+    /// This does not alter inbound calls or explicitly conventional dials.
+    #[serde(default = "default_pcm_rx_gain")]
+    pub pcm_rx_gain_permille: u16,
 }
 
 impl Default for ModemDspSettings {
@@ -1338,6 +1343,7 @@ impl Default for ModemDspSettings {
             max_up_bps: default_max_up_bps(),
             modulations: default_modulations(),
             rx_gain_permille: default_rx_gain(),
+            pcm_rx_gain_permille: default_pcm_rx_gain(),
         }
     }
 }
@@ -1396,6 +1402,10 @@ fn default_max_up_bps() -> i32 {
     33600
 }
 
+fn default_pcm_rx_gain() -> u16 {
+    1000
+}
+
 fn default_rx_gain() -> u16 {
     1000
 }
@@ -1410,6 +1420,6 @@ fn default_rx_gain() -> u16 {
 fn default_modulations() -> u32 {
     // The safe set, not ALL: a fresh install must not offer a PCM modulation it
     // cannot carry, and an operator who wants V.90 or V.92 everywhere can still
-    // name it in the modem settings. Per-number tiers are the usual way.
+    // enable PCM in SIP settings. Outbound Automatic has its own full ladder.
     crate::modem_dsp::modulations::SAFE
 }

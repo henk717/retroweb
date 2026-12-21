@@ -34,7 +34,7 @@ pub mod modulations {
     pub const V34: u32 = 0x0008;
     /// V.90, the analogue 56 kbit/s mode.
     pub const V90: u32 = 0x0010;
-    /// V.92, the 64 kbit/s mode; only with V.90.
+    /// V.92, 56 kbit/s downstream and up to 48 kbit/s upstream; only with V.90.
     pub const V92: u32 = 0x0020;
     /// Bell 103.
     pub const BELL103: u32 = 0x0040;
@@ -51,7 +51,7 @@ pub mod modulations {
     /// V.32terbo.
     pub const V32TERBO: u32 = 0x1000;
 
-    /// Everything this path can actually deliver: the V.34-era ladder, with no
+    /// The conservative V.34-era ladder, with no
     /// PCM mode in it. V.90 hides its downstream bits in the choice of G.711
     /// codeword, so a hop that re-compands erases them, and offering it lets the
     /// two engines' V.8 selection disagree (answerer takes V.90, caller takes
@@ -59,6 +59,9 @@ pub mod modulations {
     /// with it; x2, K56flex, HST, the Bell modes and V.32terbo are legacy
     /// detours the sidecar drops anyway.
     pub const SAFE: u32 = V21 | V22 | V32BIS | V34 | V23;
+
+    /// Full automatic ladder including PCM modes for a transparent digital path.
+    pub const PCM: u32 = SAFE | V90 | V92;
 
     /// Every modulation the library defines.
     pub const ALL: u32 = V21
@@ -115,9 +118,8 @@ pub mod modulations {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct ModePlan {
         /// The modulations to offer, already in the vocabulary the sidecar keeps
-        /// (V.21, V.22, V.32bis, V.34, V.90, V.23 - it drops x2, K56flex, V.92 and
-        /// the Bell modes itself, so asking for them here would be a lie). V.90 is
-        /// kept only when a tier names it, and the untiered default never does.
+        /// (V.21, V.22, V.32bis, V.34, V.90, V.92, V.23 - it drops x2, K56flex and
+        /// the Bell modes itself). PCM is included in Automatic and explicit 56k tiers.
         pub modulations: u32,
         /// Downstream ceiling in bit/s.
         pub max_down_bps: i32,
@@ -125,28 +127,15 @@ pub mod modulations {
         pub max_up_bps: i32,
     }
 
-    /// The tiers a phone number can name, and `None` for "leave the global modem
-    /// settings alone" (empty, the reserved `retroweb` name, and anything
-    /// unrecognised - a typo in the directory must not cripple a dial). Note that
-    /// `auto` is *not* in that list: it resolves to `SAFE`, because a name the
-    /// operator chose deliberately and "no idea what the path can carry" cannot
-    /// both mean "offer V.90".
-    ///
-    /// Why tiers exist: a G.711 hop that re-compands erases the PCM downstream V.90
-    /// hides in the codeword choice, so the tiers that name a rate below 56k are the
-    /// ones that work over a provider, and field practice for modem-over-VoIP
-    /// settles on 14.4k to 19.2k as the reliable band with 28.8k and 33.6k only on a
-    /// clean low-loss path. `v90_56k` is the exception a operator chooses deliberately
-    /// for a path that is digital end to end: leaving the number on `auto` never
-    /// offers V.90, so it cannot break a dial that did not ask for it.
+    /// Phone-number rate tiers. Automatic offers the conventional ladder and
+    /// V.90/V.92: V.8 selects a mutually advertised mode. A transcoding hop
+    /// can still corrupt PCM training or V.8 selection, so the explicit
+    /// V.34 tiers remain the compatibility escape hatch. Empty is Automatic;
+    /// reserved and unknown names leave the global settings alone.
     pub fn plan_for_mode(mode: &str) -> Option<ModePlan> {
         let v34 = V21 | V22 | V32BIS | V34;
         let plan = match mode.trim().to_ascii_lowercase().as_str() {
-            // Automatic is not "ask for everything": it is the ladder a G.711
-            // path can hold, named explicitly so a global modulation mask that
-            // still says ALL cannot put V.90 on a call nobody asked for. No rate
-            // ceiling, because the modulation set is already the ceiling here.
-            "auto" => ModePlan { modulations: SAFE & !V90, max_down_bps: 0, max_up_bps: 0 },
+            "" | "auto" => ModePlan { modulations: PCM, max_down_bps: 56_000, max_up_bps: 48_000 },
             "v34_33600" => ModePlan { modulations: v34, max_down_bps: 33_600, max_up_bps: 33_600 },
             "v34_28800" => ModePlan { modulations: v34, max_down_bps: 28_800, max_up_bps: 28_800 },
             // The one to try when a dial keeps failing: still V.34, half the
@@ -161,13 +150,16 @@ pub mod modulations {
             "v22_2400" => ModePlan { modulations: V21 | V22, max_down_bps: 2400, max_up_bps: 2400 },
             "v22_1200" => ModePlan { modulations: V21 | V22, max_down_bps: 1200, max_up_bps: 1200 },
             "v21_300" => ModePlan { modulations: V21, max_down_bps: 300, max_up_bps: 300 },
-            // 56k V.90, offered only when a number names it. V.90 hides its
+            // Explicit V.90 tier (no V.92). V.90 hides its
             // downstream bits in the choice of mu-law or A-law codeword, so it
             // survives a path that is digital end to end (a private payload
             // type, a gateway that passes the codec through, two instances on a
             // LAN) and not one that re-compands. V.90's upstream *is* V.34, so
             // V.34 has to stay in the set for the call to train at all.
             "v90_56k" => ModePlan { modulations: v34 | V90, max_down_bps: 56_000, max_up_bps: 33_600 },
+            // V.92 negotiates PCM upstream when both peers support it; V.90
+            // and the conventional ladder stay available during V.8.
+            "v92_56k" => ModePlan { modulations: PCM, max_down_bps: 56_000, max_up_bps: 48_000 },
             _ => return None,
         };
         Some(plan)
@@ -189,6 +181,7 @@ pub mod modulations {
                 | "v22_1200"
                 | "v21_300"
                 | "v90_56k"
+                | "v92_56k"
                 // Reserved for a private payload type: behaves as auto until that
                 // negotiation exists, so the UI can offer it today.
                 | "retroweb"
@@ -924,19 +917,24 @@ mod ape_marker_tests {
     }
 
     #[test]
-    fn the_56k_tier_is_the_only_way_to_ask_for_v90() {
+    fn pcm_tiers_offer_correct_families_and_rate_ceilings() {
         use super::modulations::*;
         let plan = plan_for_mode("v90_56k").expect("v90_56k is a tier");
         assert_ne!(plan.modulations & V90, 0, "the 56k tier must actually offer V.90");
         assert_ne!(plan.modulations & V34, 0, "V.90 upstream is V.34, so it has to stay");
         assert_eq!((plan.max_down_bps, plan.max_up_bps), (56_000, 33_600));
-        // The point of the selector: no other tier can put V.90 on the wire, so a
-        // number left on auto cannot lose a call to a V.8 selection disagreement.
+        let v92 = plan_for_mode("v92_56k").unwrap();
+        assert_eq!(v92.modulations, PCM);
+        assert_eq!((v92.max_down_bps, v92.max_up_bps), (56_000, 48_000));
+        for role in [super::ModemRole::Originate, super::ModemRole::Answer] {
+            assert_eq!(sanitize(v92.modulations, role), v92.modulations);
+        }
+        assert_eq!(plan.modulations & V92, 0);
+        // Explicit lower tiers cannot put PCM on the wire.
         for name in ["v34_33600", "v34_28800", "v34_19200", "v32_14400", "v22_9600", "v22_4800", "v22_2400", "v22_1200", "v21_300"] {
             assert_eq!(plan_for_mode(name).unwrap().modulations & V90, 0, "{name} offered V.90");
         }
-        let auto = plan_for_mode("auto").expect("auto names the safe set");
-        assert_eq!(auto.modulations & V90, 0, "auto must never name V.90");
+        assert_eq!(plan_for_mode("auto"), Some(v92));
         // V.90 needs no companion beyond what the tier already lists, so the
         // sidecar cannot drop the bit the operator asked for.
         assert_eq!(sanitize(plan.modulations, super::ModemRole::Originate), plan.modulations);
@@ -959,7 +957,7 @@ mod ape_marker_tests {
             best
         };
         for name in ["auto", "v34_33600", "v34_28800", "v34_19200", "v32_14400",
-                     "v22_9600", "v22_4800", "v90_56k"] {
+                     "v22_9600", "v22_4800", "v90_56k", "v92_56k"] {
             let plan = plan_for_mode(name).expect(name);
             if plan.max_down_bps > 0 {
                 assert!(
@@ -1000,21 +998,23 @@ mod ape_marker_tests {
     #[test]
     fn auto_unknown_and_reserved_names_change_nothing() {
         use super::modulations::*;
-        for name in ["", "   ", "retroweb", "turbo9600"] {
+        for name in ["retroweb", "turbo9600"] {
             assert!(plan_for_mode(name).is_none(), "{name} must not change the plan");
         }
-        // auto is a plan, and the plan it picks is the one with no PCM mode in it.
+        // Automatic explicitly offers the full supported conventional/PCM ladder.
         let auto = plan_for_mode("auto").expect("auto is a tier");
-        assert_eq!(auto.modulations, SAFE & !V90);
-        assert_eq!(auto.modulations & (V90 | V92 | X2 | K56 | HST), 0, "auto offered a PCM mode");
-        assert_eq!((auto.max_down_bps, auto.max_up_bps), (0, 0), "auto must not cap the rate");
+        assert_eq!(auto.modulations, PCM);
+        assert_eq!(plan_for_mode(""), Some(auto));
+        assert_eq!(plan_for_mode("   "), Some(auto));
+        assert_eq!(auto.modulations & (X2 | K56 | HST), 0);
+        assert_eq!((auto.max_down_bps, auto.max_up_bps), (56_000, 48_000));
         // Reserved, so it must not be reported as a typo.
         assert!(is_known_mode("retroweb"));
         assert!(!is_known_mode("turbo9600"));
         // Every name the dialler claims to know either has a plan or is the
         // deliberate no-op: this keeps the UI list and this module in step.
         for name in ["auto", "v34_33600", "v34_28800", "v34_19200", "v32_14400", "v22_9600", "v22_4800",
-                     "v90_56k", "retroweb"] {
+                     "v90_56k", "v92_56k", "retroweb"] {
             assert!(is_known_mode(name), "{name} is offered but unknown");
             assert_eq!(
                 plan_for_mode(name).is_some(),
@@ -1022,8 +1022,8 @@ mod ape_marker_tests {
                 "{name} disagrees between the tier table and the name list"
             );
         }
-        // Only one name may ever put V.90 on the wire.
-        for name in ["auto", "v34_33600", "v34_28800", "v34_19200", "v32_14400", "v22_9600", "v22_4800", "v22_2400", "v22_1200", "v21_300"] {
+        // Explicit lower tiers never put V.90 on the wire.
+        for name in ["v34_33600", "v34_28800", "v34_19200", "v32_14400", "v22_9600", "v22_4800", "v22_2400", "v22_1200", "v21_300"] {
             assert_eq!(plan_for_mode(name).unwrap().modulations & V90, 0, "{name} offers V.90");
         }
     }

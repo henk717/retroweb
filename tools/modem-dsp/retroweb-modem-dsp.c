@@ -264,11 +264,11 @@ static int dsp_open(dsp_t *dsp, int role, int alaw, int tx_level,
          * the caller asks for everything: K56flex runs V.8bis before V.8 (a
          * four-second dance our own two modems never complete usefully) and
          * x2 makes the call side invert every other CM copy, which the answer
-         * side's framer cannot pair into a menu.  V.90 is kept here, but only
-         * because asking for it is now an explicit decision (the v90_56k
-         * tier): whatever the caller names is exactly what gets offered. */
+         * side's framer cannot pair into a menu.  V.90/V.92 are kept only when explicitly selected; the V.92
+         * dependency on V.90 also enables negotiation with V.90-only peers. */
         modulations &= (unsigned)(V90M_MOD_V21 | V90M_MOD_V22 | V90M_MOD_V32BIS |
-                                  V90M_MOD_V34 | V90M_MOD_V90 | V90M_MOD_V23);
+                                  V90M_MOD_V34 | V90M_MOD_V90 | V90M_MOD_V92 | V90M_MOD_V23);
+        if (modulations & V90M_MOD_V92) modulations |= V90M_MOD_V90;
         if (modulations != 0) {
             cfg.modulations = modulations;
         }
@@ -282,7 +282,7 @@ static int dsp_open(dsp_t *dsp, int role, int alaw, int tx_level,
        one; a number that asks for V.90 by name is asserting the path is
        digital end to end, and keeps it. */
     if (modulations == 0) {
-        cfg.modulations &= (unsigned)~V90M_MOD_V90;
+        cfg.modulations &= (unsigned)~(V90M_MOD_V90 | V90M_MOD_V92);
     }
     cfg.alaw = alaw ? 1 : 0;
     cfg.getbit = dsp_get_bit;
@@ -292,12 +292,12 @@ static int dsp_open(dsp_t *dsp, int role, int alaw, int tx_level,
     if (tx_level > 0) {
         cfg.tx_level = tx_level;
     }
-    if (max_down_bps > 0) {
-        cfg.max_down_bps = max_down_bps;
-    }
-    if (max_up_bps > 0) {
-        cfg.max_up_bps = max_up_bps;
-    }
+    /* The wire settings are physical downstream/upstream (toward/from
+     * the caller). libv90modem's historical max_down/max_up fields mean
+     * local transmit/receive in BOTH roles. The old originate mapping
+     * unintentionally limited PCM reception to 33,600 (33,333 V.90). */
+    cfg.max_down_bps = cfg.role == V90M_ROLE_ORIGINATE ? max_up_bps : max_down_bps;
+    cfg.max_up_bps = cfg.role == V90M_ROLE_ORIGINATE ? max_down_bps : max_up_bps;
     /* Echo delay: the gateway has no analogue loop to measure. */
     cfg.echo_delay = 0;
 

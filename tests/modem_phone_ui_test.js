@@ -15,5 +15,12 @@ vm.createContext(ctx);vm.runInContext(script,ctx);
  for (const builtin of ['4','5']) { els.phoneNumber.value=builtin;els.phoneTarget.value='x';await ctx.savePhoneRoute();assert(ctx.toast.includes('reserved'));assert.equal(routes.length,2); }
  ctx.clearPhoneForm();els.phoneNumber.value='1337';els.phoneLabel.value='DOS PC';els.phoneType.value='serial';ctx.updatePhoneType();assert.equal(els.phoneTargetLabel.firstChild.textContent,'Serial port');assert.equal(els.phoneSipWrap.style.display,'none');els.phoneTarget.value='COM3';await ctx.savePhoneRoute();
  assert.equal(routes[2].route_type,'serial');assert.equal(routes[2].command,'COM3');assert(els.phoneRoutesBody.innerHTML.includes('Serial modem'));ctx.editPhone(2);assert.equal(els.phoneType.value,'serial');assert.equal(els.phoneTarget.value,'COM3');await ctx.deletePhone(2);
- await ctx.deletePhone(1);assert.equal(routes.length,1);console.log('PASS: Phone Numbers UI add/edit/delete, validation, legacy display, safe HTML');
+ await ctx.deletePhone(1);assert.equal(routes.length,1);
+ ctx.clearPhoneForm();els.phoneNumber.value='3200';els.phoneType.value='sip';els.phoneTarget.value='sip:3200@example.org';els.phoneModemMode.value='v92_56k';await ctx.savePhoneRoute();
+ assert.equal(routes[1].modem_mode,'v92_56k');assert(els.phoneRoutesBody.innerHTML.includes('56000 (V.92)'));ctx.editPhone(1);assert.equal(els.phoneModemMode.value,'v92_56k');
+ els.phoneModemMode.value='auto';await ctx.savePhoneRoute();assert.equal(routes[1].modem_mode,'auto');await ctx.deletePhone(1);
+ for(const id of ['cfgDspPcm','cfgDspMaxDown','cfgDspMaxUp'])els[id]={value:''};
+ vm.runInContext(source.slice(source.indexOf('function setDspPcmCeilings()'),source.indexOf('function loadSipControls(st)')),ctx);
+ for(const [mode,down,up] of [['48',56000,48000],['16',56000,33600],['0',33600,33600]]){els.cfgDspPcm.value=mode;ctx.setDspPcmCeilings();assert.equal(els.cfgDspMaxDown.value,down);assert.equal(els.cfgDspMaxUp.value,up);}
+ console.log('PASS: Phone Numbers UI add/edit/delete, validation, legacy display, safe HTML');
 })().catch(e=>{console.error(e);process.exit(1)});

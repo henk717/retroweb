@@ -425,6 +425,22 @@ byte-for-byte stock image is upgraded; customized artwork is preserved.
 
 In Studio, open **Proxy & Vintage Setup → Phone Numbers** to add, edit, or delete a dial number. Select a Telnet host and optional port (default 23), an interactive console command (Windows 10 1809+ or Linux, ANSI/CP437 terminal, 80x25), or a host program using stdin/stdout pipes. On Windows console mode runs an executable with arguments directly; on Linux it runs a shell command. Commands run with RetroWeb’s user permissions. The Telnet connection is unencrypted. Changes restart the virtual modem and disconnect the current call. Built-in numbers 1–5 and the BBS aliases remain reserved. Existing custom program routes are preserved. While online, pause for at least one second, type `+++` without Enter, and pause another second to enter modem command mode; then use `ATH` or `ATZ` to hang up, or `ATO` to return online. For text/console calls a virtual null-modem can also disconnect when the caller drops DTR if its driver maps that signal to the RetroWeb port’s DSR; unsupported or permanently low DSR is ignored. PPP uses LCP termination/timeout instead because some PPP dialers toggle DTR during setup.
 
+### SIP modem speeds
+
+**Automatic** detects RetroWeb Native and then offers V.92 (up to 56,000
+downstream / 48,000 upstream), V.90 or conventional modes through V.8
+negotiation. Explicit **V.92** and **V.90** tiers skip the Native probe.
+A transcoding provider can corrupt V.8 PCM selection or PCM training;
+if a particular route fails, select the V.34 33,600 or 19,200 tier, which
+does not offer PCM. 
+In SIP Settings, select the corresponding **PCM modem modes** for incoming
+calls; selecting V.92 or V.90 sets the full rate ceilings, which can then
+be lowered manually. Existing incoming settings remain unchanged until
+selected. Outbound PCM has an independent receive gain (1000 per mille
+by default, unity / 0 dB); changing it does not affect the answerer or
+explicit conventional tiers. Actual carrier rates depend on the peer and the line, not the
+PPP traffic shaping profile.
+
 ### Answer incoming SIP calls on a serial port
 
 In Studio's **Phone Numbers**, add an internal number (for example

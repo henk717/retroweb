@@ -670,8 +670,9 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
             <label>Password<br><input id="phoneTrunkPass" type="text" maxlength="256" style="width:100%"></label>
             <label>Domain (empty = from server)<br><input id="phoneTrunkRealm" type="text" maxlength="256" style="width:100%"></label>
             <label>Modem mode for this number<br><select id="phoneModemMode" style="width:100%">
-              <option value="auto">Automatic - RetroWeb Native, then V.34 and below</option>
-              <option value="v90_56k">Up to 56000 (V.90) - only for a digital path, never through a provider</option>
+              <option value="auto">Automatic - RetroWeb Native, then V.92 / V.90 / V.34 and below</option>
+              <option value="v92_56k">Up to 56000 (V.92) - conventional fallback, no Native probe</option>
+              <option value="v90_56k">Up to 56000 (V.90) - transparent digital path</option>
               <option value="v34_33600">Up to 33600 (V.34) - needs a clean, low-loss path</option>
               <option value="v34_28800">Up to 28800 (V.34)</option>
               <option value="v34_19200">Up to 19200 (V.34) - the reliable choice over a provider</option>
@@ -683,7 +684,7 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
               <option value="v21_300">300 (V.21)</option>
             <option value="retroweb">RetroWeb Native</option>
 </select></label>
-            <div style="font-size:10px;color:#555;grid-column:1/-1;">56k V.90 hides its bits in the mu-law codewords, so any hop that re-encodes the audio erases them: pick it only for a destination you know is digital end to end (two RetroWeb instances, a passthrough codec), never for a provider dial. Automatic detects RetroWeb Native over audio before conventional negotiation and never offers V.90. Capping the rate trains fewer constellation points and survives jitter far better &mdash; if a number keeps failing to connect, try 19200, then 14400. The ceiling applies to the calling side; inbound calls use the global settings.</div>
+            <div style="font-size:10px;color:#555;grid-column:1/-1;">56k requires unchanged G.711 codewords end to end; a SIP provider can carry them if it does not transcode or alter gain. Automatic first detects RetroWeb Native, then offers V.92, V.90 and conventional fallback during negotiation. If PCM training fails on a provider, choose V.34 (33600 or 19200). Inbound rates and modulation offers are configured below.</div>
           </div>
         </div>
         <div id="phoneHelp" style="font-size:11px;color:#333;margin:8px 0;"></div>
@@ -755,9 +756,11 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;align-items:center;">
             <label><input type="checkbox" id="cfgDspEnabled" checked> Enable the modem DSP</label>
             <label><input type="checkbox" id="cfgDspAlaw"> Use A-law instead of mu-law</label>
-            <label>Max downstream (bps): <input type="number" id="cfgDspMaxDown" min="0" max="33600" style="width:90px;"></label>
-            <label>Max upstream (bps): <input type="number" id="cfgDspMaxUp" min="0" max="33600" style="width:90px;"></label>
-            <label title="1000 is unity gain. Raise this when the far end's tones arrive too quiet and the handshake fails with NO CARRIER.">Receive gain (‰): <input type="number" id="cfgDspRxGain" min="100" max="4000" style="width:90px;"></label>
+            <label>Max downstream (bps): <input type="number" id="cfgDspMaxDown" min="0" max="56000" style="width:90px;"></label>
+            <label>Max upstream (bps): <input type="number" id="cfgDspMaxUp" min="0" max="48000" style="width:90px;"></label>
+            <label>PCM modem modes: <select id="cfgDspPcm" onchange="setDspPcmCeilings()"><option value="0">Conventional (V.34 and below)</option><option value="16">V.90 (56k)</option><option value="48">V.92 / V.90 (56k)</option></select></label>
+            <label title="1000 is unity gain. For incoming and conventional outgoing calls. Raise this when the far end's tones arrive too quiet and the handshake fails with NO CARRIER.">Receive gain (‰): <input type="number" id="cfgDspRxGain" min="100" max="4000" style="width:90px;"></label>
+            <label title="For outgoing calls offering V.90/V.92 only. 1000 is unity (0 dB); adjust only if the path needs it.">Outbound PCM receive gain (‰): <input type="number" id="cfgDspPcmRxGain" min="100" max="4000" style="width:90px;"></label>
           </div>
         </div>
         <div style="margin-top:8px;display:flex;gap:8px;align-items:center;">
@@ -1791,7 +1794,7 @@ function clearPhoneForm() {
   document.getElementById('phoneModemMode').value = 'auto';
   updatePhoneType();
 }
-const PHONE_MODES = {auto:'Automatic', v90_56k:'up to 56000 (V.90)', v34_33600:'up to 33600', v34_28800:'up to 28800', v34_19200:'up to 19200', v32_14400:'up to 14400', v22_9600:'up to 9600', v22_4800:'up to 4800', v22_2400:'up to 2400', v22_1200:'up to 1200', v21_300:'300 (V.21)', retroweb:'RetroWeb Native'};
+const PHONE_MODES = {auto:'Automatic', v90_56k:'up to 56000 (V.90)', v92_56k:'up to 56000 (V.92)', v34_33600:'up to 33600', v34_28800:'up to 28800', v34_19200:'up to 19200', v32_14400:'up to 14400', v22_9600:'up to 9600', v22_4800:'up to 4800', v22_2400:'up to 2400', v22_1200:'up to 1200', v21_300:'300 (V.21)', retroweb:'RetroWeb Native'};
 function phoneModeTag(mode) {
   if (!mode || mode === 'auto' || !PHONE_MODES[mode]) return '';
   return ' <span style="color:#666;">&middot; ' + PHONE_MODES[mode] + '</span>';
@@ -1847,6 +1850,13 @@ async function deletePhone(i) {
 updatePhoneType();
 
 /* ── SIP Dial-Up Gateway ── */
+// Only selecting a different PCM mode changes the existing saved rate caps.
+function setDspPcmCeilings() {
+  const pcm = Number(document.getElementById('cfgDspPcm').value);
+  document.getElementById('cfgDspMaxDown').value = pcm ? 56000 : 33600;
+  document.getElementById('cfgDspMaxUp').value = pcm === 48 ? 48000 : 33600;
+}
+
 function loadSipControls(st) {
   const s = st.settings || {};
   const srv = s.sip_server || {};
@@ -1864,9 +1874,12 @@ function loadSipControls(st) {
   renderSipLines(s.sip_lines || [], st.sip);
   document.getElementById('cfgDspEnabled').checked = dsp.enabled !== false;
   document.getElementById('cfgDspAlaw').checked = !!dsp.alaw;
+  const mask = Number(dsp.modulations ?? 2063);
+  document.getElementById('cfgDspPcm').value = String(mask & 32 ? 48 : mask & 16 ? 16 : 0);
   document.getElementById('cfgDspMaxDown').value = dsp.max_down_bps ?? 33600;
   document.getElementById('cfgDspMaxUp').value = dsp.max_up_bps ?? 33600;
   document.getElementById('cfgDspRxGain').value = dsp.rx_gain_permille ?? 1000;
+  document.getElementById('cfgDspPcmRxGain').value = dsp.pcm_rx_gain_permille ?? 1000;
   updateSipStatusLine(st.sip);
 }
 
@@ -2099,9 +2112,17 @@ async function saveGlobalSettings() {
   const dsp = { ...(s.modem_dsp || {}) };
   dsp.enabled = document.getElementById('cfgDspEnabled').checked;
   dsp.alaw = document.getElementById('cfgDspAlaw').checked;
+  const pcm = Number(document.getElementById('cfgDspPcm').value);
+  const oldMask = Number(dsp.modulations ?? 2063);
+  const oldPcm = oldMask & 32 ? 48 : oldMask & 16 ? 16 : 0;
+  if (pcm !== oldPcm) {
+    // When enabling PCM, keep the conventional fallback ladder.
+    dsp.modulations = ((oldMask || 2063) & ~48) | pcm | (pcm ? 2063 : 0);
+  }
   dsp.max_down_bps = parseInt(document.getElementById('cfgDspMaxDown').value || '33600', 10);
   dsp.max_up_bps = parseInt(document.getElementById('cfgDspMaxUp').value || '33600', 10);
   dsp.rx_gain_permille = parseInt(document.getElementById('cfgDspRxGain').value || '1000', 10);
+  dsp.pcm_rx_gain_permille = parseInt(document.getElementById('cfgDspPcmRxGain').value || '1000', 10);
   s.modem_dsp = dsp;
 
   try {
