@@ -239,6 +239,7 @@ pub struct PppFrame {
 pub struct PppDecoder {
     buf: Vec<u8>,
     max_frame_len: usize,
+    sensitive: bool,
     rx_accm: u32,
     escaped: bool,
     oversized: bool,
@@ -260,6 +261,7 @@ impl PppDecoder {
         Self {
             buf: Vec::with_capacity(max_frame_len.min(DEFAULT_MAX_PPP_FRAME_LEN)),
             max_frame_len,
+            sensitive: false,
             rx_accm: 0,
             escaped: false,
             oversized: false,
@@ -269,6 +271,23 @@ impl PppDecoder {
             aborted_frames: 0,
             short_frames: 0,
         }
+    }
+
+    /// Clear decoded frame storage before reuse, including PAP credentials.
+    pub fn sensitive(mut self) -> Self {
+        self.sensitive = true;
+        self
+    }
+
+    fn clear_buf(&mut self) {
+        if self.sensitive {
+            for b in &mut self.buf {
+                // Volatile writes prevent optimizing away the erasure.
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        }
+        self.buf.clear();
     }
 
     /// Sets the receiving Async-Control-Character-Map (RFC 1662 §4.2).
@@ -290,13 +309,13 @@ impl PppDecoder {
                 // RFC 1662 §4.2: 0x7D 0x7E is an abort sequence.
                 self.escaped = false;
                 self.oversized = false;
-                self.buf.clear();
+                self.clear_buf();
                 self.aborted_frames += 1;
                 return None;
             }
             if self.oversized {
                 self.oversized = false;
-                self.buf.clear();
+                self.clear_buf();
                 self.oversized_drops += 1;
                 return None;
             }
@@ -346,7 +365,7 @@ impl PppDecoder {
         if self.buf.len() >= self.max_frame_len {
             self.oversized = true;
             self.escaped = false;
-            self.buf.clear();
+            self.clear_buf();
             return;
         }
         self.buf.push(byte);
@@ -355,13 +374,13 @@ impl PppDecoder {
     fn finish_frame(&mut self) -> Option<PppFrame> {
         // Minimum valid frame: 1-byte compressed protocol + 2-byte FCS = 3 bytes.
         if self.buf.len() < 3 {
-            self.buf.clear();
+            self.clear_buf();
             self.short_frames += 1;
             return None;
         }
 
         if ppp_fcs16(PPP_INIT_FCS16, &self.buf) != PPP_GOOD_FCS16 {
-            self.buf.clear();
+            self.clear_buf();
             self.bad_fcs_drops += 1;
             return None;
         }
@@ -374,7 +393,7 @@ impl PppDecoder {
             2
         } else if body[0] == ADDR_ALL_STATIONS {
             // 0xFF is never a valid compressed PPP protocol; invalid Address/Control.
-            self.buf.clear();
+            self.clear_buf();
             self.short_frames += 1;
             return None;
         } else {
@@ -382,7 +401,7 @@ impl PppDecoder {
         };
 
         if offset >= body.len() {
-            self.buf.clear();
+            self.clear_buf();
             self.short_frames += 1;
             return None;
         }
@@ -393,7 +412,7 @@ impl PppDecoder {
             (u16::from(body[offset]), offset + 1)
         } else {
             if offset + 2 > body.len() || (body[offset + 1] & 0x01) == 0 {
-                self.buf.clear();
+                self.clear_buf();
                 self.short_frames += 1;
                 return None;
             }
@@ -404,10 +423,14 @@ impl PppDecoder {
         };
 
         let payload = body[payload_start..].to_vec();
-        self.buf.clear();
+        self.clear_buf();
         self.frames_ok += 1;
         Some(PppFrame { protocol, payload })
     }
+}
+
+impl Drop for PppDecoder {
+    fn drop(&mut self) { self.clear_buf(); }
 }
 
 // --- RFC 1661 Control Protocol Helpers ---
@@ -575,6 +598,7 @@ pub struct PppSession {
     decoder: PppDecoder,
     // LCP state
     lcp_state: CpState,
+    bundle_mode: bool,
     lcp_next_id: u8,
     lcp_conf_req_id: u8,
     lcp_last_tx: Option<Instant>,
@@ -608,6 +632,7 @@ impl PppSession {
             config,
             decoder: PppDecoder::new(max_frame),
             lcp_state: CpState::Starting,
+            bundle_mode: false,
             lcp_next_id: 1,
             lcp_conf_req_id: 0,
             lcp_last_tx: None,
@@ -725,7 +750,15 @@ impl PppSession {
             },
             CpState::Closed | CpState::AckRcvd => {}
         }
-        self.poll_lcp_echo(now, tx_out);
+        if !self.bundle_mode { self.poll_lcp_echo(now, tx_out); }
+    }
+
+    /// Start the network-layer PPP state after a physical multilink
+    /// manager has negotiated and authenticated its first member link.
+    /// The caller must pass only reassembled, non-link-control frames.
+    pub(crate) fn start_bundle(&mut self, now: Instant, tx_out: &mut Vec<u8>) {
+        self.bundle_mode = true;
+        self.on_lcp_opened(now, tx_out);
     }
 
     fn poll_lcp_echo(&mut self, now: Instant, tx_out: &mut Vec<u8>) {

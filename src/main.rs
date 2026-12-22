@@ -78,6 +78,8 @@ mod modem_dsp;
 mod modem_native;
 mod modem_dsp_runtime;
 mod modem_sip;
+mod modem_multilink;
+mod modem_secret;
 mod sip_line;
 mod runtime_bundle;
 mod sip;

@@ -37,7 +37,7 @@ impl<'a> OnlinePort<'a> {
         let now=Instant::now();let high=monitor_dsr && matches!(port.client_dsr(),Some(true));
         let client_baud=port.client_baud().filter(|n|*n>0);
         tracing::debug!(dsr=high,"online serial caller status at connect");
-        Self{port,engine,client_baud,output:Arc::new(Mutex::new(OutputState::default())),ready:VecDeque::new(),last_input:now,plus_at:now,pluses:0,monitor_dsr,dsr_seen_high:high,low_since:None,manage_carrier:false}
+        Self{port,engine,client_baud,output:Arc::new(Mutex::new(OutputState::default())),ready:VecDeque::with_capacity(1024),last_input:now,plus_at:now,pluses:0,monitor_dsr,dsr_seen_high:high,low_since:None,manage_carrier:false}
     }
     pub(crate) fn manage_carrier(&mut self) { self.manage_carrier = true; }
     /// Incoming serial sessions report their final result through the Hayes
@@ -101,7 +101,7 @@ impl Read for OnlinePort<'_> {
     fn read(&mut self,buf:&mut[u8])->io::Result<usize> {
         if buf.is_empty(){return Ok(0)}
         self.carrier()?;self.timeout()?;
-        if !self.ready.is_empty(){let n=buf.len().min(self.ready.len());for x in &mut buf[..n]{*x=self.ready.pop_front().unwrap();}return Ok(n);}
+        if !self.ready.is_empty(){let n=buf.len().min(self.ready.len());for x in &mut buf[..n]{let b=self.ready.front_mut().unwrap();*x=*b;crate::modem_secret::wipe(std::slice::from_mut(b));self.ready.pop_front();}return Ok(n);}
         let mut incoming=[0u8;1024];
         let n=match self.port.read(&mut incoming) {
             Ok(n)=>n,
@@ -117,8 +117,9 @@ impl Read for OnlinePort<'_> {
                 else {self.ready.extend(std::iter::repeat(b'+').take(self.pluses as usize));self.pluses=0;self.ready.push_back(b);}
             } else if b==b'+' && idle>=GUARD {self.pluses=1;self.plus_at=now;} else {self.ready.push_back(b);}
         }
+        crate::modem_secret::wipe(&mut incoming);
         if self.ready.is_empty() {return Err(io::Error::new(io::ErrorKind::TimedOut,"no online input"));}
-        let n=buf.len().min(self.ready.len());for x in &mut buf[..n]{*x=self.ready.pop_front().unwrap();}Ok(n)
+        let n=buf.len().min(self.ready.len());for x in &mut buf[..n]{let b=self.ready.front_mut().unwrap();*x=*b;crate::modem_secret::wipe(std::slice::from_mut(b));self.ready.pop_front();}Ok(n)
     }
 }
 impl Write for OnlinePort<'_> {
@@ -138,6 +139,9 @@ impl ModemPort for OnlinePort<'_> {
 }
 impl Drop for OnlinePort<'_> {
     fn drop(&mut self) {
+        let (a,b)=self.ready.as_mut_slices();
+        crate::modem_secret::wipe(a);
+        crate::modem_secret::wipe(b);
         if self.manage_carrier { self.port.set_carrier(false); }
         // A peer may exit while the caller is in escaped command mode. Discard
         // buffered online data, but never hide the disconnect result in it.

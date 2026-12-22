@@ -35,6 +35,7 @@ mod modem_runtime {use std::io::{self,Read,Write}; pub(crate) trait ModemPort:Re
 extern crate self as tracing;
 #[macro_export] macro_rules! debug {($($x:tt)*)=>{}}
 #[macro_export] macro_rules! info {($($x:tt)*)=>{}}
+#[path="../src/modem_secret.rs"] mod modem_secret;
 #[path="../src/modem_online.rs"] mod modem_online;
 use modem_runtime::ModemPort;
 #[derive(Clone)] struct Fake {input:Arc<Mutex<VecDeque<u8>>>,output:Arc<Mutex<Vec<u8>>>,dsr:Arc<AtomicBool>,baud:Arc<AtomicU32>}

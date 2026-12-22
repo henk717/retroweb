@@ -240,6 +240,22 @@ impl Bridge {
         }
     }
 
+    /// Replace the pre-IP PPP link state with the network-level PPP
+    /// state for an externally negotiated/authenticated multilink bundle.
+    pub fn start_ppp_bundle(&mut self, now: Instant) -> io::Result<()> {
+        let LinkLayer::Ppp(old) = &mut self.link else {
+            return Err(io::Error::other("multilink requires PPP"));
+        };
+        if old.is_ip_up() {
+            return Err(io::Error::other("cannot replace an established PPP session"));
+        }
+        let mut session = PppSession::new(old.config().clone());
+        self.tx_out.clear();
+        session.start_bundle(now, &mut self.tx_out);
+        **old = session;
+        Ok(())
+    }
+
     /// Backwards-compatible alias for [`Bridge::feed_serial_bytes`].
     pub fn feed_slip_bytes(&mut self, bytes: &[u8], now: Instant) {
         self.feed_serial_bytes(bytes, now);

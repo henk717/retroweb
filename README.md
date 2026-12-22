@@ -441,6 +441,34 @@ by default, unity / 0 dB); changing it does not affect the answerer or
 explicit conventional tiers. Actual carrier rates depend on the peer and the line, not the
 PPP traffic shaping profile.
 
+### Multilink PPP (MLPPP)
+
+For SIP phone numbers, **MLPPP links** is optional. Leave it empty (or
+set it to 1) for the existing transparent modem, including an operating
+system's own MLPPP negotiation over separately dialled calls. Set it to
+2–8 for RetroWeb to dial that many independent SIP/modem links and bond
+them into one upstream RFC 1990 PPP bundle. The local client still uses
+ordinary PPP; its dial-up connection must allow PAP. RetroWeb uses those
+temporary PPP credentials on each upstream link (PAP or CHAP-MD5), not
+the SIP provider credentials. The upstream ISP must support MLPPP; its
+actual modem line rates, link availability and the local serial baud
+determine aggregate speed. This setting is for PPP services, not BBS or
+game protocols. A peer that rejects MLPPP does not become an ordinary
+direct-network connection.
+
+Incoming PPP calls automatically enter MLPPP negotiation only when the
+caller requests the MRRU option. Ordinary PPP still behaves as before.
+The first member of an inbound bundle chooses a nonempty PAP username
+and password; subsequent members must match those credentials and the
+endpoint discriminator (if present), as well as the same service and
+egress policy. This is per-bundle credential matching, not an ISP account
+database: choose a unique, hard-to-guess password, since PAP is not
+encrypted on the modem link. Each bundle shares one IPCP/NAT session,
+and members can leave independently. The stored credential verifier and
+temporary application-owned credential buffers are erased on disconnect;
+no PPP credentials are written to settings or logs. Bundles are limited
+to eight active links, and follow the existing proxy/DoH policy.
+
 ### Answer incoming SIP calls on a serial port
 
 In Studio's **Phone Numbers**, add an internal number (for example

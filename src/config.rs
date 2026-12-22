@@ -474,6 +474,9 @@ pub struct SipTrunkSettings {
     pub password: String,
     /// The domain of the account; derived from the server when empty.
     pub realm: String,
+    /// Empty or one: transparent PPP. Two to eight: modem-managed MLPPP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multilink_count: Option<u8>,
 }
 
 impl SipTrunkSettings {

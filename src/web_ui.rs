@@ -669,6 +669,7 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
             <label>Account user<br><input id="phoneTrunkUser" type="text" maxlength="120" placeholder="account123" style="width:100%"></label>
             <label>Password<br><input id="phoneTrunkPass" type="text" maxlength="256" style="width:100%"></label>
             <label>Domain (empty = from server)<br><input id="phoneTrunkRealm" type="text" maxlength="256" style="width:100%"></label>
+            <label>MLPPP links (empty = client-managed)<br><input id="phoneMultilink" type="number" min="1" max="8" step="1" placeholder="Automatic / client" style="width:100%"></label>
             <label>Modem mode for this number<br><select id="phoneModemMode" style="width:100%">
               <option value="auto">Automatic - RetroWeb Native, then V.92 / V.90 / V.34 and below</option>
               <option value="v92_56k">Up to 56000 (V.92) - conventional fallback, no Native probe</option>
@@ -1789,7 +1790,7 @@ function updatePhoneType() {
 function clearPhoneForm() {
   editingPhone = null;
   document.getElementById('phoneFormTitle').textContent = 'Add a phone number';
-  for (const id of ['phoneNumber','phoneLabel','phoneTarget','phoneTrunkServer','phoneTrunkUser','phoneTrunkPass','phoneTrunkRealm']) document.getElementById(id).value = '';
+  for (const id of ['phoneNumber','phoneLabel','phoneTarget','phoneTrunkServer','phoneTrunkUser','phoneTrunkPass','phoneTrunkRealm','phoneMultilink']) document.getElementById(id).value = '';
   document.getElementById('phoneType').value = 'telnet';
   document.getElementById('phoneModemMode').value = 'auto';
   updatePhoneType();
@@ -1816,6 +1817,7 @@ function editPhone(i) {
   document.getElementById('phoneTrunkUser').value = t.username || '';
   document.getElementById('phoneTrunkPass').value = t.password || '';
   document.getElementById('phoneTrunkRealm').value = t.realm || '';
+  document.getElementById('phoneMultilink').value = t.multilink_count ?? '';
   const mode = document.getElementById('phoneModemMode');
   mode.value = PHONE_MODES[route.modem_mode] ? route.modem_mode : 'auto';
   updatePhoneType();
@@ -1831,6 +1833,9 @@ async function savePhoneRoute() {
   const type=document.getElementById('phoneType').value;
   const target=document.getElementById('phoneTarget').value.trim();
   const sip_trunk={server:document.getElementById('phoneTrunkServer').value.trim(),username:document.getElementById('phoneTrunkUser').value.trim(),password:document.getElementById('phoneTrunkPass').value,realm:document.getElementById('phoneTrunkRealm').value.trim()};
+  const links=document.getElementById('phoneMultilink').value;
+  if (type==='sip' && links!=='' && (!Number.isInteger(Number(links)) || Number(links)<1 || Number(links)>8)) return showToast('Choose 1–8 MLPPP links or leave empty');
+  if (type==='sip' && links!=='') sip_trunk.multilink_count=Number(links);
   if (!/^[0-9]{1,64}$/.test(number)) return showToast('Enter a phone number using digits only');
   if (['1','2','3','4','5','2025550144','12025550144'].includes(number)) return showToast('That number is reserved for a built-in service');
   if (!target) return showToast('Enter a destination');
@@ -2460,6 +2465,9 @@ pub async fn handle_web_ui_or_api(
                     return HttpResponse::error_json(400, "Bad Request", "Invalid, duplicate, or reserved phone number or destination");
                 }
                 let trunk = &route.sip_trunk;
+                if trunk.multilink_count.is_some_and(|n| !(1..=8).contains(&n)) {
+                    return HttpResponse::error_json(400, "Bad Request", "MLPPP link count must be 1–8 or empty");
+                }
                 if trunk.server.len() > 256 || trunk.username.len() > 120 || trunk.password.len() > 256 || trunk.realm.len() > 256 {
                     return HttpResponse::error_json(400, "Bad Request", "Invalid SIP account details");
                 }

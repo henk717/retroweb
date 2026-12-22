@@ -63,7 +63,14 @@ impl BytePipe {
     pub(crate) fn take_from_modem(&self, limit: usize) -> Vec<u8> {
         let Ok(mut queue) = self.from_modem.lock() else { return Vec::new(); };
         let count = queue.len().min(limit);
-        queue.drain(..count).collect()
+        let mut out=Vec::with_capacity(count);
+        for _ in 0..count {
+            let b=queue.front_mut().unwrap();
+            out.push(*b);
+            crate::modem_secret::wipe(std::slice::from_mut(b));
+            queue.pop_front();
+        }
+        out
     }
 
     pub(crate) fn push_from_modem(&self, bytes: &[u8]) {
@@ -86,7 +93,26 @@ impl BytePipe {
             Err(_) => return Vec::new(),
         };
         let count = limit.min(queue.len());
-        queue.drain(..count).collect()
+        let mut out=Vec::with_capacity(count);
+        for _ in 0..count {
+            let b=queue.front_mut().unwrap();
+            out.push(*b);
+            crate::modem_secret::wipe(std::slice::from_mut(b));
+            queue.pop_front();
+        }
+        out
+    }
+}
+
+impl Drop for BytePipe {
+    fn drop(&mut self) {
+        for q in [&mut self.to_modem, &mut self.from_modem] {
+            if let Ok(q)=q.get_mut() {
+                let (a,b)=q.as_mut_slices();
+                crate::modem_secret::wipe(a);
+                crate::modem_secret::wipe(b);
+            }
+        }
     }
 }
 
@@ -104,7 +130,7 @@ impl Read for DspPort {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let deadline = Instant::now() + Duration::from_millis(50);
         loop {
-            let taken = {
+            let mut taken = {
                 let mut queue = self
                     .pipe
                     .from_modem
@@ -113,12 +139,16 @@ impl Read for DspPort {
                 let count = buffer.len().min(queue.len());
                 let mut taken = Vec::with_capacity(count);
                 for _ in 0..count {
-                    taken.push(queue.pop_front().unwrap_or(0));
+                    let b=queue.front_mut().unwrap();
+                    taken.push(*b);
+                    crate::modem_secret::wipe(std::slice::from_mut(b));
+                    queue.pop_front();
                 }
                 taken
             };
             if !taken.is_empty() {
                 buffer[..taken.len()].copy_from_slice(&taken);
+                crate::modem_secret::wipe(&mut taken);
                 return Ok(taken.len());
             }
             if self.pipe.closed.load(Ordering::Acquire) {
@@ -704,17 +734,20 @@ impl SipCallHandler for SipModemHandler {
             if !rx_data.is_empty() {
                 pipe.push_from_modem(&rx_data);
             }
-            let outbound = pipe.take_to_modem(4096);
+            crate::modem_secret::wipe(&mut rx_data);
+            let mut outbound = pipe.take_to_modem(4096);
             if !outbound.is_empty() {
                 match dsp.queue_data(&outbound) {
                     Ok(accepted) => pipe.return_to_modem(&outbound[accepted..]),
                     Err(_) => {
                         tracing::debug!("the modem DSP stopped accepting data");
+                        crate::modem_secret::wipe(&mut outbound);
                         break;
                     }
                 }
             }
 
+            crate::modem_secret::wipe(&mut outbound);
             // The modem state and the SIP state stay separate: the call is
             // confirmed long before the modem is in data mode.
             if dsp.line_state() == ModemLineState::Connected
@@ -1009,6 +1042,18 @@ fn trunk_domain(trunk: &crate::config::SipTrunkSettings) -> String {
 /// `sip:` URI or a `user@host` address is dialled directly, using the
 /// trunk's or the line's credentials when configured so registered servers
 /// can recognize the caller.
+pub(crate) fn run_sip_route(
+    port: &mut dyn ModemPort, context: &SipDialContext, target: &str,
+    number: &str, trunk: Option<&crate::config::SipTrunkSettings>,
+    mode: &str, stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    match trunk.and_then(|t| t.multilink_count) {
+        None | Some(1) => run_sip_dial(port, context, target, number, trunk, mode, stop),
+        Some(count @ 2..=8) => crate::modem_multilink::dial(port, context, target, number, trunk, mode, count, stop),
+        _ => { write_cleared(port); anyhow::bail!("invalid multilink link count") }
+    }
+}
+
 pub(crate) fn run_sip_dial(
     port: &mut dyn ModemPort,
     context: &SipDialContext,
@@ -1331,7 +1376,10 @@ pub(crate) fn run_sip_dial(
         for _ in 0..4 {
             if pending_start < pending_end {
                 match dsp.queue_data(&input[pending_start..pending_end]) {
-                    Ok(accepted) => pending_start += accepted,
+                    Ok(accepted) => {
+                        crate::modem_secret::wipe(&mut input[pending_start..pending_start+accepted]);
+                        pending_start += accepted;
+                    },
                     Err(_) => {
                         tracing::debug!(number, "the modem DSP stopped accepting data");
                         hangup = true;
@@ -1567,6 +1615,7 @@ pub(crate) fn run_sip_dial(
             }
         }
 
+        crate::modem_secret::wipe(&mut rx_data);
         if dsp.line_state() == ModemLineState::Hangup {
             tracing::info!(number, "the dialled call cleared down");
             break;
@@ -1587,6 +1636,7 @@ pub(crate) fn run_sip_dial(
         }
     }
 
+    crate::modem_secret::wipe(&mut input);
     call.media.report_arrivals("outbound", "teardown");
             let (got, late, overflow, depth) = jitter.quality();
     tracing::info!(
@@ -1728,7 +1778,7 @@ fn serve_caller(
                 sound: settings.modem_dial_sound_enabled,
                 latency_ms: settings.modem_latency_ms,
             };
-            match run_sip_dial(
+            match run_sip_route(
                 port,
                 &context,
                 &route.command,
@@ -1784,10 +1834,10 @@ fn serve_caller(
             latency_ms: settings.modem_latency_ms,
         };
         let trunk = explicit.and_then(|route| {
-            route.sip_trunk.is_set().then_some(&route.sip_trunk)
+            Some(&route.sip_trunk)
         });
         let modem_mode = explicit.map(|route| route.modem_mode.as_str()).unwrap_or("");
-        match run_sip_dial(port, &context, target, number, trunk, modem_mode, stop) {
+        match run_sip_route(port, &context, target, number, trunk, modem_mode, stop) {
             Ok(()) => {}
             Err(err) => tracing::warn!(number = %number, %err, "the SIP dial failed"),
         }

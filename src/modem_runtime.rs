@@ -460,7 +460,7 @@ fn handle_modem_byte(
                 if route.route_type == "sip" {
                     // A phone-book entry that dials out over VoIP.
                     tracing::info!(dial = %number, target = %route.command, "dialling a SIP number");
-                    match crate::modem_sip::run_sip_dial(
+                    match crate::modem_sip::run_sip_route(
                         port,
                         sip_dial,
                         &route.command,
@@ -496,11 +496,11 @@ fn handle_modem_byte(
                 // a genuine dial-up call out over VoIP.
                 tracing::info!(dial = %number, target = %target, "dialling a SIP number");
                 let trunk = explicit
-                    .and_then(|route| route.sip_trunk.is_set().then_some(&route.sip_trunk));
+                    .and_then(|route| Some(&route.sip_trunk));
                 let modem_mode = explicit
                     .map(|route| route.modem_mode.as_str())
                     .unwrap_or("");
-                match crate::modem_sip::run_sip_dial(
+                match crate::modem_sip::run_sip_route(
                     port, sip_dial, target, &number, trunk, modem_mode, stop,
                 ) {
                     Ok(()) => {}
@@ -715,6 +715,7 @@ pub(crate) fn run_ppp_service_with_policy(
     let mut input = [0u8; 2048];
     let mut lcp_was_up = false;
     let mut ip_was_up = false;
+    let mut multilink_probe = crate::modem_multilink::Probe::new();
 
     tracing::info!(
         baud_rate,
@@ -815,6 +816,30 @@ pub(crate) fn run_ppp_service_with_policy(
         match port.read(&mut input) {
             Ok(0) => {}
             Ok(n) => {
+                if !ip_was_up {
+                    if let Some(frames) = multilink_probe.inspect(&input[..n]) {
+                        crate::modem_secret::wipe(&mut input[..n]);
+                        // Only an explicit peer MRRU option switches to MLPPP.
+                        // A bundle is scoped to the exact service/NAT policy.
+                        let scope = format!("{:?}|{:?}|{:?}|{:?}|{:?}",
+                            policy_source.map(|(dir, _, _)| dir), bridge.config(),
+                            profile, browservice_port, initial_policy);
+                        let valid = || {
+                            if let Some((dir, retro_only, state)) = policy_source {
+                                let retro_only = match state {
+                                    Some(state) => match state.settings.try_read() {
+                                        Ok(settings) => settings.retro_services_only,
+                                        Err(_) => return false,
+                                    },
+                                    None => retro_only,
+                                };
+                                serial_nat::egress::EgressPolicy::load(dir, retro_only) == initial_policy
+                            } else { true }
+                        };
+                        return crate::modem_multilink::serve_inbound(
+                            port, bridge, scope, frames, profile, valid, stop);
+                    }
+                }
                 rx_frames.push_bytes(
                     &input[..n],
                     Instant::now(),
