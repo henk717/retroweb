@@ -169,8 +169,7 @@ impl SpeakerSettings {
         use std::sync::atomic::Ordering::Acquire;
         match self.volume.load(Acquire) {
             UNSET => 1.0,
-            0 => 0.0,
-            1 => 0.25,
+            0 | 1 => 0.25,
             2 => 0.5,
             _ => 1.0,
         }
@@ -184,7 +183,7 @@ impl SpeakerSettings {
     }
 
     /// The local dialpad is silent in M3, even though ringback and training
-    /// remain audible. M0 and ATL0 also suppress it.
+    /// remain audible. M0 also suppresses it.
     pub fn dialpad_audible(&self) -> bool {
         self.audible(false) && self.mode.load(Ordering::Acquire) != 3 && self.gain() > 0.0
     }
@@ -205,12 +204,13 @@ fn hayes_speaker_modes_and_mute() {
         assert_eq!(speaker.audible(false), setup);
         assert_eq!(speaker.audible(true), connected);
     }
-    for (level, gain) in [(0, 0.0), (1, 0.25), (2, 0.5), (3, 1.0)] {
+    for (level, gain) in [(0, 0.25), (1, 0.25), (2, 0.5), (3, 1.0)] {
         speaker.latch(Some(level), Some(1));
         assert_eq!(speaker.gain(), gain);
-        assert_eq!(speaker.dialpad_audible(), level != 0);
+        assert!(speaker.dialpad_audible());
     }
     speaker.latch(Some(0), Some(0));
+    assert!(!speaker.dialpad_audible() && !speaker.audible(false) && !speaker.audible(true));
     speaker.latch(None, None);
     assert_eq!(speaker.gain(), 1.0);
     assert!(speaker.dialpad_audible() && !speaker.audible(true));
@@ -1658,7 +1658,7 @@ mod gain_tests {
         assert_eq!(samples_of(&half), samples_of(&full));
         assert!(peak(&half) * 2 - loud <= 2, "ATL2 should be half: {} vs {}", peak(&half), loud);
         assert!(peak(&quarter) * 4 - loud <= 4, "ATL1 should be a quarter: {} vs {}", peak(&quarter), loud);
-        assert_eq!(peak(&muted), 0, "ATL0 must be silent at the device");
+        assert_eq!(peak(&muted), 0, "explicit zero gain must be silent at the device");
         assert_eq!(samples_of(&muted), 0, "nothing is written while muted");
     }
 

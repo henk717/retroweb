@@ -469,13 +469,12 @@ impl HayesCommandEngine {
 
     /// Linear gain for the modem speaker, from the last `ATL` command.
     ///
-    /// `L0` mutes, `L1`-`L3` are the low/medium/high steps of a real Hayes
+    /// `L0` and `L1` are both low; `L2` and `L3` are medium and high on a Hayes
     /// speaker, and a host that never sent `ATL` gets full volume.
     pub fn speaker_gain(&self) -> f32 {
         match self.speaker_volume {
             None => 1.0,
-            Some(0) => 0.0,
-            Some(1) => 0.25,
+            Some(0 | 1) => 0.25,
             Some(2) => 0.5,
             _ => 1.0,
         }
@@ -631,7 +630,11 @@ mod tests {
         assert_eq!(run(&mut modem, "ATM3").bytes, b"\r\nOK\r\n");
         assert!(modem.speaker_audible(false) && !modem.speaker_audible(true));
         assert_eq!(run(&mut modem, "ATL0").bytes, b"\r\nOK\r\n");
-        assert_eq!(modem.speaker_gain(), 0.0, "L0 mutes the speaker");
+        assert_eq!(modem.speaker_gain(), 0.25, "L0 is low volume");
+        assert_eq!(run(&mut modem, "ATL1").bytes, b"\r\nOK\r\n");
+        assert_eq!(modem.speaker_gain(), 0.25, "L1 is also low volume");
+        assert_eq!(run(&mut modem, "ATM0L0").bytes, b"\r\nOK\r\n");
+        assert!(!modem.speaker_audible(false) && !modem.speaker_audible(true));
         // Out-of-range values are clamped rather than rejected: a dialer that
         // sends an unsupported number must not see ERROR in the middle of a call.
         assert_eq!(run(&mut modem, "ATL9").bytes, b"\r\nOK\r\n");
