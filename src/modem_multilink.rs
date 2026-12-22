@@ -1283,6 +1283,7 @@ pub(crate) fn serve_inbound(
     let _ = link.feed_frames(initial, &mut creds);
     let start = Instant::now();
     let mut checked = start;
+    let mut sip_pacing = false;
     let mut membership: Option<Membership> = None;
     let mut bridge = Some(bridge);
     let mut input = [0u8; 4096];
@@ -1370,7 +1371,16 @@ pub(crate) fn serve_inbound(
                     return Ok(());
                 }
                 b.pump(Some(m.id), frames, now);
-                let pacing = b.bridge.needs_serial_pacing();
+                let pacing = b.bridge.needs_serial_pacing() || b.bridge.sip_tcp_pacing_enabled();
+                if pacing && !sip_pacing {
+                    if let Some(bps) = port.enable_sip_ppp_pacing() {
+                        sip_pacing = true;
+                        let effective_bps = profile.map_or(bps, |p| p.down_bps.min(bps));
+                        let rto = b.bridge.enable_sip_tcp_pacing(effective_bps, now);
+                        tracing::info!(bps, effective_bps, tcp_retry_ms = rto.as_millis() as u64,
+                            "MLPPP adaptive SIP data pacing enabled");
+                    }
+                }
                 (
                     b.members.get_mut(&m.id).unwrap().queue.take_ready(now),
                     pacing,
@@ -1378,7 +1388,7 @@ pub(crate) fn serve_inbound(
             };
             // Preserve the upstream adaptive pacing for older serial clients
             // when the bundle's shared TCP proxy identifies that need.
-            if serial_pacing && out.len() > 512 {
+            if serial_pacing && !sip_pacing && out.len() > 512 {
                 for (i, chunk) in out.chunks(512).enumerate() {
                     if i != 0 {
                         std::thread::sleep(Duration::from_millis(2));

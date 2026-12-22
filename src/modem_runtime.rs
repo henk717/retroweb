@@ -30,6 +30,12 @@ pub(crate) trait ModemPort: Read + Write + Send {
     fn client_dsr(&mut self) -> Option<bool> { None }
     /// Peer DTE speed, only when the transport can report it reliably.
     fn client_baud(&mut self) -> Option<u32> { None }
+    /// SIP queues are asynchronous: pacing their writer's sleep is not
+    /// pacing the modem. Enable transport-level pacing, returning the
+    /// negotiated transmit bitrate. Physical serial ports keep their
+    /// existing chunk-and-sleep path.
+    fn enable_sip_ppp_pacing(&mut self) -> Option<u32> { None }
+
     /// Null-modem wiring carries local DTR to the peer DCD/DSR.
     fn set_carrier(&mut self, _active: bool) {}
     fn connect_reply(&mut self) -> String {
@@ -712,6 +718,7 @@ pub(crate) fn run_ppp_service_with_policy(
     let mut rx_frames = PppFrameShaper::new();
     let mut tx_frames = PppFrameShaper::new();
     let mut serial_pacing = false;
+    let mut sip_pacing = false;
     let mut input = [0u8; 2048];
     let mut lcp_was_up = false;
     let mut ip_was_up = false;
@@ -746,6 +753,13 @@ pub(crate) fn run_ppp_service_with_policy(
         if !serial_pacing && bridge.needs_serial_pacing() {
             serial_pacing = true;
             tracing::info!("PPP adaptive serial pacing enabled");
+            if let Some(bps) = port.enable_sip_ppp_pacing() {
+                sip_pacing = true;
+                let effective_bps = profile.map_or(bps, |p| p.down_bps.min(bps));
+                let rto = bridge.enable_sip_tcp_pacing(effective_bps, now);
+                tracing::info!(bps, effective_bps, tcp_retry_ms = rto.as_millis() as u64,
+                    "PPP adaptive SIP data pacing enabled");
+            }
         }
         let lcp_is_up = bridge.ppp().is_some_and(|ppp| ppp.is_lcp_up());
         if lcp_is_up {
@@ -780,7 +794,7 @@ pub(crate) fn run_ppp_service_with_policy(
         }
         let pending_to_client = tx_frames.take_ready(Instant::now());
         if !pending_to_client.is_empty() {
-            if serial_pacing && pending_to_client.len() > 512 {
+            if serial_pacing && !sip_pacing && pending_to_client.len() > 512 {
                 for (i, chunk) in pending_to_client.chunks(512).enumerate() {
                     if i != 0 {
                         std::thread::sleep(Duration::from_millis(2));

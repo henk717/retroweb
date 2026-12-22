@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -43,9 +43,57 @@ pub struct BytePipe {
     to_modem: Mutex<VecDeque<u8>>,
     from_modem: Mutex<VecDeque<u8>>,
     pub(crate) closed: AtomicBool,
+    adaptive_ppp_pacing: AtomicBool,
+    tx_bps: AtomicU32,
 }
 
+/// Admission to the DSP's large transmit ring, not an RTP/audio clock.
+/// Activated only after the shared PPP TCP detector requests pacing.
+/// Account for elapsed time and fractional bytes; never spend an unbounded
+/// burst after a scheduler stall or an idle period.
+#[derive(Default)]
+struct SipDataPacer {
+    last: Option<Instant>,
+    credit: u128,
+}
+impl SipDataPacer {
+    const BYTE_CREDIT: u128 = 8_000_000_000;
+    fn allowance(&mut self, now: Instant, enabled: bool, bps: u32) -> usize {
+        if !enabled {
+            self.last = None;
+            self.credit = 0;
+            return 4096;
+        }
+        let rate = u128::from(bps.max(1));
+        let elapsed = self.last.replace(now)
+            .map_or(Duration::from_millis(20), |last| now.saturating_duration_since(last));
+        // At most two nominal ticks, and never more than 512 octets.
+        let cap = (rate * 40_000_000).max(Self::BYTE_CREDIT)
+            .min(512 * Self::BYTE_CREDIT);
+        self.credit = self.credit.saturating_add(rate.saturating_mul(elapsed.as_nanos())).min(cap);
+        (self.credit / Self::BYTE_CREDIT) as usize
+    }
+    fn consumed(&mut self, bytes: usize) {
+        self.credit = self.credit.saturating_sub(bytes as u128 * Self::BYTE_CREDIT);
+    }
+}
 impl BytePipe {
+    fn negotiated_tx_bps(&self) -> u32 {
+        // STATUS is optional. Do not query the DSP from the PPP worker.
+        match self.tx_bps.load(Ordering::Acquire) {
+            0 => 33_600,
+            bps => bps,
+        }
+    }
+
+    fn take_for_dsp(&self, pacer: &mut SipDataPacer, now: Instant) -> Vec<u8> {
+        let enabled = self.adaptive_ppp_pacing.load(Ordering::Acquire);
+        let limit = pacer.allowance(now, enabled, self.negotiated_tx_bps());
+        let bytes = self.take_to_modem(limit);
+        pacer.consumed(bytes.len());
+        bytes
+    }
+
     pub(crate) fn push_to_modem(&self, bytes: &[u8]) {
         if let Ok(mut queue) = self.to_modem.lock() {
             queue.extend(bytes.iter().copied());
@@ -183,6 +231,11 @@ impl ModemPort for DspPort {
     }
 
     fn disconnected(&self) -> bool { self.pipe.closed.load(Ordering::Acquire) }
+
+    fn enable_sip_ppp_pacing(&mut self) -> Option<u32> {
+        self.pipe.adaptive_ppp_pacing.store(true, Ordering::Release);
+        Some(self.pipe.negotiated_tx_bps())
+    }
 
     fn client_baud(&mut self) -> Option<u32> {
         // The far end's modem speed is not visible over SIP.
@@ -582,6 +635,7 @@ impl SipCallHandler for SipModemHandler {
         const NO_MEDIA_TIMEOUT: Duration = Duration::from_secs(60);
         let answered = Instant::now();
         let mut next_tick = answered;
+        let mut data_pacer = SipDataPacer::default();
         let latency_ms = self
             .state
             .settings
@@ -735,7 +789,7 @@ impl SipCallHandler for SipModemHandler {
                 pipe.push_from_modem(&rx_data);
             }
             crate::modem_secret::wipe(&mut rx_data);
-            let mut outbound = pipe.take_to_modem(4096);
+            let mut outbound = pipe.take_for_dsp(&mut data_pacer, Instant::now());
             if !outbound.is_empty() {
                 match dsp.queue_data(&outbound) {
                     Ok(accepted) => pipe.return_to_modem(&outbound[accepted..]),
@@ -756,7 +810,11 @@ impl SipCallHandler for SipModemHandler {
                 call.media.report_arrivals("inbound", "carrier");
             let (got, late, overflow, depth) = jitter.quality();
                 match dsp.status() {
-                    Ok(status) => tracing::info!(
+                    Ok(status) => {
+                        if status.tx_bps > 0 {
+                            pipe.tx_bps.store(status.tx_bps as u32, Ordering::Release);
+                        }
+                        tracing::info!(
                         call_id = %call.call_id,
                         rx_bps = status.rx_bps,
                         tx_bps = status.tx_bps,
@@ -771,7 +829,8 @@ impl SipCallHandler for SipModemHandler {
                         rtp_starved_ticks = starved,
                         prefetch_pkts = prefetch,
                         "the modem reached data mode"
-                    ),
+                        );
+                    }
                     Err(err) => {
                         tracing::info!(call_id = %call.call_id, %err, "the modem reached data mode")
                     }
@@ -2289,6 +2348,50 @@ mod tests {
             apply_outbound_pcm_gain(&mut cfg, &settings);
             assert_eq!(cfg.rx_gain_permille, expected);
         }
+    }
+
+    #[test]
+    fn adaptive_sip_pacer_preserves_byte_order_and_limits_dsp_admission() {
+        let pipe = Arc::new(BytePipe::default());
+        let data: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        pipe.push_to_modem(&data);
+        let now = Instant::now();
+        let mut pacer = SipDataPacer::default();
+        // Non-PPP/healthy SIP calls still accept the original batch size.
+        assert_eq!(pipe.take_for_dsp(&mut pacer, now), data);
+        pipe.push_to_modem(&data);
+        pipe.tx_bps.store(56_000, Ordering::Release);
+        let mut port = DspPort { pipe: pipe.clone(), connected: Arc::new(AtomicBool::new(true)) };
+        assert_eq!(port.enable_sip_ppp_pacing(), Some(56_000));
+        let mut received = pipe.take_for_dsp(&mut pacer, now);
+        assert_eq!(received.len(), 140);
+        // A second pass on the same tick cannot coalesce another chunk.
+        assert!(pipe.take_for_dsp(&mut pacer, now).is_empty());
+        let second = pipe.take_for_dsp(&mut pacer, now + Duration::from_millis(20));
+        assert_eq!(second.len(), 140);
+        received.extend(second);
+        // A stalled worker cannot dump the accumulated credit in one go.
+        let stalled = pipe.take_for_dsp(&mut pacer, now + Duration::from_secs(10));
+        assert!(stalled.len() <= 280);
+        received.extend(stalled);
+        for tick in 1..50 {
+            received.extend(pipe.take_for_dsp(&mut pacer, now + Duration::from_secs(10) + Duration::from_millis(tick * 20)));
+        }
+        assert_eq!(received, data);
+    }
+
+    #[test]
+    fn adaptive_sip_pacer_accumulates_fractional_bytes_at_low_rates() {
+        let mut pacer = SipDataPacer::default();
+        let now = Instant::now();
+        let mut sent = 0;
+        for tick in 0..50 {
+            let n = pacer.allowance(now + Duration::from_millis(tick * 20), true, 300);
+            assert!(n <= 1);
+            sent += n;
+            pacer.consumed(n);
+        }
+        assert_eq!(sent, 37);
     }
 
     #[test]

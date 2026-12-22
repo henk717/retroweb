@@ -184,6 +184,15 @@ impl Bridge {
         self.tcp.our_mss()
     }
 
+    /// Called only for a SIP PPP link after the adaptive pacing trigger.
+    pub fn enable_sip_tcp_pacing(&mut self, bps: u32, now: Instant) -> std::time::Duration {
+        self.tcp.enable_sip_pacing(bps, now)
+    }
+
+    pub fn sip_tcp_pacing_enabled(&self) -> bool {
+        self.tcp.sip_pacing_enabled()
+    }
+
     pub fn needs_serial_pacing(&self) -> bool {
         self.tcp.needs_serial_pacing()
     }

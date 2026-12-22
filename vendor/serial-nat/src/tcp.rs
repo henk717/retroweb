@@ -317,6 +317,9 @@ struct TcpConn {
     host_write_shutdown: bool,
     last_adv_wnd: u16,
 
+    // Per-session adaptive policy; ordinary serial clients keep defaults.
+    max_in_flight_segs: usize,
+    initial_rto: Duration,
     // Timers and retransmission state.
     rto: Duration,
     retries: u32,
@@ -454,7 +457,7 @@ impl TcpConn {
     }
 
     /// Transmits newly queued data or `FIN` to the guest respecting `peer_wnd` and `eff_mss`.
-    fn transmit_pending<F>(&mut self, now: Instant, emit_ip: &mut F)
+    fn transmit_pending<F>(&mut self, now: Instant, link_budget: usize, emit_ip: &mut F)
     where
         F: FnMut(Ipv4Addr, Ipv4Addr, u8, &[u8]),
     {
@@ -462,7 +465,8 @@ impl TcpConn {
             return;
         }
 
-        let max_in_flight = self.eff_mss * MAX_IN_FLIGHT_SEGS;
+        let max_in_flight = self.eff_mss * self.max_in_flight_segs;
+        let start_seq = self.snd_nxt;
 
         loop {
             if self.fin_sent {
@@ -497,7 +501,8 @@ impl TcpConn {
                 0
             };
             let pipe_avail = max_in_flight.saturating_sub(in_flight);
-            let can_send = unsent_len.min(wnd_avail).min(pipe_avail);
+            let remaining = link_budget.saturating_sub(self.snd_nxt.wrapping_sub(start_seq) as usize);
+            let can_send = unsent_len.min(wnd_avail).min(pipe_avail).min(remaining);
 
             if can_send == 0 {
                 // Zero-window persist timer when peer_wnd == 0 and nothing in flight.
@@ -607,6 +612,11 @@ pub struct TcpProxy {
     transparent_mail_proxy: Option<MailProxyPorts>,
     direct_network: bool,
     our_mss: u16,
+    initial_rto: Duration,
+    max_in_flight_segs: usize,
+    /// None preserves ordinary serial/SLIP behaviour.
+    paced_link_budget: Option<usize>,
+    paced_cursor: usize,
     verbose: bool,
     forwards: Vec<BoundForward>,
     conns: HashMap<ConnKey, TcpConn>,
@@ -771,6 +781,10 @@ impl TcpProxy {
             transparent_mail_proxy,
             direct_network,
             our_mss,
+            initial_rto: INITIAL_RTO,
+            max_in_flight_segs: MAX_IN_FLIGHT_SEGS,
+            paced_link_budget: None,
+            paced_cursor: 0,
             verbose,
             forwards: bound,
             conns: HashMap::new(),
@@ -781,6 +795,43 @@ impl TcpProxy {
 
     pub fn our_mss(&self) -> u16 {
         self.our_mss
+    }
+
+    pub(crate) fn sip_pacing_enabled(&self) -> bool {
+        self.paced_link_budget.is_some()
+    }
+
+    /// The TCP timer starts when a packet is emitted into PPP, not when
+    /// it physically clears the modem. After the adaptive detector fires,
+    /// avoid filling that slow queue with premature duplicate segments.
+    pub(crate) fn enable_sip_pacing(&mut self, bps: u32, now: Instant) -> Duration {
+        const PACED_SEGMENTS: usize = 2;
+        let rate = u64::from(bps.max(1));
+        let mss = usize::from(self.our_mss);
+        // All browser TCP streams share one bearer. Roughly one second of
+        // payload in flight, at least two MSS and at most eight, prevents
+        // parallel image requests from filling the DSP ring.
+        let budget = (rate as usize / 8).clamp(2 * mss, 8 * mss);
+        let budget = self.paced_link_budget.map_or(budget, |old| old.min(budget));
+        self.paced_link_budget = Some(budget);
+        // Account for the whole queued TCP flight, framing overhead, and
+        // RTT/jitter. Lower bound covers a modem's V.42 processing delay.
+        let bits = (budget as u64 + 8 * 40) * 10;
+        let millis = 1000 + (bits * 1000).div_ceil(rate);
+        let floor = Duration::from_millis(millis.clamp(3000, 120_000));
+        self.initial_rto = self.initial_rto.max(floor);
+        self.max_in_flight_segs = PACED_SEGMENTS;
+        for conn in self.conns.values_mut() {
+            conn.max_in_flight_segs = PACED_SEGMENTS;
+            if conn.initial_rto < self.initial_rto {
+                conn.initial_rto = self.initial_rto;
+                conn.rto = conn.rto.max(conn.initial_rto);
+                if let Some(deadline) = conn.rtx_deadline.as_mut() {
+                    *deadline = (*deadline).max(now + conn.initial_rto);
+                }
+            }
+        }
+        self.initial_rto
     }
 
     pub(crate) fn needs_serial_pacing(&self) -> bool {
@@ -961,7 +1012,7 @@ impl TcpProxy {
                                 let peer_mss = seg.mss.unwrap_or(DEFAULT_PEER_MSS);
                                 conn.eff_mss = usize::from(our_mss.min(peer_mss).max(MIN_MSS));
                                 conn.state = TcpState::Established;
-                                conn.rto = INITIAL_RTO;
+                                conn.rto = conn.initial_rto;
                                 conn.retries = 0;
                                 conn.rtx_deadline = None;
                                 conn.send_ack(emit_ip);
@@ -981,7 +1032,9 @@ impl TcpProxy {
                                     conn.send_rst(emit_ip);
                                     remove = true;
                                 } else {
-                                    conn.transmit_pending(now, emit_ip);
+                                    if conn.max_in_flight_segs == MAX_IN_FLIGHT_SEGS {
+                                        conn.transmit_pending(now, usize::MAX, emit_ip);
+                                    }
                                 }
                             } else {
                                 // Unexpected ACK in SynSent -> RST per RFC 793.
@@ -1009,7 +1062,7 @@ impl TcpProxy {
                             conn.snd_una = seg.ack;
                             conn.peer_wnd = seg.window;
                             conn.state = TcpState::Established;
-                            conn.rto = INITIAL_RTO;
+                            conn.rto = conn.initial_rto;
                             conn.retries = 0;
                             conn.rtx_deadline = None;
                             if self.verbose {
@@ -1194,7 +1247,9 @@ impl TcpProxy {
             guest_fin_rcvd: false,
             host_write_shutdown: false,
             last_adv_wnd: OUR_RCV_BUF_CAP as u16,
-            rto: INITIAL_RTO,
+            max_in_flight_segs: self.max_in_flight_segs,
+            initial_rto: self.initial_rto,
+            rto: self.initial_rto,
             retries: 0,
             rtx_deadline: None,
             persist_deadline: None,
@@ -1206,7 +1261,7 @@ impl TcpProxy {
         if connected_now {
             let syn_ack = conn.build_seg(FLAG_SYN | FLAG_ACK, iss, Some(self.our_mss), &[]);
             conn.snd_nxt = iss.wrapping_add(1);
-            conn.rtx_deadline = Some(now + INITIAL_RTO);
+            conn.rtx_deadline = Some(now + conn.initial_rto);
             emit_ip(key.remote_ip, key.guest_ip, PROTO_TCP, &syn_ack);
         }
 
@@ -1280,7 +1335,7 @@ impl TcpProxy {
                 if self.conns.contains_key(&key) {continue}
                 let Ok((stream,_))=connect_nonblocking(listener) else {continue};
                 let iss=self.next_isn();
-                let mut conn=TcpConn {key,state:TcpState::SynSent,stream:Some(stream),socks:None,snd_una:iss,snd_nxt:iss.wrapping_add(1),rcv_nxt:0,peer_wnd:0,eff_mss:usize::from(self.our_mss),snd_buf:VecDeque::new(),to_host:VecDeque::new(),host_eof:false,fin_sent:false,fin_acked:false,guest_fin_rcvd:false,host_write_shutdown:false,last_adv_wnd:OUR_RCV_BUF_CAP as u16,rto:INITIAL_RTO,retries:0,rtx_deadline:Some(now+INITIAL_RTO),persist_deadline:None,dup_acks:0,created_at:now,last_active:now};
+                let mut conn=TcpConn {key,state:TcpState::SynSent,stream:Some(stream),socks:None,snd_una:iss,snd_nxt:iss.wrapping_add(1),rcv_nxt:0,peer_wnd:0,eff_mss:usize::from(self.our_mss),snd_buf:VecDeque::new(),to_host:VecDeque::new(),host_eof:false,fin_sent:false,fin_acked:false,guest_fin_rcvd:false,host_write_shutdown:false,last_adv_wnd:OUR_RCV_BUF_CAP as u16,max_in_flight_segs:self.max_in_flight_segs,initial_rto:self.initial_rto,rto:self.initial_rto,retries:0,rtx_deadline:Some(now+self.initial_rto),persist_deadline:None,dup_acks:0,created_at:now,last_active:now};
                 let syn=conn.build_seg(FLAG_SYN,iss,Some(self.our_mss),&[]);
                 emit_ip(key.remote_ip,key.guest_ip,PROTO_TCP,&syn);
                 self.conns.insert(key,conn);
@@ -1340,9 +1395,11 @@ impl TcpProxy {
                 guest_fin_rcvd: false,
                 host_write_shutdown: false,
                 last_adv_wnd: OUR_RCV_BUF_CAP as u16,
-                rto: INITIAL_RTO,
+                max_in_flight_segs: self.max_in_flight_segs,
+                initial_rto: self.initial_rto,
+                rto: self.initial_rto,
                 retries: 0,
-                rtx_deadline: Some(now + INITIAL_RTO),
+                rtx_deadline: Some(now + self.initial_rto),
                 persist_deadline: None,
                 dup_acks: 0,
                 created_at: now,
@@ -1364,7 +1421,22 @@ impl TcpProxy {
         let verbose = self.verbose;
         let mut dead = Vec::new();
 
-        for (&key, conn) in &mut self.conns {
+        let mut keys: Vec<_> = self.conns.keys().copied().collect();
+        let mut link_budget = usize::MAX;
+        if let Some(cap) = self.paced_link_budget {
+            let in_flight = self.conns.values().fold(0usize, |total, c|
+                total.saturating_add(c.snd_nxt.wrapping_sub(c.snd_una) as usize));
+            link_budget = cap.saturating_sub(in_flight);
+            // Rotate the first flow so an active download cannot always
+            // claim newly freed space ahead of small page requests.
+            if !keys.is_empty() {
+                let start = self.paced_cursor % keys.len();
+                keys.rotate_left(start);
+                self.paced_cursor = self.paced_cursor.wrapping_add(1);
+            }
+        }
+        for key in keys {
+            let conn = self.conns.get_mut(&key).expect("key from this TCP table");
             match conn.state {
                 TcpState::HostConnecting => {
                     if now.duration_since(conn.created_at) >= CONNECT_TIMEOUT {
@@ -1416,7 +1488,7 @@ impl TcpProxy {
                                 let syn_ack =
                                     conn.build_seg(FLAG_SYN | FLAG_ACK, iss, Some(our_mss), &[]);
                                 conn.snd_nxt = iss.wrapping_add(1);
-                                conn.rtx_deadline = Some(now + INITIAL_RTO);
+                                conn.rtx_deadline = Some(now + conn.initial_rto);
                                 conn.last_active = now;
                                 emit_ip(key.remote_ip, key.guest_ip, PROTO_TCP, &syn_ack);
                             }
@@ -1475,7 +1547,11 @@ impl TcpProxy {
                 dead.push(key);
                 continue;
             }
-            conn.transmit_pending(now, &mut emit_ip);
+            let before = conn.snd_nxt;
+            conn.transmit_pending(now, link_budget, &mut emit_ip);
+            if self.paced_link_budget.is_some() {
+                link_budget = link_budget.saturating_sub(conn.snd_nxt.wrapping_sub(before) as usize);
+            }
 
             // Check retransmit timeout.
             if let Some(deadline) = conn.rtx_deadline {
@@ -1492,7 +1568,7 @@ impl TcpProxy {
                         continue;
                     }
                     conn.retries += 1;
-                    conn.rto = (conn.rto * 2).min(MAX_RTO);
+                    conn.rto = (conn.rto * 2).min(MAX_RTO.max(conn.initial_rto));
                     conn.rtx_deadline = Some(now + conn.rto);
                     conn.retransmit_earliest(our_mss, &mut emit_ip);
                 }
@@ -1565,7 +1641,7 @@ where
                 }
             }
 
-            conn.rto = INITIAL_RTO;
+            conn.rto = conn.initial_rto;
             conn.retries = 0;
             conn.dup_acks = 0;
             conn.rtx_deadline = if conn.snd_una != conn.snd_nxt {
@@ -1649,7 +1725,9 @@ where
         conn.send_rst(emit_ip);
         return false;
     }
-    conn.transmit_pending(now, emit_ip);
+    if conn.max_in_flight_segs == MAX_IN_FLIGHT_SEGS {
+        conn.transmit_pending(now, usize::MAX, emit_ip);
+    }
 
     true
 }
@@ -1747,6 +1825,112 @@ pub(crate) fn check_nonblocking_connect(stream: &TcpStream) -> ConnectStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pacing_test_proxy() -> TcpProxy {
+        TcpProxy::new(
+            Ipv4Addr::new(10,3,3,7), Ipv4Addr::new(10,3,3,1),
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST,0),
+            1500,None,false,None,false,&[],false,
+        ).unwrap()
+    }
+
+    fn pacing_test_conn(proxy: &TcpProxy, port: u16, now: Instant) -> TcpConn {
+        TcpConn {
+            key: ConnKey { guest_ip: proxy.guest_ip, guest_port:port,
+                remote_ip: proxy.gateway_ip, remote_port:80 },
+            state: TcpState::Established, stream:None,socks:None,
+            snd_una:100,snd_nxt:100,rcv_nxt:200,peer_wnd:65535,
+            eff_mss:usize::from(proxy.our_mss),snd_buf:VecDeque::from(vec![0x41;10000]),
+            to_host:VecDeque::new(),host_eof:false,fin_sent:false,fin_acked:false,
+            guest_fin_rcvd:false,host_write_shutdown:false,last_adv_wnd:OUR_RCV_BUF_CAP as u16,
+            max_in_flight_segs:proxy.max_in_flight_segs,initial_rto:proxy.initial_rto,rto:proxy.initial_rto,
+            retries:0,rtx_deadline:None,persist_deadline:None,dup_acks:0,
+            created_at:now,last_active:now,
+        }
+    }
+
+    #[test]
+    fn sip_pacing_limits_combined_flight_without_changing_normal_tcp() {
+        let now=Instant::now();
+        let mut normal=pacing_test_proxy();
+        for port in 1000..1004 {
+            let conn=pacing_test_conn(&normal,port,now);
+            normal.conns.insert(conn.key,conn);
+        }
+        let mut unpaced=0;
+        normal.poll(now,|s,d,_,seg|unpaced+=TcpSegment::parse(s,d,seg).unwrap().payload.len());
+        assert_eq!(unpaced,4*MAX_IN_FLIGHT_SEGS*usize::from(normal.our_mss));
+        assert_eq!(normal.initial_rto,INITIAL_RTO);
+
+        let mut paced=pacing_test_proxy();
+        let floor=paced.enable_sip_pacing(56_000,now);
+        assert!(floor>=Duration::from_secs(3));
+        for port in 1000..1004 {
+            let conn=pacing_test_conn(&paced,port,now);
+            paced.conns.insert(conn.key,conn);
+        }
+        let mut sent=0;
+        paced.poll(now,|s,d,_,seg|sent+=TcpSegment::parse(s,d,seg).unwrap().payload.len());
+        assert_eq!(sent,paced.paced_link_budget.unwrap());
+        assert!(sent<unpaced);
+        assert!(paced.conns.values().all(|c|c.snd_nxt-c.snd_una<=2*u32::from(paced.our_mss)));
+        // A second poll without acknowledgements cannot queue another burst.
+        let mut extra=0;
+        paced.poll(now+Duration::from_millis(100),|s,d,_,seg|extra+=TcpSegment::parse(s,d,seg).unwrap().payload.len());
+        assert_eq!(extra,0);
+
+        // Acknowledgements release globally shared capacity rather than
+        // allowing the ACK path to bypass the pacing scheduler.
+        let key=*paced.conns.iter().find(|(_,c)|c.snd_nxt>c.snd_una).unwrap().0;
+        let conn=paced.conns.get_mut(&key).unwrap();
+        let ack=TcpSegment{src_port:key.guest_port,dst_port:key.remote_port,
+            seq:conn.rcv_nxt,ack:conn.snd_nxt,flags:FLAG_ACK,window:65535,mss:None,payload:&[]};
+        let mut immediate=0;
+        assert!(process_established_segment(conn,ack,paced.our_mss,now+Duration::from_millis(200),
+            &mut |s,d,_,seg|immediate+=TcpSegment::parse(s,d,seg).unwrap().payload.len()));
+        assert_eq!(immediate,0);
+        let mut resumed=0;
+        paced.poll(now+Duration::from_millis(200),|s,d,_,seg|resumed+=TcpSegment::parse(s,d,seg).unwrap().payload.len());
+        assert!(resumed>0);
+        assert!(paced.conns.values().map(|c|(c.snd_nxt-c.snd_una) as usize).sum::<usize>()<=paced.paced_link_budget.unwrap());
+    }
+
+    #[test]
+    fn sip_pacing_extends_existing_and_future_tcp_retry_timers() {
+        let now=Instant::now();
+        let mut proxy=pacing_test_proxy();
+        let mut conn=pacing_test_conn(&proxy,1000,now);
+        conn.snd_nxt=conn.snd_una+1000;
+        conn.retries=2;
+        conn.rto=Duration::from_secs(4);
+        conn.rtx_deadline=Some(now+Duration::from_millis(100));
+        let key=conn.key;
+        proxy.conns.insert(key,conn);
+        let floor=proxy.enable_sip_pacing(9600,now);
+        assert!(floor>INITIAL_RTO);
+        let conn=proxy.conns.get_mut(&key).unwrap();
+        assert_eq!(conn.initial_rto,floor);
+        assert!(conn.rtx_deadline.unwrap()>=now+floor);
+        let ack_time=now+Duration::from_millis(50);
+        let ack=TcpSegment{src_port:key.guest_port,dst_port:key.remote_port,
+            seq:conn.rcv_nxt,ack:conn.snd_una+100,flags:FLAG_ACK,window:65535,mss:None,payload:&[]};
+        assert!(process_established_segment(conn,ack,proxy.our_mss,ack_time,&mut |_,_,_,_|{}));
+        assert_eq!(conn.retries,0);
+        assert_eq!(conn.rto,floor);
+        assert_eq!(conn.rtx_deadline,Some(ack_time+floor));
+        let future=pacing_test_conn(&proxy,1001,now);
+        assert_eq!(future.initial_rto,floor);
+        assert_eq!(future.max_in_flight_segs,2);
+        // No retransmission before the new deadline.
+        let mut retransmits=0;
+        proxy.poll(ack_time+INITIAL_RTO,|_,_,_,_|retransmits+=1);
+        assert_eq!(proxy.conns[&key].retries,0);
+        assert_eq!(proxy.conns[&key].rto,floor);
+        // Actual loss still retransmits after the bounded timer.
+        proxy.poll(ack_time+floor,|_,_,_,_|retransmits+=1);
+        assert_eq!(proxy.conns[&key].retries,1);
+        assert!(retransmits>0);
+    }
 
     #[test]
     fn restricted_tcp_retries_rejected_proxy_before_guest_syn_ack() {
