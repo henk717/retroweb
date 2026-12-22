@@ -1048,6 +1048,7 @@ struct Bundle {
     decoder: PppDecoder,
     closed: bool,
     profile: Option<LinkProfile>,
+    downstream_overflow: bool,
 }
 impl Drop for Bundle {
     fn drop(&mut self) {
@@ -1150,6 +1151,7 @@ fn join_bundle(
         decoder,
         closed: false,
         profile,
+        downstream_overflow: false,
     }));
     wipe(&mut salt);
     wipe(&mut verifier);
@@ -1187,6 +1189,34 @@ impl Drop for Membership {
     }
 }
 impl Bundle {
+    fn sip_pacing_reason(&self) -> Option<&'static str> {
+        if self.bridge.sip_tcp_pacing_enabled() {
+            Some("bundle already paced")
+        } else if self.bridge.needs_serial_pacing() {
+            Some("serial TCP stall")
+        } else if self.bridge.needs_multilink_sip_pacing() {
+            Some("multilink TCP stall")
+        } else if self.downstream_overflow {
+            Some("multilink downstream queue overflow")
+        } else {
+            None
+        }
+    }
+
+    fn enable_member_sip_pacing(&mut self, port: &mut dyn ModemPort, now: Instant) -> bool {
+        let Some(reason) = self.sip_pacing_reason() else {
+            return false;
+        };
+        let Some(bps) = port.enable_sip_ppp_pacing() else {
+            return false; // physical serial retains the existing gate
+        };
+        let effective_bps = self.profile.map_or(bps, |p| p.down_bps.min(bps));
+        let rto = self.bridge.enable_sip_tcp_pacing(effective_bps, now);
+        tracing::info!(reason, bps, effective_bps, tcp_retry_ms = rto.as_millis() as u64,
+            "MLPPP adaptive SIP data pacing enabled");
+        true
+    }
+
     fn pump(&mut self, member: Option<u64>, frames: Vec<PppFrame>, now: Instant) {
         let mut packets = Vec::new();
         for f in frames {
@@ -1239,7 +1269,7 @@ impl Bundle {
                 });
                 // Even unshaped links get a finite queue to avoid memory
                 // growth when the physical member stops draining it.
-                let _ = m.queue.push(
+                if !m.queue.push(
                     wire(&f),
                     now,
                     down.or(Some(LinkProfile {
@@ -1251,7 +1281,11 @@ impl Bundle {
                         retry_ms: 0,
                     })),
                     true,
-                );
+                ) {
+                    // A dropped fragment can make the entire IP packet
+                    // unusable even before the TCP retry detector fires.
+                    self.downstream_overflow = true;
+                }
                 self.seq += 1;
                 offset += n;
             }
@@ -1371,16 +1405,10 @@ pub(crate) fn serve_inbound(
                     return Ok(());
                 }
                 b.pump(Some(m.id), frames, now);
-                let pacing = b.bridge.needs_serial_pacing() || b.bridge.sip_tcp_pacing_enabled();
-                if pacing && !sip_pacing {
-                    if let Some(bps) = port.enable_sip_ppp_pacing() {
-                        sip_pacing = true;
-                        let effective_bps = profile.map_or(bps, |p| p.down_bps.min(bps));
-                        let rto = b.bridge.enable_sip_tcp_pacing(effective_bps, now);
-                        tracing::info!(bps, effective_bps, tcp_retry_ms = rto.as_millis() as u64,
-                            "MLPPP adaptive SIP data pacing enabled");
-                    }
+                if !sip_pacing {
+                    sip_pacing = b.enable_member_sip_pacing(port, now);
                 }
+                let pacing = b.bridge.needs_serial_pacing() || b.bridge.sip_tcp_pacing_enabled();
                 (
                     b.members.get_mut(&m.id).unwrap().queue.take_ready(now),
                     pacing,
@@ -1465,6 +1493,67 @@ mod integration_tests {
         assert!(probe.inspect(&mp[..n]).is_none());
         assert!(probe.inspect(&mp[n..]).is_some());
     }
+    #[test]
+    fn multilink_sip_pacing_is_conditional_and_reaches_every_member() {
+        struct TestSipPort(bool);
+        impl Read for TestSipPort {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { Ok(0) }
+        }
+        impl Write for TestSipPort {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> { Ok(bytes.len()) }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        impl ModemPort for TestSipPort {
+            fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>> {
+                Ok(Box::new(Self(self.0)))
+            }
+            fn enable_sip_ppp_pacing(&mut self) -> Option<u32> {
+                self.0 = true;
+                Some(56_000)
+            }
+        }
+
+        let now = Instant::now();
+        let key = BundleKey {
+            scope: "regression-adaptive-multilink".into(),
+            user: b"bond-user".to_vec(),
+            endpoint: Some(vec![4, 8, 1]),
+        };
+        let peer = Peer { mrru: Some(MRRU), ..Default::default() };
+        let creds = credentials(b"test-password");
+        let (bundle, id1) = join_bundle(key.clone(), &creds, &peer, test_bridge(), None, now).unwrap();
+        let (_, id2) = join_bundle(key, &creds, &peer, test_bridge(), None, now).unwrap();
+        let _first = Membership { bundle: bundle.clone(), id: id1 };
+        let _second = Membership { bundle: bundle.clone(), id: id2 };
+        let mut b = bundle.lock().unwrap();
+        let mut first = TestSipPort(false);
+        let mut second = TestSipPort(false);
+        assert!(!b.enable_member_sip_pacing(&mut first, now));
+        assert!(!first.0 && !b.bridge.sip_tcp_pacing_enabled());
+
+        // Saturate one member's real downstream queue, then let the
+        // bundle enqueue its initial network negotiation packet.
+        let profile = LinkProfile {
+            up_bps: 56_000, down_bps: 56_000, one_way_ms: 0,
+            jitter_ms: 0, retry_per_10000: 0, retry_ms: 0,
+        };
+        for _ in 0..16 {
+            assert!(b.members.get_mut(&id1).unwrap().queue.push(
+                vec![0; 1024], now, Some(profile), true));
+        }
+        b.pump(None, Vec::new(), now);
+        assert!(b.downstream_overflow);
+        assert_eq!(b.sip_pacing_reason(), Some("multilink downstream queue overflow"));
+        let mut physical = WirePort(Arc::new(Pipe::default()));
+        assert!(!b.enable_member_sip_pacing(&mut physical, now));
+        assert!(!b.bridge.sip_tcp_pacing_enabled());
+        assert!(b.enable_member_sip_pacing(&mut first, now));
+        assert!(first.0 && b.bridge.sip_tcp_pacing_enabled());
+        assert_eq!(b.sip_pacing_reason(), Some("bundle already paced"));
+        assert!(b.enable_member_sip_pacing(&mut second, now));
+        assert!(second.0);
+    }
+
     #[test]
     fn bundle_matching_is_authenticated_and_survives_first_link_loss() {
         let now = Instant::now();

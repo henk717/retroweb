@@ -842,6 +842,27 @@ impl TcpProxy {
         })
     }
 
+    /// MLPPP can carry TCP segments smaller than the legacy 512-byte
+    /// serial detector expects. Also count stalls spread across flows:
+    /// they all share the bundle's physical bearers.
+    pub(crate) fn needs_multilink_sip_pacing(&self) -> bool {
+        let mut timeouts = 0u32;
+        for conn in self.conns.values() {
+            if conn.snd_buf.len().min(conn.snd_nxt.wrapping_sub(conn.snd_una) as usize) == 0 {
+                continue;
+            }
+            // Only outstanding payload, not SYN/FIN or an idle connection.
+            if conn.dup_acks >= 3 {
+                return true; // fast retransmit of outstanding data
+            }
+            timeouts = timeouts.saturating_add(conn.retries);
+            if timeouts >= 2 {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn active_connections(&self) -> usize {
         self.conns.len()
     }
@@ -1847,6 +1868,44 @@ mod tests {
             retries:0,rtx_deadline:None,persist_deadline:None,dup_acks:0,
             created_at:now,last_active:now,
         }
+    }
+
+    #[test]
+    fn multilink_pacing_detects_small_and_shared_stalls_but_not_healthy_traffic() {
+        let now = Instant::now();
+        let mut proxy = pacing_test_proxy();
+        let mut a = pacing_test_conn(&proxy, 1000, now);
+        a.eff_mss = 256;
+        a.snd_nxt += 256;
+        let key = a.key;
+        proxy.conns.insert(key, a);
+        assert!(!proxy.needs_multilink_sip_pacing());
+        proxy.conns.get_mut(&key).unwrap().retries = 1;
+        assert!(!proxy.needs_multilink_sip_pacing());
+        proxy.conns.get_mut(&key).unwrap().retries = 2;
+        assert!(proxy.needs_multilink_sip_pacing());
+        assert!(!proxy.needs_serial_pacing());
+        proxy.conns.get_mut(&key).unwrap().retries = 1;
+        let mut b = pacing_test_conn(&proxy, 1001, now);
+        b.snd_nxt += 128;
+        b.retries = 1;
+        let bkey = b.key;
+        proxy.conns.insert(bkey, b);
+        assert!(proxy.needs_multilink_sip_pacing());
+        assert!(!proxy.needs_serial_pacing());
+        // ACK progress resets the retry evidence. A FIN-only timeout
+        // must not count towards a data pacing workaround.
+        proxy.conns.get_mut(&key).unwrap().retries = 0;
+        let b = proxy.conns.get_mut(&bkey).unwrap();
+        b.snd_buf.clear();
+        b.retries = 3;
+        assert!(!proxy.needs_multilink_sip_pacing());
+        let a = proxy.conns.get_mut(&key).unwrap();
+        a.dup_acks = 2;
+        assert!(!proxy.needs_multilink_sip_pacing());
+        proxy.conns.get_mut(&key).unwrap().dup_acks = 3;
+        assert!(proxy.needs_multilink_sip_pacing());
+        assert!(!proxy.needs_serial_pacing());
     }
 
     #[test]

@@ -197,6 +197,11 @@ impl Bridge {
         self.tcp.needs_serial_pacing()
     }
 
+    /// Additional data-stall detector used only by SIP multilink bundles.
+    pub fn needs_multilink_sip_pacing(&self) -> bool {
+        self.tcp.needs_multilink_sip_pacing()
+    }
+
     pub fn active_tcp_connections(&self) -> usize {
         self.tcp.active_connections()
     }
