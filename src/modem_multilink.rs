@@ -477,6 +477,7 @@ struct Reassembly {
     progress: BTreeMap<u64, Option<u64>>,
     assembling: Option<Vec<u8>>,
     waiting: Option<Instant>,
+    gap_skips: u64,
 }
 impl Reassembly {
     #[cfg(test)]
@@ -532,6 +533,7 @@ impl Reassembly {
                 return Vec::new();
             }
             self.next += d;
+            self.gap_skips += 1;
             self.fragments.clear();
             self.assembling = None;
             self.waiting = None;
@@ -574,6 +576,7 @@ impl Reassembly {
                 } else {
                     break;
                 }
+                self.gap_skips += 1;
                 self.assembling = None;
                 self.waiting = None;
                 continue;
@@ -1036,6 +1039,8 @@ impl Drop for BundleKey {
 struct Member {
     peer: Peer,
     queue: LinkQueue,
+    paced_bps: Option<u32>,
+    scheduled_until: Instant,
 }
 struct Bundle {
     bridge: Bridge,
@@ -1049,6 +1054,11 @@ struct Bundle {
     closed: bool,
     profile: Option<LinkProfile>,
     downstream_overflow: bool,
+    tx_packets: u64,
+    tx_fragments: u64,
+    tx_drops: u64,
+    rx_packets: u64,
+    next_report: Instant,
 }
 impl Drop for Bundle {
     fn drop(&mut self) {
@@ -1097,6 +1107,8 @@ fn join_bundle(
     let member = Member {
         peer: peer.clone(),
         queue: LinkQueue::new(id),
+        paced_bps: None,
+        scheduled_until: now,
     };
     if let Some(shared) = registry
         .iter()
@@ -1152,6 +1164,11 @@ fn join_bundle(
         closed: false,
         profile,
         downstream_overflow: false,
+        tx_packets: 0,
+        tx_fragments: 0,
+        tx_drops: 0,
+        rx_packets: 0,
+        next_report: now + Duration::from_secs(10),
     }));
     wipe(&mut salt);
     wipe(&mut verifier);
@@ -1174,6 +1191,9 @@ impl Drop for Membership {
                 wipe(&mut b.verifier);
                 true
             } else {
+                if b.bridge.sip_tcp_pacing_enabled() {
+                    b.update_pacing_capacity(Instant::now());
+                }
                 false
             }
         } else {
@@ -1203,7 +1223,7 @@ impl Bundle {
         }
     }
 
-    fn enable_member_sip_pacing(&mut self, port: &mut dyn ModemPort, now: Instant) -> bool {
+    fn enable_member_sip_pacing(&mut self, id: u64, port: &mut dyn ModemPort, now: Instant) -> bool {
         let Some(reason) = self.sip_pacing_reason() else {
             return false;
         };
@@ -1211,10 +1231,69 @@ impl Bundle {
             return false; // physical serial retains the existing gate
         };
         let effective_bps = self.profile.map_or(bps, |p| p.down_bps.min(bps));
-        let rto = self.bridge.enable_sip_tcp_pacing(effective_bps, now);
+        let member = self.members.get_mut(&id).expect("active member");
+        member.paced_bps = Some(effective_bps);
+        member.scheduled_until = now;
+        let rto = self.update_pacing_capacity(now);
         tracing::info!(reason, bps, effective_bps, tcp_retry_ms = rto.as_millis() as u64,
             "MLPPP adaptive SIP data pacing enabled");
         true
+    }
+
+    fn update_pacing_capacity(&mut self, now: Instant) -> Duration {
+        let rates: Vec<_> = self.members.values().filter_map(|m| m.paced_bps).collect();
+        self.bridge.update_multilink_sip_pacing(&rates, now)
+    }
+
+    fn choose_fragment(&mut self, active: &[u64], packet: &[u8], offset: usize, now: Instant) -> (u64, usize) {
+        let remaining = packet.len() - offset;
+        if !self.bridge.sip_tcp_pacing_enabled() {
+            let id = active[self.cursor % active.len()];
+            self.cursor = self.cursor.wrapping_add(1);
+            let peer = &self.members[&id].peer;
+            let hdr = if peer.short { 2 } else { 4 };
+            return (id, remaining.min(256).min(peer.mru - hdr));
+        }
+
+        // Do not stripe a small TCP packet across both modem rings. An
+        // entire PPP packet needs only one MP frame when the peer MRU
+        // permits it; larger packets still fragment as required.
+        // Estimate wire completion rather than assigning equal numbers of
+        // packets (a TCP ACK and a data packet have very different sizes).
+        let fit = active.iter().any(|id| {
+            let peer = &self.members[id].peer;
+            remaining <= peer.mru - if peer.short { 2 } else { 4 }
+        });
+        let (id, n, due) = active.iter().filter_map(|&id| {
+            let m = &self.members[&id];
+            let hdr = if m.peer.short { 2 } else { 4 };
+            let n = remaining.min(m.peer.mru - hdr);
+            if fit && n != remaining {
+                return None;
+            }
+            let rate = m.paced_bps.or(self.profile.map(|p| p.down_bps)).unwrap_or(33_600).max(1);
+            let f = fragment(self.seq, m.peer.short, offset == 0, n == remaining, &packet[offset..offset+n]);
+            let bytes = wire(&f).len() as u64;
+            let duration = Duration::from_nanos((bytes * 8_000_000_000).div_ceil(u64::from(rate)));
+            Some((id, n, m.scheduled_until.max(now) + duration))
+        }).min_by_key(|&(_, _, due)| due).expect("at least one active member");
+        self.members.get_mut(&id).unwrap().scheduled_until = due;
+        (id, n)
+    }
+
+    fn report_paced(&mut self, now: Instant) {
+        if self.bridge.sip_tcp_pacing_enabled() && now >= self.next_report {
+            self.next_report = now + Duration::from_secs(10);
+            let (tcp_in_flight, tcp_retries) = self.bridge.tcp_pacing_counters();
+            tracing::info!(
+                members = self.members.len(), rx_packets = self.rx_packets,
+                tx_packets = self.tx_packets, tx_fragments = self.tx_fragments,
+                tx_drops = self.tx_drops, rx_sequence = self.rx.next,
+                rx_waiting_fragments = self.rx.fragments.len(), rx_gap_skips = self.rx.gap_skips,
+                tcp_connections = self.bridge.active_tcp_connections(), tcp_in_flight, tcp_retries,
+                "MLPPP adaptive data summary"
+            );
+        }
     }
 
     fn pump(&mut self, member: Option<u64>, frames: Vec<PppFrame>, now: Instant) {
@@ -1227,6 +1306,7 @@ impl Bundle {
             }
         }
         packets.extend(self.rx.drain(now));
+        self.rx_packets += packets.len() as u64;
         for p in packets {
             self.bridge.feed_serial_bytes(&wire(&p), now);
         }
@@ -1249,13 +1329,11 @@ impl Bundle {
             }
             let mut packet = f.protocol.to_be_bytes().to_vec();
             packet.extend(f.payload);
+            self.tx_packets += 1;
             let mut offset = 0;
             while offset < packet.len() {
-                let id = active[self.cursor % active.len()];
-                self.cursor = self.cursor.wrapping_add(1);
+                let (id, n) = self.choose_fragment(&active, &packet, offset, now);
                 let m = self.members.get_mut(&id).unwrap();
-                let hdr = if m.peer.short { 2 } else { 4 };
-                let n = (packet.len() - offset).min(256).min(m.peer.mru - hdr);
                 let f = fragment(
                     self.seq,
                     m.peer.short,
@@ -1285,11 +1363,14 @@ impl Bundle {
                     // A dropped fragment can make the entire IP packet
                     // unusable even before the TCP retry detector fires.
                     self.downstream_overflow = true;
+                    self.tx_drops += 1;
                 }
+                self.tx_fragments += 1;
                 self.seq += 1;
                 offset += n;
             }
         }
+        self.report_paced(now);
     }
 }
 
@@ -1345,7 +1426,7 @@ pub(crate) fn serve_inbound(
                 let frames = link.feed(&input[..n], &mut creds);
                 wipe(&mut input[..n]);
                 for f in frames {
-                    let _ = up_queue.push(wire(&f), now, profile, true);
+                    let _ = up_queue.push(wire(&f), Instant::now(), profile, true);
                 }
             }
             Err(e)
@@ -1395,7 +1476,7 @@ pub(crate) fn serve_inbound(
             return Ok(());
         }
         if let Some(m) = &membership {
-            let frames = up_decoder.push_bytes(&up_queue.take_ready(now));
+            let frames = up_decoder.push_bytes(&up_queue.take_ready(Instant::now()));
             let (out, serial_pacing) = {
                 let mut b = m
                     .bundle
@@ -1404,9 +1485,10 @@ pub(crate) fn serve_inbound(
                 if b.closed {
                     return Ok(());
                 }
+                let now = Instant::now();
                 b.pump(Some(m.id), frames, now);
                 if !sip_pacing {
-                    sip_pacing = b.enable_member_sip_pacing(port, now);
+                    sip_pacing = b.enable_member_sip_pacing(m.id, port, now);
                 }
                 let pacing = b.bridge.needs_serial_pacing() || b.bridge.sip_tcp_pacing_enabled();
                 (
@@ -1528,7 +1610,7 @@ mod integration_tests {
         let mut b = bundle.lock().unwrap();
         let mut first = TestSipPort(false);
         let mut second = TestSipPort(false);
-        assert!(!b.enable_member_sip_pacing(&mut first, now));
+        assert!(!b.enable_member_sip_pacing(id1, &mut first, now));
         assert!(!first.0 && !b.bridge.sip_tcp_pacing_enabled());
 
         // Saturate one member's real downstream queue, then let the
@@ -1545,13 +1627,28 @@ mod integration_tests {
         assert!(b.downstream_overflow);
         assert_eq!(b.sip_pacing_reason(), Some("multilink downstream queue overflow"));
         let mut physical = WirePort(Arc::new(Pipe::default()));
-        assert!(!b.enable_member_sip_pacing(&mut physical, now));
+        assert!(!b.enable_member_sip_pacing(id1, &mut physical, now));
         assert!(!b.bridge.sip_tcp_pacing_enabled());
-        assert!(b.enable_member_sip_pacing(&mut first, now));
+        assert!(b.enable_member_sip_pacing(id1, &mut first, now));
         assert!(first.0 && b.bridge.sip_tcp_pacing_enabled());
         assert_eq!(b.sip_pacing_reason(), Some("bundle already paced"));
-        assert!(b.enable_member_sip_pacing(&mut second, now));
+        assert!(b.enable_member_sip_pacing(id2, &mut second, now));
         assert!(second.0);
+        // Two 512-byte TCP packets should each use one complete
+        // MP frame, and the two independent modems share the work.
+        let active = [id1, id2];
+        let packet = vec![0x41; 554];
+        let (a, n) = b.choose_fragment(&active, &packet, 0, now);
+        assert_eq!(n, packet.len());
+        let (other, n) = b.choose_fragment(&active, &packet, 0, now);
+        assert_eq!(n, packet.len());
+        assert_ne!(a, other);
+        // Larger packets still respect each negotiated physical MRU.
+        for m in b.members.values_mut() { m.peer.mru = 300; }
+        let (_, n) = b.choose_fragment(&active, &packet, 0, now);
+        assert_eq!(n, 296);
+        let (_, n) = b.choose_fragment(&active, &packet, 296, now);
+        assert_eq!(n, 258);
     }
 
     #[test]
@@ -1713,6 +1810,32 @@ mod integration_tests {
             ICMP_ECHO_REPLY
         );
         assert_eq!(b.bridge.stats.icmp_replies, 1);
+
+        // Drive two more real IP packets through the paced bundle, rather
+        // than merely testing the fragment chooser in isolation.
+        for m in b.members.values_mut() {
+            m.paced_bps = Some(56_000);
+            m.scheduled_until = now;
+        }
+        b.update_pacing_capacity(now);
+        b.pump(None, vec![
+            fragment(2, false, true, true, &packet),
+            fragment(3, false, true, true, &packet),
+        ], now);
+        let mut whole = Vec::new();
+        for m in b.members.values_mut() {
+            let frames = PppDecoder::new(2048).push_bytes(&m.queue.take_ready(now + Duration::from_secs(1)));
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].payload[0] & 0xc0, 0xc0);
+            whole.extend(frames);
+        }
+        // Independent links can arrive in the opposite order.
+        whole.sort_by_key(|f| std::cmp::Reverse(f.payload[3]));
+        assert!(rx.push(&whole[0].payload, false, now).is_empty());
+        let replies = rx.push(&whole[1].payload, false, now);
+        assert_eq!(replies.len(), 2);
+        assert!(replies.iter().all(|f| Ipv4Packet::parse(&f.payload).unwrap().payload[0] == ICMP_ECHO_REPLY));
+        assert_eq!(b.bridge.stats.icmp_replies, 3);
     }
     #[test]
     fn outbound_relay_bonds_two_legs_for_a_regular_client() {

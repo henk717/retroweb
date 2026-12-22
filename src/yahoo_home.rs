@@ -20,7 +20,7 @@
 
 use super::{
     visitor_weather, form_target, href, render_portal_article_page, run_unified_search,
-    startpage_footer_bar, url_encode, webmail_href, windows_xp_or_newer, SearchHit,
+    startpage_footer_bar, url_encode, webmail_href, uses_newer_startpage, SearchHit,
 };
 use crate::config::{AppState, WeatherSnapshot};
 use crate::html_retro::{rewrite_archived_html, LinkMode};
@@ -185,9 +185,9 @@ const YSERVICE: &[(&str, &str)] = &[
 // ---- era selection ---------------------------------------------------------
 
 /// True when the client should get the 2004 portal. Same declared-OS rule as MSN,
-/// AOL and Netscape: never guess for unknown or non-Windows browsers.
+/// AOL and Netscape: unknown clients keep the older layout.
 pub(super) fn yahoo_era_2004(user_agent: &str) -> bool {
-    windows_xp_or_newer(user_agent)
+    uses_newer_startpage(user_agent)
 }
 
 // ---- routing ---------------------------------------------------------------
@@ -1711,6 +1711,7 @@ mod tests {
     #[test]
     fn era_follows_the_declared_windows_version() {
         assert!(yahoo_era_2004("Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)"));
+        assert!(yahoo_era_2004("Mozilla/5.0 (X11; Linux i686)"));
         assert!(!yahoo_era_2004("Mozilla/4.0 (compatible; MSIE 5.5; Windows 98)"));
         assert!(!yahoo_era_2004("Mozilla/4.0 (compatible; MSIE 5.0; Win32)"));
     }

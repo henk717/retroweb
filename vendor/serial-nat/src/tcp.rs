@@ -813,16 +813,42 @@ impl TcpProxy {
         // parallel image requests from filling the DSP ring.
         let budget = (rate as usize / 8).clamp(2 * mss, 8 * mss);
         let budget = self.paced_link_budget.map_or(budget, |old| old.min(budget));
-        self.paced_link_budget = Some(budget);
+        let floor = Self::sip_rto_floor(budget, rate);
+        self.configure_sip_pacing(budget, PACED_SEGMENTS, floor, now)
+    }
+
+    fn sip_rto_floor(budget: usize, rate: u64) -> Duration {
         // Account for the whole queued TCP flight, framing overhead, and
         // RTT/jitter. Lower bound covers a modem's V.42 processing delay.
         let bits = (budget as u64 + 8 * 40) * 10;
         let millis = 1000 + (bits * 1000).div_ceil(rate);
-        let floor = Duration::from_millis(millis.clamp(3000, 120_000));
+        Duration::from_millis(millis.clamp(3000, 120_000))
+    }
+
+    /// Keep the same per-modem budget, but a bundle has independent
+    /// downstream rings. Only count bearers that have enabled pacing.
+    pub(crate) fn update_multilink_sip_pacing(&mut self, rates: &[u32], now: Instant) -> Duration {
+        if rates.is_empty() {
+            return self.initial_rto;
+        }
+        let mss = usize::from(self.our_mss);
+        let mut budget = 0;
+        let mut floor = Duration::ZERO;
+        for &bps in rates {
+            let rate = u64::from(bps.max(1));
+            let per_link = (rate as usize / 8).clamp(2 * mss, 8 * mss);
+            budget += per_link;
+            floor = floor.max(Self::sip_rto_floor(per_link, rate));
+        }
+        self.configure_sip_pacing(budget, 2 * rates.len(), floor, now)
+    }
+
+    fn configure_sip_pacing(&mut self, budget: usize, segments: usize, floor: Duration, now: Instant) -> Duration {
+        self.paced_link_budget = Some(budget);
         self.initial_rto = self.initial_rto.max(floor);
-        self.max_in_flight_segs = PACED_SEGMENTS;
+        self.max_in_flight_segs = segments;
         for conn in self.conns.values_mut() {
-            conn.max_in_flight_segs = PACED_SEGMENTS;
+            conn.max_in_flight_segs = segments;
             if conn.initial_rto < self.initial_rto {
                 conn.initial_rto = self.initial_rto;
                 conn.rto = conn.rto.max(conn.initial_rto);
@@ -861,6 +887,13 @@ impl TcpProxy {
             }
         }
         false
+    }
+
+    pub(crate) fn pacing_counters(&self) -> (usize, u32) {
+        self.conns.values().fold((0usize, 0u32), |(flight, retries), c| {
+            (flight.saturating_add(c.snd_nxt.wrapping_sub(c.snd_una) as usize),
+             retries.saturating_add(c.retries))
+        })
     }
 
     pub fn active_connections(&self) -> usize {
@@ -1906,6 +1939,27 @@ mod tests {
         proxy.conns.get_mut(&key).unwrap().dup_acks = 3;
         assert!(proxy.needs_multilink_sip_pacing());
         assert!(!proxy.needs_serial_pacing());
+    }
+
+    #[test]
+    fn multilink_pacing_capacity_tracks_paced_bearers() {
+        let now = Instant::now();
+        let mut proxy = pacing_test_proxy();
+        let conn = pacing_test_conn(&proxy, 1000, now);
+        let key = conn.key;
+        proxy.conns.insert(key, conn);
+        proxy.update_multilink_sip_pacing(&[56_000], now);
+        let one = proxy.paced_link_budget.unwrap();
+        assert_eq!(proxy.conns[&key].max_in_flight_segs, 2);
+        proxy.update_multilink_sip_pacing(&[56_000, 56_000], now);
+        assert_eq!(proxy.paced_link_budget, Some(2 * one));
+        assert_eq!(proxy.conns[&key].max_in_flight_segs, 4);
+        let mut sent = 0;
+        proxy.poll(now, |s,d,_,seg| sent += TcpSegment::parse(s,d,seg).unwrap().payload.len());
+        assert_eq!(sent, 4 * usize::from(proxy.our_mss));
+        proxy.update_multilink_sip_pacing(&[56_000], now);
+        assert_eq!(proxy.paced_link_budget, Some(one));
+        assert_eq!(proxy.conns[&key].max_in_flight_segs, 2);
     }
 
     #[test]

@@ -275,7 +275,7 @@ async fn handle_webmail_http_inner(
 ) -> HttpResponse {
     let mut theme = BrandTheme::for_provider(provider);
     theme.hotmail_2003 = provider == MailProvider::Hotmail
-        && crate::startpages::windows_xp_or_newer(req.header("user-agent").unwrap_or(""));
+        && crate::startpages::uses_newer_startpage(req.header("user-agent").unwrap_or(""));
     theme.hotmail_explorer = provider == MailProvider::Hotmail && !theme.hotmail_2003
         && supports_explorer_mail(req.header("user-agent").unwrap_or(""));
     let base_href = studio_prefix_override.unwrap_or(theme.base_url);
@@ -292,12 +292,12 @@ async fn handle_webmail_http_inner(
         }
     }
 
-    theme.aol_2004 = provider == MailProvider::Aol && crate::startpages::windows_xp_or_newer(req.header("user-agent").unwrap_or(""));
+    theme.aol_2004 = provider == MailProvider::Aol && crate::startpages::uses_newer_startpage(req.header("user-agent").unwrap_or(""));
     theme.aol_old_mail = provider == MailProvider::Aol && params.get("show").is_some_and(|s| s.eq_ignore_ascii_case("old"));
     theme.hotmail_unread_only = theme.hotmail_2003 && params.get("show").map(|s| s == "unread").unwrap_or(false);
     // Yahoo: era from the client, exactly like the portal; "Old Mail" from ?show=.
     theme.yahoo_2004 = provider == MailProvider::Yahoo
-        && crate::startpages::windows_xp_or_newer(req.header("user-agent").unwrap_or(""));
+        && crate::startpages::uses_newer_startpage(req.header("user-agent").unwrap_or(""));
     theme.yahoo_old_mail = provider == MailProvider::Yahoo
         && params.get("show").is_some_and(|s| s.eq_ignore_ascii_case("old"));
 

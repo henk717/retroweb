@@ -35,13 +35,19 @@ pub(crate) fn windows_archive_year(user_agent: Option<&str>) -> Option<&'static 
     if ["windows 7", "windows 8", "windows 10", "windows 11"].iter().any(|s| ua.contains(s)) {
         return Some("2010");
     }
+    linux_archive_year(&ua)
+}
+
+/// Shared Linux/Android classification for Wayback and the native portal
+/// layouts. The caller has already normalized the user agent to lowercase.
+pub(crate) fn linux_archive_year(ua: &str) -> Option<&'static str> {
     if ua.contains("android") {
-        return Some("2010");
+        Some("2010")
+    } else if ua.contains("linux") {
+        Some("2004")
+    } else {
+        None
     }
-    if ua.contains("linux") {
-        return Some("2004");
-    }
-    None
 }
 
 #[cfg(test)]

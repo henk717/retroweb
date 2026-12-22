@@ -189,6 +189,10 @@ impl Bridge {
         self.tcp.enable_sip_pacing(bps, now)
     }
 
+    pub fn update_multilink_sip_pacing(&mut self, rates: &[u32], now: Instant) -> std::time::Duration {
+        self.tcp.update_multilink_sip_pacing(rates, now)
+    }
+
     pub fn sip_tcp_pacing_enabled(&self) -> bool {
         self.tcp.sip_pacing_enabled()
     }
@@ -200,6 +204,11 @@ impl Bridge {
     /// Additional data-stall detector used only by SIP multilink bundles.
     pub fn needs_multilink_sip_pacing(&self) -> bool {
         self.tcp.needs_multilink_sip_pacing()
+    }
+
+    /// Current outstanding downstream TCP bytes and unacknowledged retry count.
+    pub fn tcp_pacing_counters(&self) -> (usize, u32) {
+        self.tcp.pacing_counters()
     }
 
     pub fn active_tcp_connections(&self) -> usize {

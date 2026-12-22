@@ -181,7 +181,7 @@ async fn serve_emulated_startpage_inner(
         if host.eq_ignore_ascii_case("home.microsoft.com") && (lower_path == "/access/autosearch.asp" || lower_path == "/access/allinone.asp") {
             let mut p = params.clone();
             if let Some((_, q)) = params.iter().find(|(key, _)| key.eq_ignore_ascii_case("p")) { p.insert("q".into(), q.clone()); }
-            return if windows_xp_or_newer(req.header("user-agent").unwrap_or("")) { render_msn_search_2003(state, path, &p, link_mode).await } else { render_msn_search(state, path, &p, link_mode).await }.with_header("Vary", "User-Agent");
+            return if uses_newer_startpage(req.header("user-agent").unwrap_or("")) { render_msn_search_2003(state, path, &p, link_mode).await } else { render_msn_search(state, path, &p, link_mode).await }.with_header("Vary", "User-Agent");
         }
         if host.eq_ignore_ascii_case("auto.search.msn.com") && params.iter().any(|(k,v)| k.eq_ignore_ascii_case("prov") && v.eq_ignore_ascii_case("gogl")) {
             let q = params.iter().find(|(k,_)| k.eq_ignore_ascii_case("mt")).map(|(_,v)| v.as_str()).unwrap_or("");
@@ -262,7 +262,7 @@ async fn serve_emulated_startpage_inner(
                     search_params.insert("q".to_string(), value);
                 }
             }
-            let response = if windows_xp_or_newer(req.header("user-agent").unwrap_or("")) {
+            let response = if uses_newer_startpage(req.header("user-agent").unwrap_or("")) {
                 render_msn_search_2003(state, path, &search_params, link_mode).await
             } else {
                 render_msn_search(state, path, &search_params, link_mode).await
@@ -453,7 +453,7 @@ async fn render_msn(
     }
     if path == "/article" {
         if let Some(art) = params.get("id").and_then(|id| articles.iter().find(|a| &a.id == id)) {
-            let response = if windows_xp_or_newer(user_agent.unwrap_or("")) {
+            let response = if uses_newer_startpage(user_agent.unwrap_or("")) {
                 render_msn_article_2003(state, art, mode).await
             } else {
                 render_msn_article(state, art, mode).await
@@ -461,7 +461,7 @@ async fn render_msn(
             return response.with_header("Vary", "User-Agent");
         }
     }
-    if windows_xp_or_newer(user_agent.unwrap_or("")) {
+    if uses_newer_startpage(user_agent.unwrap_or("")) {
         return render_msn_2003(state, &articles, params, mode).await.with_header("Vary", "User-Agent");
     }
     let selected = params.get("cat").map(|s| s.as_str()).unwrap_or("");
@@ -560,9 +560,11 @@ async fn render_msn(
     HttpResponse::ok("text/html; charset=utf-8",html.into_bytes(),"startpage-msn").with_header("Vary", "User-Agent")
 }
 
-/// Infer Windows client generation solely from the browser's declared OS.
-/// Unknown, non-Windows and pre-XP Windows keep the established 2000 design.
-pub(crate) fn windows_xp_or_newer(user_agent: &str) -> bool {
+/// Select the newer native portal layout using the browser's declared OS.
+/// Linux uses the same 2004 classification as the archive pipeline;
+/// Android and XP+ use the newest available native layout. Unknown and
+/// pre-XP clients retain the established older design.
+pub(crate) fn uses_newer_startpage(user_agent: &str) -> bool {
     let ua=user_agent.to_ascii_lowercase();
     if ua.contains("windows xp") || ua.contains("windows vista") { return true; }
     if let Some(pos)=ua.find("windows nt ") {
@@ -574,6 +576,7 @@ pub(crate) fn windows_xp_or_newer(user_agent: &str) -> bool {
     }
     // Non-NT explicit version strings are uncommon but unambiguous.
     ["windows 7", "windows 8", "windows 10", "windows 11"].iter().any(|name| ua.contains(name))
+        || crate::client_era::linux_archive_year(&ua).is_some()
 }
 
 fn msn_2003_date() -> String {
@@ -655,7 +658,7 @@ async fn render_msn_2003(state:&AppState, articles:&[NewsArticle], params:&HashM
 
 #[cfg(test)]
 mod msn_agent_tests {
-    use super::windows_xp_or_newer;
+    use super::uses_newer_startpage;
     /// A reachable host that is missing from `emulated_startpages` is silently
     /// dead: `resolve_active_startpage` returns None and the request falls through
     /// to the archive/browservice pipeline. `config.example.toml` is not just
@@ -717,8 +720,8 @@ mod msn_agent_tests {
     }
 
     #[test] fn select_xp_and_later_only() {
-        for ua in ["Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)","Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.2; Win64; x64)","Mozilla/5.0 (Windows NT 6.0)","Mozilla/5.0 (Windows NT 10.0; Win64; x64)","Mozilla/5.0 (Windows XP)"] {assert!(windows_xp_or_newer(ua),"{ua}");}
-        for ua in ["Mozilla/4.0 (compatible; MSIE 5.0; Windows 98)","Mozilla/4.0 (compatible; MSIE 5.5; Windows NT 5.0)","Mozilla/4.0 (Windows NT 4.0)","Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15)","Mozilla/5.0 (X11; Linux x86_64)","Windows NT 5", "Windows NT 5.1.2", ""] {assert!(!windows_xp_or_newer(ua),"{ua}");}
+        for ua in ["Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)","Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.2; Win64; x64)","Mozilla/5.0 (Windows NT 6.0)","Mozilla/5.0 (Windows NT 10.0; Win64; x64)","Mozilla/5.0 (Windows XP)","Mozilla/5.0 (X11; Linux x86_64)","Mozilla/5.0 (X11; U; Linux i686; en-US; rv:1.7.5) Gecko/20041107 Firefox/1.0","Mozilla/5.0 (Linux; Android 13)"] {assert!(uses_newer_startpage(ua),"{ua}");}
+        for ua in ["Mozilla/4.0 (compatible; MSIE 5.0; Windows 98)","Mozilla/4.0 (compatible; MSIE 5.5; Windows NT 5.0)","Mozilla/4.0 (Windows NT 4.0)","Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15)","Windows NT 5", "Windows NT 5.1.2", ""] {assert!(!uses_newer_startpage(ua),"{ua}");}
     }
 }
 
@@ -1203,7 +1206,7 @@ async fn render_aol(
         );
     }
 
-    aol_home::render(state, &articles, params, mode, windows_xp_or_newer(user_agent.unwrap_or(""))).await
+    aol_home::render(state, &articles, params, mode, uses_newer_startpage(user_agent.unwrap_or(""))).await
         .with_header("Vary", "User-Agent")
 }
 

@@ -15,7 +15,7 @@
 
 use super::{
     visitor_weather, form_target, href, run_unified_search, url_encode,
-    webmail_href, windows_xp_or_newer, SearchHit,
+    webmail_href, uses_newer_startpage, SearchHit,
 };
 use crate::config::AppState;
 use crate::html_retro::LinkMode;
@@ -830,9 +830,9 @@ fn asset(name: &str) -> Option<&'static [u8]> {
 }
 
 /// True when the client should get the later (2004) portal. Same declared-OS
-/// rule as MSN and AOL: never guess for unknown or non-Windows browsers.
+/// rule as MSN and AOL: unknown clients keep the older layout.
 pub(super) fn netscape_era_2004(user_agent: &str) -> bool {
-    windows_xp_or_newer(user_agent)
+    uses_newer_startpage(user_agent)
 }
 
 // ---- URL builders ----------------------------------------------------------
@@ -2344,7 +2344,7 @@ mod tests {
     }
 
     #[test]
-    fn era_follows_the_declared_windows_generation() {
+    fn era_follows_the_declared_os_generation() {
         assert!(!netscape_era_2004("Mozilla/4.0 (compatible; MSIE 5.0; Windows 98)"));
         assert!(!netscape_era_2004("Mozilla/4.0 (compatible; MSIE 5.5; Windows NT 4.0)"));
         assert!(!netscape_era_2004(
@@ -2353,6 +2353,7 @@ mod tests {
         assert!(!netscape_era_2004(""));
         assert!(netscape_era_2004("Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)"));
         assert!(netscape_era_2004("Mozilla/5.0 (Windows NT 10.0; Win64; x64)"));
+        assert!(netscape_era_2004("Mozilla/5.0 (X11; Linux i686)"));
     }
 
     #[test]
