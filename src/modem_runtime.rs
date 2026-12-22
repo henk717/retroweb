@@ -711,6 +711,7 @@ pub(crate) fn run_ppp_service_with_policy(
     let down_profile = profile.map(|mut p| { p.up_bps = p.down_bps; p });
     let mut rx_frames = PppFrameShaper::new();
     let mut tx_frames = PppFrameShaper::new();
+    let mut serial_pacing = false;
     let mut input = [0u8; 2048];
     let mut lcp_was_up = false;
     let mut ip_was_up = false;
@@ -741,6 +742,10 @@ pub(crate) fn run_ppp_service_with_policy(
         }
 
         bridge.poll_network(now);
+        if !serial_pacing && bridge.needs_serial_pacing() {
+            serial_pacing = true;
+            tracing::info!("PPP adaptive serial pacing enabled");
+        }
         let lcp_is_up = bridge.ppp().is_some_and(|ppp| ppp.is_lcp_up());
         if lcp_is_up {
             lcp_was_up = true;
@@ -774,7 +779,16 @@ pub(crate) fn run_ppp_service_with_policy(
         }
         let pending_to_client = tx_frames.take_ready(Instant::now());
         if !pending_to_client.is_empty() {
-            port.write_all(&pending_to_client)?;
+            if serial_pacing && pending_to_client.len() > 512 {
+                for (i, chunk) in pending_to_client.chunks(512).enumerate() {
+                    if i != 0 {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    port.write_all(chunk)?;
+                }
+            } else {
+                port.write_all(&pending_to_client)?;
+            }
             port.flush()?;
         }
 

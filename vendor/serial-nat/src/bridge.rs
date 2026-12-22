@@ -184,6 +184,10 @@ impl Bridge {
         self.tcp.our_mss()
     }
 
+    pub fn needs_serial_pacing(&self) -> bool {
+        self.tcp.needs_serial_pacing()
+    }
+
     pub fn active_tcp_connections(&self) -> usize {
         self.tcp.active_connections()
     }

@@ -783,6 +783,14 @@ impl TcpProxy {
         self.our_mss
     }
 
+    pub(crate) fn needs_serial_pacing(&self) -> bool {
+        self.conns.values().any(|conn| {
+            conn.retries >= 2
+                && conn.snd_buf.len().min(conn.eff_mss)
+                    .min(conn.snd_nxt.wrapping_sub(conn.snd_una) as usize) >= 512
+        })
+    }
+
     pub fn active_connections(&self) -> usize {
         self.conns.len()
     }
