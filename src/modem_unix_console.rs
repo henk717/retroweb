@@ -84,6 +84,6 @@ pub(crate) fn run(port: &mut dyn ModemPort, command: &str, number: &str, _baud: 
     }
     let _ = child.wait();
     result?;
-    if !stop.load(Ordering::Acquire) { port.write_all(b"\r\nNO CARRIER\r\n")?; port.flush()?; }
+    if !stop.load(Ordering::Acquire) { port.send_result(3)?; }
     Ok(())
 }

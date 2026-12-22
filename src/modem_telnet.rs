@@ -142,7 +142,8 @@ pub(crate) fn run_telnet_dial(port: &mut dyn ModemPort, target: &str, _baud: u32
         if pending.len()>1024*1024 { return Err(io::Error::new(io::ErrorKind::WriteZero,"Telnet peer is not receiving").into()); }
         if !pending.is_empty() { match socket.write(&pending) { Ok(0)=>return Err(io::Error::new(io::ErrorKind::WriteZero,"Telnet socket closed").into()), Ok(n)=>{pending.drain(..n);}, Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)=>{}, Err(e)=>return Err(e.into()) } }
     }
-    port.write_all(b"\r\nNO CARRIER\r\n")?; port.flush()?; Ok(())
+    port.send_result(3)?;
+    Ok(())
 }
 
 #[cfg(test)]

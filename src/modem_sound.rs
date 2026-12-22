@@ -154,17 +154,13 @@ impl Default for SpeakerSettings {
 }
 
 impl SpeakerSettings {
-    /// Copy the latched `ATL`/`ATM` values out of the Hayes engine. `None`
-    /// keeps the previous value, so a command string that only sets the volume
-    /// cannot silently reset the mode.
+    /// Copy the full speaker state from the Hayes engine. Unset means factory
+    /// default (including after ATZ / AT&F); a volume-only command keeps the
+    /// engine's existing mode.
     pub fn latch(&self, volume: Option<u8>, mode: Option<u8>) {
         use std::sync::atomic::Ordering::Release;
-        if let Some(value) = volume {
-            self.volume.store(value.min(3), Release);
-        }
-        if let Some(value) = mode {
-            self.mode.store(value.min(3), Release);
-        }
+        self.volume.store(volume.map_or(UNSET, |value| value.min(3)), Release);
+        self.mode.store(mode.map_or(UNSET, |value| value.min(3)), Release);
     }
 
     /// Linear gain for the speaker. No `ATL` command means full volume, exactly
@@ -183,13 +179,41 @@ impl SpeakerSettings {
     /// Whether the speaker should still be open once the link is `established`.
     pub fn audible(&self, established: bool) -> bool {
         use std::sync::atomic::Ordering::Acquire;
-        match self.mode.load(Acquire) {
-            UNSET | 0 => !established,
-            1 => true,
-            2 => false,
-            _ => !established,
-        }
+        let mode = self.mode.load(Acquire);
+        crate::modem::speaker_mode_audible((mode != UNSET).then_some(mode), established)
     }
+
+    /// The local dialpad is silent in M3, even though ringback and training
+    /// remain audible. M0 and ATL0 also suppress it.
+    pub fn dialpad_audible(&self) -> bool {
+        self.audible(false) && self.mode.load(Ordering::Acquire) != 3 && self.gain() > 0.0
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn hayes_speaker_modes_and_mute() {
+    let speaker = SpeakerSettings::default();
+    assert!(speaker.dialpad_audible());
+    assert!(speaker.audible(false) && !speaker.audible(true));
+    for (mode, dial, setup, connected) in [
+        (0, false, false, false), (1, true, true, false),
+        (2, true, true, true), (3, false, true, false),
+    ] {
+        speaker.latch(Some(3), Some(mode));
+        assert_eq!(speaker.dialpad_audible(), dial);
+        assert_eq!(speaker.audible(false), setup);
+        assert_eq!(speaker.audible(true), connected);
+    }
+    for (level, gain) in [(0, 0.0), (1, 0.25), (2, 0.5), (3, 1.0)] {
+        speaker.latch(Some(level), Some(1));
+        assert_eq!(speaker.gain(), gain);
+        assert_eq!(speaker.dialpad_audible(), level != 0);
+    }
+    speaker.latch(Some(0), Some(0));
+    speaker.latch(None, None);
+    assert_eq!(speaker.gain(), 1.0);
+    assert!(speaker.dialpad_audible() && !speaker.audible(true));
 }
 
 pub struct LineMonitor {

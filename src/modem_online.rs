@@ -28,16 +28,23 @@ impl Write for OutputClone {
 impl ModemPort for OutputClone { fn try_clone_modem_port(&self)->io::Result<Box<dyn ModemPort>> {Ok(Box::new(Self{port:self.port.try_clone_modem_port()?,state:self.state.clone()}))} }
 
 pub(crate) struct OnlinePort<'a> {
-    port:&'a mut dyn ModemPort, engine:&'a mut HayesCommandEngine, client_baud:Option<u32>,
+    port:&'a mut dyn ModemPort, engine:&'a mut HayesCommandEngine, client_baud:Option<u32>, configured_baud:u32,
     output:Arc<Mutex<OutputState>>, ready:VecDeque<u8>, last_input:Instant,
     plus_at:Instant, pluses:u8, monitor_dsr:bool, dsr_seen_high:bool, low_since:Option<Instant>, manage_carrier:bool,
 }
 impl<'a> OnlinePort<'a> {
-    pub(crate) fn new(port:&'a mut dyn ModemPort,engine:&'a mut HayesCommandEngine,_baud:u32,monitor_dsr:bool)->Self {
+    pub(crate) fn new(port:&'a mut dyn ModemPort,engine:&'a mut HayesCommandEngine,baud:u32,monitor_dsr:bool)->Self {
         let now=Instant::now();let high=monitor_dsr && matches!(port.client_dsr(),Some(true));
         let client_baud=port.client_baud().filter(|n|*n>0);
         tracing::debug!(dsr=high,"online serial caller status at connect");
-        Self{port,engine,client_baud,output:Arc::new(Mutex::new(OutputState::default())),ready:VecDeque::with_capacity(1024),last_input:now,plus_at:now,pluses:0,monitor_dsr,dsr_seen_high:high,low_since:None,manage_carrier:false}
+        Self{port,engine,client_baud,configured_baud:baud,output:Arc::new(Mutex::new(OutputState::default())),ready:VecDeque::with_capacity(1024),last_input:now,plus_at:now,pluses:0,monitor_dsr,dsr_seen_high:high,low_since:None,manage_carrier:false}
+    }
+    // Numeric Hayes CONNECT encodes a DTE rate, not an arbitrary line speed.
+    // Native serial transports may not know the peer rate; use the configured
+    // local serial rate in that case, rather than the 300 bps numeric code.
+    // Keep verbose CONNECT unqualified when peer speed is unavailable.
+    fn result_speed(&self)->Option<u32> {
+        self.client_baud.or_else(|| self.engine.numeric_results().then_some(self.configured_baud).filter(|n|*n>0))
     }
     pub(crate) fn manage_carrier(&mut self) { self.manage_carrier = true; }
     /// Incoming serial sessions report their final result through the Hayes
@@ -68,7 +75,7 @@ impl<'a> OnlinePort<'a> {
     }
     fn enter_command(&mut self)->io::Result<()> {
         {let mut st=self.output.lock().map_err(|_|io::Error::other("online output lock poisoned"))?;st.command=true;}
-        self.reply(b"\r\nOK\r\n")
+        self.reply(&self.engine.incoming_result(0))
     }
     fn command_input(&mut self,b:u8)->io::Result<()> {
         if let Some(r)=self.engine.feed_byte(b) {
@@ -77,12 +84,12 @@ impl<'a> OnlinePort<'a> {
                 Some(ModemAction::HangUp)=>return Err(io::Error::new(io::ErrorKind::ConnectionAborted,"modem hangup")),
                 Some(ModemAction::ReturnOnline)=>{
                     let mut st=self.output.lock().map_err(|_|io::Error::other("online output lock poisoned"))?;
-                    let reply=match self.client_baud {Some(b)=>format!("\r\nCONNECT {b}\r\n"),None=>"\r\nCONNECT\r\n".to_string()};
-                    self.port.write_all(reply.as_bytes())?;
+                    let reply=self.engine.connect_result(self.result_speed());
+                    self.port.write_all(&reply)?;
                     self.port.write_all(&st.held)?;st.held.clear();st.command=false;self.port.flush()?;
                     self.last_input=Instant::now();
                 }
-                Some(ModemAction::Dial{..}|ModemAction::Answer)=>self.reply(b"\r\nERROR\r\n")?,
+                Some(ModemAction::Dial{..}|ModemAction::Answer)=>self.reply(&self.engine.incoming_result(4))?,
                 None=>{},
             }
         }
@@ -129,10 +136,18 @@ impl Write for OnlinePort<'_> {
 impl ModemPort for OnlinePort<'_> {
     fn connect_reply(&mut self) -> String {
         if self.manage_carrier { self.port.set_carrier(true); }
-        match self.client_baud {
-            Some(speed) => format!("\r\nCONNECT {speed}\r\n"),
-            None => "\r\nCONNECT\r\n".to_string(),
+        String::from_utf8_lossy(&self.engine.connect_result(self.result_speed())).into_owned()
+    }
+    fn send_result(&mut self, code:u8)->io::Result<()> {
+        let mut st=self.output.lock().map_err(|_|io::Error::other("online output lock poisoned"))?;
+        if code==3 {
+            // Ending an escaped call discards deferred application bytes.
+            // Avoid a second NO CARRIER from Drop.
+            st.command=false;
+            st.held.clear();
         }
+        self.port.write_all(&self.engine.incoming_result(code))?;
+        self.port.flush()
     }
     fn client_baud(&mut self)->Option<u32>{self.client_baud}
     fn try_clone_modem_port(&self)->io::Result<Box<dyn ModemPort>> {Ok(Box::new(OutputClone{port:self.port.try_clone_modem_port()?,state:self.output.clone()}))}
@@ -148,7 +163,7 @@ impl Drop for OnlinePort<'_> {
         if let Ok(mut st)=self.output.lock() {
             if st.command {
                 st.command=false;st.held.clear();
-                let _=self.port.write_all(b"\r\nNO CARRIER\r\n");let _=self.port.flush();
+                let _=self.port.write_all(&self.engine.incoming_result(3));let _=self.port.flush();
             }
         }
     }

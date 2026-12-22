@@ -1,7 +1,7 @@
 use std::{collections::VecDeque,io::{self,Read,Write},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},thread,time::{Duration,Instant}};
 mod modem_runtime {
  use std::io::{self,Read,Write};
- pub(crate) trait ModemPort:Read+Write+Send { fn try_clone_modem_port(&self)->io::Result<Box<dyn ModemPort>>; fn connect_reply(&mut self)->String {"\r\nCONNECT\r\n".into()} }
+ pub(crate) trait ModemPort:Read+Write+Send { fn try_clone_modem_port(&self)->io::Result<Box<dyn ModemPort>>; fn send_result(&mut self, code:u8)->io::Result<()> {assert_eq!(code,3);self.write_all(b"\r\nNO CARRIER\r\n")?;self.flush()} fn connect_reply(&mut self)->String {"\r\nCONNECT\r\n".into()} }
 }
 #[path="../../../src/modem_console_encoding.rs"] mod modem_console_encoding;
 #[path="../../../src/modem_windows_console.rs"] mod modem_windows_console;

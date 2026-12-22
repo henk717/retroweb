@@ -220,7 +220,7 @@ pub(crate) fn dial_local(
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let Some(reservation) = serial_target(target).and_then(|device| registry.offer(&device)) else {
-        return send(port, b"\r\nBUSY\r\n");
+        return port.send_result(7);
     };
     let call = &reservation.0;
     let alive = || !call.closed() && !stop.load(Ordering::Acquire);
@@ -232,16 +232,16 @@ pub(crate) fn dial_local(
         match port.read(&mut input[..1]) {
             Ok(0) => modem_pause(Duration::from_millis(5)),
             Ok(_) if matches!(input[0], b'\r' | b'\n') => {}
-            Ok(_) => return send(port, b"\r\nNO CARRIER\r\n"),
+            Ok(_) => return port.send_result(3),
             Err(err) if retryable(&err) => {}
             Err(err) if err.kind() == io::ErrorKind::ConnectionAborted => {
-                return send(port, b"\r\nNO CARRIER\r\n");
+                return port.send_result(3);
             }
             Err(err) => return Err(err),
         }
     }
     if !alive() || !call.accepted.load(Ordering::Acquire) {
-        return send(port, b"\r\nNO ANSWER\r\n");
+        return port.send_result(8);
     }
     let reply = port.connect_reply();
     send(port, reply.as_bytes())?;
@@ -264,7 +264,7 @@ pub(crate) fn dial_local(
         }
     }
     call.close();
-    send(port, b"\r\nNO CARRIER\r\n")
+    port.send_result(3)
 }
 
 /// One serial worker owns the port and AT engine throughout ringing, training
@@ -629,13 +629,13 @@ mod tests {
             assert_eq!(engine.register(0), Some(1));
         });
         wait(|| call.accepted.load(Ordering::Acquire));
-        assert!(client.saw(b"\r\n2\r\n"));
+        assert!(client.saw(b"2\r"));
         call.connected.store(true, Ordering::Release);
-        wait(|| client.saw(b"\r\n1\r\n"));
+        wait(|| client.saw(b"14\r"));
         client.dtr.store(false, Ordering::Release);
         wait(|| call.closed());
         worker.join().unwrap();
-        assert!(client.saw(b"\r\n3\r\n"));
+        assert!(client.saw(b"3\r"));
         assert!(!client.carrier.load(Ordering::Acquire));
     }
 

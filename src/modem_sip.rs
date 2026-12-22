@@ -1064,9 +1064,7 @@ impl OutboundClock {
 
 /// Tell the dialler the call is gone, the way a modem does.
 fn write_cleared(port: &mut dyn ModemPort) {
-    let _ = port
-        .write_all(b"\r\nNO CARRIER\r\n")
-        .and_then(|()| port.flush());
+    let _ = port.send_result(3);
 }
 
 /// The domain of a trunk: the configured realm, else the server host.
@@ -1254,7 +1252,7 @@ pub(crate) fn run_sip_dial(
     // The modem speaker plays the real line — the far end's tones and the
     // training sequence, not the canned recording — and mutes at CONNECT
     // like a real modem.
-    let mut monitor = if context.sound {
+    let mut monitor = if context.sound && context.speaker.audible(false) && context.speaker.gain() > 0.0 {
         crate::modem_sound::LineMonitor::start(context.speaker.gain())
     } else {
         None
@@ -1278,7 +1276,7 @@ pub(crate) fn run_sip_dial(
         crate::modem_sound::Dialpad::with_digits(digits)
     });
     if let (Some(mut pad), Some(speaker)) = (dialpad, monitor.as_mut()) {
-        if context.speaker.audible(false) && context.speaker.gain() > 0.0 {
+        if context.speaker.dialpad_audible() {
             while pad.playing() {
                 if stop.load(Ordering::Acquire) {
                     write_cleared(port);
@@ -1625,8 +1623,8 @@ pub(crate) fn run_sip_dial(
         if dsp.line_state() == ModemLineState::Connected && !connected {
             connected = true;
             // Speaker off at carrier, like a real modem.
-            // ATM0 (and no command) closes the speaker when the link trains;
-            // ATM1 leaves it open for the whole call.
+            // ATM1 (and no command) closes the speaker at carrier;
+            // ATM2 leaves it open for the whole call.
             if !context.speaker.audible(true) {
                 monitor = None;
             }

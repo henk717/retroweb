@@ -4,33 +4,11 @@ use std::io::{self,Read,Write};
 use std::sync::{Arc,Mutex};
 use std::sync::atomic::{AtomicBool,AtomicU32,Ordering};
 use std::time::{Duration,Instant};
-mod modem {
- #[derive(Debug,Clone)] pub enum ModemAction { Dial { number: String, tone: bool, return_to_command: bool }, Answer, HangUp, ReturnOnline }
- pub struct CommandReply {pub bytes:Vec<u8>,pub action:Option<ModemAction>}
- #[derive(Default)] pub struct HayesCommandEngine {line:Vec<u8>}
- impl HayesCommandEngine { pub fn feed_byte(&mut self,b:u8)->Option<CommandReply>{
-  if b!=b'\r' {self.line.push(b);return None}
-  let line=std::mem::take(&mut self.line);let raw=line.to_ascii_uppercase();
-  // Same letters the real HayesCommandEngine acts on: AT is the prefix, the first
-  // character after it is the command.
-  let cmd: &[u8] = if raw.starts_with(b"AT") { &raw[2..] } else { &raw };
-  let mut action=None;
-  if let Some(rest)=cmd.strip_prefix(b"D") {
-   let parsed=String::from_utf8_lossy(rest).trim().to_string();
-   if !parsed.is_empty() {
-    let return_to_command=parsed.ends_with(';');
-    let dial=parsed.trim_end_matches(';').to_string();
-    let tone=!dial.starts_with('P');
-    let number=dial.trim_start_matches(['T','t','P','p']).chars().filter(|c|!c.is_ascii_whitespace()).collect();
-    action=Some(ModemAction::Dial{number,tone,return_to_command});
-   }
-  } else if cmd.starts_with(b"A") { action=Some(ModemAction::Answer); }
-  else if cmd.starts_with(b"H")||cmd.starts_with(b"Z") { action=Some(ModemAction::HangUp); }
-  else if cmd.starts_with(b"O") { action=Some(ModemAction::ReturnOnline); }
-  Some(CommandReply{bytes:b"\r\nOK\r\n".to_vec(),action})
- } }
-}
-mod modem_runtime {use std::io::{self,Read,Write}; pub(crate) trait ModemPort:Read+Write+Send {fn try_clone_modem_port(&self)->io::Result<Box<dyn ModemPort>>;fn client_dsr(&mut self)->Option<bool>{None} fn client_baud(&mut self)->Option<u32>{None} fn set_carrier(&mut self,_active:bool){} fn connect_reply(&mut self)->String {match self.client_baud(){Some(n)=>format!("\r\nCONNECT {n}\r\n"),None=>"\r\nCONNECT\r\n".into()}}}}
+extern crate self as serialport;
+pub struct PortInfo { pub port_name:String }
+pub fn available_ports()->Result<Vec<PortInfo>,()> { Ok(Vec::new()) }
+#[path="../src/modem.rs"] mod modem;
+mod modem_runtime {use std::io::{self,Read,Write}; pub(crate) trait ModemPort:Read+Write+Send {fn try_clone_modem_port(&self)->io::Result<Box<dyn ModemPort>>;fn client_dsr(&mut self)->Option<bool>{None} fn client_baud(&mut self)->Option<u32>{None} fn set_carrier(&mut self,_active:bool){} fn send_result(&mut self, code:u8)->io::Result<()> {self.write_all(&crate::modem::HayesCommandEngine::default().incoming_result(code))?;self.flush()} fn connect_reply(&mut self)->String {match self.client_baud(){Some(n)=>format!("\r\nCONNECT {n}\r\n"),None=>"\r\nCONNECT\r\n".into()}}}}
 // The implementation logs through tracing; replace only the macro for this standalone test.
 extern crate self as tracing;
 #[macro_export] macro_rules! debug {($($x:tt)*)=>{}}
@@ -105,4 +83,27 @@ fn dial_or_answer_while_online_is_refused_without_dropping_carrier() {
  assert_eq!(out.windows(9).filter(|w|*w==b"\r\nERROR\r\n").count(),2,"both refused commands must answer ERROR: {out:?}");
  client.send(b"ATO\r");let _=online.read(&mut b);
  assert!(client.output.lock().unwrap().windows(7).any(|w|w==b"CONNECT"),"the session must survive a refused dial");
+}
+
+#[test] fn numeric_win95_connect_and_status_follow_the_at_engine(){
+ let mut port=Fake::new(false);port.baud.store(115200,Ordering::Release);
+ let client=port.clone();let mut engine=modem::HayesCommandEngine::default();
+ assert_eq!(engine.execute_line(b"AT&FE0V0W1&C1&D2S95=47").bytes,b"0\r");
+ let mut online=modem_online::OnlinePort::new(&mut port,&mut engine,115200,false);
+ assert_eq!(online.connect_reply(),"31\r");online.send_result(7).unwrap();
+ assert_eq!(&*client.output.lock().unwrap(),b"7\r");
+ let mut buf=[0;32];std::thread::sleep(Duration::from_millis(1050));
+ client.send(b"+++");let _=online.read(&mut buf);
+ let end=Instant::now()+Duration::from_secs(3);
+ while !client.output.lock().unwrap().ends_with(b"0\r"){assert!(Instant::now()<end);let _=online.read(&mut buf);}
+ client.send(b"ATO\r");let _=online.read(&mut buf);
+ assert!(client.output.lock().unwrap().ends_with(b"31\r"));
+ online.send_result(3).unwrap();drop(online);
+ assert_eq!(&*client.output.lock().unwrap(),b"7\r0\r31\r3\r");
+}
+
+#[test] fn numeric_connect_without_peer_speed_uses_configured_serial_rate(){
+ let mut port=Fake::new(false);let mut engine=modem::HayesCommandEngine::default();
+ engine.execute_line(b"ATV0");let mut online=modem_online::OnlinePort::new(&mut port,&mut engine,57600,false);
+ assert_eq!(online.connect_reply(),"18\r");
 }

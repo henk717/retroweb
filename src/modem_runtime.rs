@@ -38,6 +38,12 @@ pub(crate) trait ModemPort: Read + Write + Send {
 
     /// Null-modem wiring carries local DTR to the peer DCD/DSR.
     fn set_carrier(&mut self, _active: bool) {}
+    /// Send a modem status result, separate from application data.
+    /// Non-Hayes transports retain their original verbose result format.
+    fn send_result(&mut self, code: u8) -> io::Result<()> {
+        self.write_all(&HayesCommandEngine::default().incoming_result(code))?;
+        self.flush()
+    }
     fn connect_reply(&mut self) -> String {
         match self.client_baud().filter(|speed| *speed > 0) {
             Some(speed) => format!("\r\nCONNECT {speed}\r\n"),
@@ -424,7 +430,7 @@ fn handle_modem_byte(
                 let timeout = Duration::from_secs(sip_dial.sip.ring_timeout_seconds.clamp(1, 120));
                 if let Err(err) = crate::modem_inbound::dial_local(port, serial_registry, target, timeout, stop) {
                     tracing::warn!(dial = %number, %err, "local serial dial failed");
-                    let _ = write_result(port, b"NO CARRIER");
+                    let _ = port.send_result(3);
                 }
                 return true;
             }
@@ -453,14 +459,16 @@ fn handle_modem_byte(
                     .as_ref()
                     .or(legacy_program)
                     .is_some_and(|route| route.route_type == "sip");
-            if !is_sip_dial && !crate::modem_sound::play_dial_sound(sound_enabled, stop) {
+            if !is_sip_dial && (stop.load(Ordering::Acquire)
+                || (sip_dial.speaker.audible(false) && sip_dial.speaker.gain() > 0.0
+                    && !crate::modem_sound::play_dial_sound(sound_enabled, stop))) {
                 return false;
             }
             if let Some(route) = explicit_program.or_else(|| legacy_program.cloned()) {
                 if route.route_type == "serial" {
                     // A serial route is never a host executable, even if an
                     // invalid or conflicting configuration reached this branch.
-                    let _ = write_result(port, b"BUSY");
+                    let _ = port.send_result(7);
                     return true;
                 }
                 if route.route_type == "sip" {
@@ -489,12 +497,12 @@ fn handle_modem_byte(
                 };
                 if let Err(err) = result {
                     tracing::warn!(dial = %number, %err, "custom modem dial failed");
-                    let _ = write_result(port, b"NO CARRIER");
+                    let _ = port.send_result(3);
                 }
             } else if matches!(planned, Some(DialKind::Bbs)) {
                 if let Err(err) = crate::bbs::run(port, baud_rate, bbs_data_dir, stop) {
                     tracing::warn!(dial = %number, %err, "BBS session ended with an error");
-                    let _ = write_result(port, b"NO CARRIER");
+                    let _ = port.send_result(3);
                 }
             } else if let Some(DialKind::Sip { target, .. }) = &planned {
                 // The number reaches a SIP destination: the call leaves
@@ -533,7 +541,7 @@ fn handle_modem_byte(
                     stop,
                 ) {
                     tracing::warn!(dial = %number, %err, "PPP session ended with an error");
-                    let _ = write_result(port, b"NO CARRIER");
+                    let _ = port.send_result(3);
                 }
             }
         }
@@ -558,12 +566,12 @@ fn handle_modem_byte(
                 stop,
             ) {
                 tracing::warn!(%err, "answer-mode PPP session ended with an error");
-                let _ = write_result(&mut online, b"NO CARRIER");
+                let _ = online.send_result(3);
             }
         }
         Some(ModemAction::ReturnOnline) => {
             // No suspended data session is retained after an escape sequence yet.
-            let _ = write_result(port, b"NO CARRIER");
+            let _ = port.write_all(&engine.incoming_result(3)).and_then(|()| port.flush());
         }
         Some(ModemAction::HangUp) | None => {}
     }
@@ -608,7 +616,7 @@ pub(crate) fn run_ppp_profile(
     };
     if profile.direct_network && !raw_dial_available(&policy) {
         tracing::info!("raw PPP dial refused: no permitted network path");
-        write_result(port, b"BUSY")?;
+        port.send_result(7)?;
         return Ok(());
     }
     // A configured policy change while probing must not weaken the dial.
@@ -616,7 +624,7 @@ pub(crate) fn run_ppp_profile(
         if let Some((dir, retro_only, state)) = policy_source {
             let current = state.map_or(Some(retro_only), |state| state.settings.try_read().ok().map(|settings| settings.retro_services_only));
             if current.is_none_or(|retro_only| serial_nat::egress::EgressPolicy::load(dir, retro_only) != policy) {
-                write_result(port, b"BUSY")?;
+                port.send_result(7)?;
                 return Ok(());
             }
         }
@@ -823,7 +831,7 @@ pub(crate) fn run_ppp_service_with_policy(
                     tracing::info!(?stats, "PPP peer terminated the session");
                 }
             }
-            write_result(port, b"NO CARRIER")?;
+            port.send_result(3)?;
             return Ok(());
         }
 
@@ -1080,15 +1088,8 @@ pub(crate) fn run_program_dial(
     if stopped {
         return Ok(());
     }
-    port.write_all(b"\r\nNO CARRIER\r\n")?;
+    port.send_result(3)?;
     Ok(())
-}
-
-fn write_result(port: &mut dyn ModemPort, text: &[u8]) -> io::Result<()> {
-    port.write_all(b"\r\n")?;
-    port.write_all(text)?;
-    port.write_all(b"\r\n")?;
-    port.flush()
 }
 
 #[cfg(test)]

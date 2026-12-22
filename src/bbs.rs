@@ -853,7 +853,7 @@ pub(crate) fn run(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
 }
 
 fn finish(s: &mut Session<'_>) -> anyhow::Result<()> {
-    if !s.stop.load(Ordering::Acquire) && !s.port.disconnected() { s.output("\r\nNO CARRIER\r\n")?; }
+    if !s.stop.load(Ordering::Acquire) && !s.port.disconnected() { s.port.send_result(3)?; }
     Ok(())
 }
 

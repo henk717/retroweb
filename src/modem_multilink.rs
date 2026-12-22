@@ -761,8 +761,7 @@ pub(crate) fn dial(
             leg.pipe.ended.store(true, Ordering::Release);
         }
         let _ = port
-            .write_all(b"\r\nNO CARRIER\r\n")
-            .and_then(|_| port.flush());
+            .send_result(3);
         result
     })
 }

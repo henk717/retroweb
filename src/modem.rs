@@ -51,7 +51,7 @@ pub struct HayesCommandEngine {
     /// with no volume command simply runs the speaker at full level.
     speaker_volume: Option<u8>,
     /// Speaker mode as last commanded by `ATM0`-`ATM3`. `None` means never
-    /// commanded, which behaves as `M0`: the speaker is open while the call is
+    /// commanded, which behaves as `M1`: the speaker is open while the call is
     /// being set up and closes once the link is up.
     speaker_mode: Option<u8>,
 }
@@ -257,12 +257,18 @@ impl HayesCommandEngine {
                 }
                 b'I' => {
                     i += 1;
-                    let value = read_optional_digit(commands, &mut i).unwrap_or(0);
+                    let value = read_number(commands, &mut i).unwrap_or(0);
+                    // Compatibility identity, not a limit on the actual modem.
+                    // Win95 hashes normalized ATI responses to select its built-in
+                    // Hayes Optima 288 V.34 + FAX driver (UNIMODEM45B7D789).
+                    // ATI8 is a synthetic compatibility token, not a ROM revision.
+                    // Keep the first lines stable; even small edits change the ID.
                     info.extend_from_slice(match value {
-                        0 => b"RetroWeb Hayes-compatible modem".as_slice(),
-                        1 => b"RETROWEB-56K",
+                        0 => b"28800".as_slice(),
                         2 => b"OK",
-                        3 => b"V.90/V.34",
+                        3 => b"Version 3.5",
+                        7 => b"SMO28800\r\nHayes Optima 288 V.34 + FAX",
+                        8 => b"KWNVTQJV",
                         _ => b"0",
                     });
                     info.extend_from_slice(b"\r\n");
@@ -381,9 +387,36 @@ impl HayesCommandEngine {
     }
 
     pub(crate) fn incoming_connect(&self, baud: u32) -> Vec<u8> {
-        if self.quiet || !self.verbose { return self.format_result(1); }
+        self.connect_result(Some(baud))
+    }
+
+    pub(crate) fn numeric_results(&self) -> bool { !self.verbose }
+
+    pub(crate) fn connect_result(&self, baud: Option<u32>) -> Vec<u8> {
+        if self.quiet { return Vec::new(); }
+        if !self.verbose {
+            // Numeric CONNECT codes from the original Win95 Hayes driver.
+            // Report the known serial (DTE) rate, not the DSP's line rate.
+            let code = if self.x_result == 0 { 1 } else { match baud {
+                Some(1200) => 5, Some(2400) => 10, Some(4800) => 11,
+                Some(9600) => 12, Some(14400) => 13, Some(19200) => 14,
+                Some(28800) => 15, Some(56000) => 17, Some(57600) => 18,
+                Some(64000) => 19, Some(7200) => 24, Some(12000) => 25,
+                Some(16800) => 26, Some(38400) => 28, Some(24000) => 29,
+                Some(33600) => 30, Some(115200) => 31, Some(48000) => 32,
+                Some(26400) => 34, Some(21600) => 60, Some(20800) => 61,
+                Some(41600) => 62, Some(51200) => 63, Some(62400) => 64,
+                Some(230400) => 65, Some(76800) => 101, Some(124800) => 102,
+                Some(153600) => 103, Some(31200) => 104,
+                _ => 1,
+            }};
+            return self.format_result(code);
+        }
         let mut result = vec![self.registers[3], self.registers[4]];
-        let text = if self.x_result == 0 { "CONNECT".to_owned() } else { format!("CONNECT {baud}") };
+        let text = match baud {
+            Some(baud) if self.x_result != 0 => format!("CONNECT {baud}"),
+            _ => "CONNECT".to_owned(),
+        };
         result.extend_from_slice(text.as_bytes());
         result.extend([self.registers[3], self.registers[4]]);
         result
@@ -427,10 +460,9 @@ impl HayesCommandEngine {
             out.push(self.registers[4]);
             out
         } else {
-            let mut out = Vec::from([self.registers[3], self.registers[4]]);
-            out.extend_from_slice(code.to_string().as_bytes());
+            // ATV0 results end in S3 only; no leading CRLF or trailing LF.
+            let mut out = code.to_string().into_bytes();
             out.push(self.registers[3]);
-            out.push(self.registers[4]);
             out
         }
     }
@@ -449,19 +481,9 @@ impl HayesCommandEngine {
         }
     }
 
-    /// Whether the speaker is still open at `moment`, given `ATM`.
-    ///
-    /// `M0` (and no command) keeps the speaker open until the link trains,
-    /// `M1` keeps it open for the whole call, `M2` always mutes it, and `M3` is
-    /// the "off during dial, on once connected" inversion some dialers use.
-    /// `established` means carrier has been detected and the modems are in
-    /// data mode.
+    /// Whether the speaker is open given the standard Hayes ATM setting.
     pub fn speaker_audible(&self, established: bool) -> bool {
-        match self.speaker_mode {
-            None | Some(0) | Some(3) => !established,
-            Some(1) => true,
-            _ => false,
-        }
+        speaker_mode_audible(self.speaker_mode, established)
     }
 
     pub fn speaker_volume_setting(&self) -> Option<u8> {
@@ -476,6 +498,16 @@ impl HayesCommandEngine {
         let last_line = std::mem::take(&mut self.last_line);
         *self = Self::default();
         self.last_line = last_line;
+    }
+}
+
+/// M0 is off, M1 (the default) and M3 play until carrier, and M2
+/// stays open. M3 additionally suppresses the locally generated dial digits.
+pub(crate) fn speaker_mode_audible(mode: Option<u8>, established: bool) -> bool {
+    match mode {
+        None | Some(1 | 3) => !established,
+        Some(2) => true,
+        _ => false,
     }
 }
 
@@ -535,7 +567,7 @@ mod tests {
         let mut modem = HayesCommandEngine::default();
         assert!(modem.feed_byte(b'\r').unwrap().bytes.is_empty());
         assert!(modem.feed_byte(b'\r').unwrap().bytes.is_empty());
-        assert_eq!(run(&mut modem, "ATE1V0").bytes, b"\r\n0\r\n");
+        assert_eq!(run(&mut modem, "ATE1V0").bytes, b"0\r");
         assert_eq!(modem.feed_byte(b'\r').unwrap().bytes, b"\r\n");
         assert_eq!(run(&mut modem, "ATQ1").bytes, b"");
         assert_eq!(modem.feed_byte(b'\r').unwrap().bytes, b"\r\n");
@@ -590,10 +622,14 @@ mod tests {
         assert_eq!(run(&mut modem, "ATL2").bytes, b"\r\nOK\r\n");
         assert_eq!(modem.speaker_volume_setting(), Some(2));
         assert_eq!(modem.speaker_gain(), 0.5);
-        assert_eq!(run(&mut modem, "ATM2").bytes, b"\r\nOK\r\n");
-        assert!(!modem.speaker_audible(false), "M2 must always mute");
+        assert_eq!(run(&mut modem, "ATM0").bytes, b"\r\nOK\r\n");
+        assert!(!modem.speaker_audible(false) && !modem.speaker_audible(true));
         assert_eq!(run(&mut modem, "ATM1").bytes, b"\r\nOK\r\n");
-        assert!(modem.speaker_audible(true), "M1 stays open through data mode");
+        assert!(modem.speaker_audible(false) && !modem.speaker_audible(true));
+        assert_eq!(run(&mut modem, "ATM2").bytes, b"\r\nOK\r\n");
+        assert!(modem.speaker_audible(false) && modem.speaker_audible(true));
+        assert_eq!(run(&mut modem, "ATM3").bytes, b"\r\nOK\r\n");
+        assert!(modem.speaker_audible(false) && !modem.speaker_audible(true));
         assert_eq!(run(&mut modem, "ATL0").bytes, b"\r\nOK\r\n");
         assert_eq!(modem.speaker_gain(), 0.0, "L0 mutes the speaker");
         // Out-of-range values are clamped rather than rejected: a dialer that
@@ -602,6 +638,53 @@ mod tests {
         assert_eq!(modem.speaker_volume_setting(), Some(3));
         run(&mut modem, "ATZ");
         assert_eq!(modem.speaker_volume_setting(), None, "ATZ restores the defaults");
+    }
+
+    #[test]
+    fn optima_legacy_identification() {
+        let mut modem = HayesCommandEngine::default();
+        assert_eq!(run(&mut modem, "ATE0Q0V1").bytes, b"\r\nOK\r\n");
+        // First-line normalization from the Win95 detection log / documented
+        // Unimodem algorithm (US5675831). Verify the intended response checksum
+        // without relying on the original driver being installed on the host.
+        let mut cleaned = Vec::new();
+        for (command, info, normalized) in [
+            ("ATI0", "28800", "28800"),
+            ("ATI1", "0", ""),
+            ("ATI2", "OK", "OK"),
+            ("ATI3", "Version 3.5", "Version"),
+            ("ATI4", "0", ""),
+            ("ATI5", "0", ""),
+            ("ATI6", "0", ""),
+            ("ATI7", "SMO28800\r\nHayes Optima 288 V.34 + FAX", "SMO28800"),
+            ("ATI8", "KWNVTQJV", "KWNVTQJV"),
+            ("ATI9", "0", ""),
+            ("ATI10", "0", ""),
+        ] {
+            let reply = run(&mut modem, command);
+            assert_eq!(reply.bytes, format!("{info}\r\n\r\nOK\r\n").as_bytes());
+            assert_eq!(reply.action, None);
+            cleaned.extend_from_slice(normalized.as_bytes());
+        }
+        let reply = run(&mut modem, "AT%V");
+        assert_eq!(reply.bytes, b"\r\nERROR\r\n");
+        cleaned.extend_from_slice(b"\r\nERROR");
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xedb88320 & (0u32.wrapping_sub(crc & 1)));
+                }
+            }
+            !crc
+        }
+        // Calibrated against the user's unpatched Windows 95 MODEMDET.TXT.
+        assert_eq!(crc32(b"RetroWebHayes-compatiblemodemRETROWE-OK/RETROWE-\r\nERROR"), 0xa2be34b9);
+        assert_eq!(crc32(&cleaned), 0x45b7d789);
+        // Original Win95 driver initialization must still be accepted.
+        assert_eq!(run(&mut modem, "AT&FE0V0W1&C1&D2S95=47").bytes, b"0\r");
+        assert_eq!(modem.register(95), Some(47));
     }
 
     #[test]
@@ -615,9 +698,31 @@ mod tests {
     #[test]
     fn echo_quiet_and_numeric_result_modes() {
         let mut modem = HayesCommandEngine::default();
-        assert_eq!(run(&mut modem, "ATE0V0").bytes, b"\r\n0\r\n");
+        assert_eq!(run(&mut modem, "ATE0V0").bytes, b"0\r");
         assert_eq!(run(&mut modem, "ATQ1").bytes, Vec::<u8>::new());
         assert_eq!(run(&mut modem, "AT").bytes, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn win95_numeric_connect_and_status_results() {
+        let mut modem = HayesCommandEngine::default();
+        assert_eq!(run(&mut modem, "AT&FE0V0W1&C1&D2S95=47").bytes, b"0\r");
+        for (rate, expected) in [(115200, b"31\r".as_slice()), (57600, b"18\r"),
+                                (56000, b"17\r"), (19200, b"14\r"), (31200, b"104\r")] {
+            assert_eq!(modem.connect_result(Some(rate)), expected);
+        }
+        assert_eq!(modem.connect_result(None), b"1\r"); // generic CONNECT
+        assert_eq!(modem.incoming_result(7), b"7\r");
+        assert_eq!(modem.incoming_result(3), b"3\r");
+        assert_eq!(modem.incoming_ring().0, b"2\r");
+        assert_eq!(run(&mut modem, "ATX0").bytes, b"0\r");
+        assert_eq!(modem.connect_result(Some(115200)), b"1\r");
+        assert_eq!(run(&mut modem, "ATQ1").bytes, b"");
+        assert_eq!(modem.connect_result(Some(115200)), b"");
+        assert_eq!(modem.incoming_result(3), b"");
+        assert_eq!(run(&mut modem, "ATQ0V1X4").bytes, b"\r\nOK\r\n");
+        assert_eq!(modem.connect_result(Some(56000)), b"\r\nCONNECT 56000\r\n");
+        assert_eq!(modem.connect_result(None), b"\r\nCONNECT\r\n");
     }
 
     #[test]
