@@ -290,6 +290,53 @@ enum TcpState {
     TimeWait(Instant),
 }
 
+/// A session-wide, ACK-clocked window for confirmed SIP bearers.  Increase
+/// at most once per 250 ms and only after a full useful flight was ACKed.
+/// A loss cuts the window and freezes growth for ten seconds; the existing
+/// persistent-stall detector may still latch the stricter pacing policy.
+struct AdaptiveWindow {
+    segments: usize,
+    ceiling: usize,
+    acknowledged: usize,
+    next_growth: Instant,
+    recovery_until: Option<Instant>,
+}
+impl AdaptiveWindow {
+    fn ceiling(links: usize, bps: u32) -> usize {
+        let segments = (bps as usize / 8 / usize::from(MAX_BRIDGE_MSS)).max(MAX_IN_FLIGHT_SEGS);
+        segments.min((4 * links.clamp(1, 8)).max(12))
+            .min(MAX_SND_BUF / usize::from(MAX_BRIDGE_MSS))
+    }
+    fn new(links: usize, bps: u32, now: Instant) -> Self {
+        Self { segments: MAX_IN_FLIGHT_SEGS, ceiling: Self::ceiling(links, bps),
+            acknowledged: 0, next_growth: now + Duration::from_millis(250), recovery_until: None }
+    }
+    fn capacity(&mut self, links: usize, bps: u32) {
+        self.ceiling = Self::ceiling(links, bps);
+        self.segments = self.segments.min(self.ceiling);
+        self.acknowledged = 0;
+    }
+    fn acknowledge(&mut self, bytes: usize, mss: usize, now: Instant) {
+        if now < self.next_growth { return; }
+        self.acknowledged = self.acknowledged.saturating_add(bytes);
+        if self.acknowledged >= self.segments * mss && self.segments < self.ceiling {
+            self.segments += 1;
+            self.acknowledged = 0;
+            self.next_growth = now + Duration::from_millis(250);
+        }
+    }
+    fn loss(&mut self, now: Instant) {
+        // Losses within the same recovery period cannot repeatedly halve
+        // the window. Extend the quiet period, however.
+        if self.recovery_until.is_none_or(|until| now >= until) {
+            self.segments = (self.segments / 2).max(MAX_IN_FLIGHT_SEGS);
+        }
+        self.acknowledged = 0;
+        self.next_growth = now + Duration::from_secs(10);
+        self.recovery_until = Some(self.next_growth);
+    }
+}
+
 struct TcpConn {
     key: ConnKey,
     state: TcpState,
@@ -319,6 +366,7 @@ struct TcpConn {
 
     // Per-session adaptive policy; ordinary serial clients keep defaults.
     max_in_flight_segs: usize,
+    defer_tx: bool,
     initial_rto: Duration,
     // Timers and retransmission state.
     rto: Duration,
@@ -616,6 +664,8 @@ pub struct TcpProxy {
     max_in_flight_segs: usize,
     /// None preserves ordinary serial/SLIP behaviour.
     paced_link_budget: Option<usize>,
+    adaptive_window: Option<AdaptiveWindow>,
+    serial_protected: bool,
     paced_cursor: usize,
     verbose: bool,
     forwards: Vec<BoundForward>,
@@ -784,6 +834,8 @@ impl TcpProxy {
             initial_rto: INITIAL_RTO,
             max_in_flight_segs: MAX_IN_FLIGHT_SEGS,
             paced_link_budget: None,
+            adaptive_window: None,
+            serial_protected: false,
             paced_cursor: 0,
             verbose,
             forwards: bound,
@@ -795,6 +847,59 @@ impl TcpProxy {
 
     pub fn our_mss(&self) -> u16 {
         self.our_mss
+    }
+
+    fn set_window(&mut self, segments: usize, defer_tx: bool) {
+        self.max_in_flight_segs = segments;
+        for conn in self.conns.values_mut() {
+            conn.max_in_flight_segs = segments;
+            conn.defer_tx = defer_tx;
+        }
+    }
+
+    fn defers_tx(&self) -> bool {
+        self.paced_link_budget.is_some() || self.adaptive_window.is_some() || self.serial_protected
+    }
+
+    fn shared_window_budget(&self) -> Option<usize> {
+        self.paced_link_budget.or_else(|| self.defers_tx().then_some(
+            self.max_in_flight_segs * usize::from(self.our_mss)))
+    }
+
+    /// Only known SIP DSP transports may opt into upward adaptation.
+    /// A physical or unknown member disables it; a latched stall policy wins.
+    pub(crate) fn set_sip_window_members(&mut self, links: usize, bps: u32, now: Instant) {
+        if self.paced_link_budget.is_some() || self.serial_protected { return; }
+        if links == 0 {
+            if self.adaptive_window.take().is_some() {
+                self.set_window(MAX_IN_FLIGHT_SEGS, false);
+            }
+            return;
+        }
+        let newly_enabled = self.adaptive_window.is_none();
+        let window = self.adaptive_window.get_or_insert_with(|| AdaptiveWindow::new(links, bps, now));
+        if window.ceiling != AdaptiveWindow::ceiling(links, bps) { window.capacity(links, bps); }
+        let segments = window.segments;
+        if newly_enabled || self.max_in_flight_segs != segments {
+            self.set_window(segments, true);
+        }
+    }
+
+    /// Existing serial stall detector only. Never undo this for the session.
+    pub(crate) fn protect_serial_after_stall(&mut self) {
+        if self.paced_link_budget.is_some() || self.serial_protected { return; }
+        self.adaptive_window = None;
+        self.serial_protected = true;
+        self.set_window(2, true);
+    }
+
+    fn window_feedback(&mut self, bytes: usize, lost: bool, now: Instant) {
+        if let Some(window) = self.adaptive_window.as_mut() {
+            if lost { window.loss(now); }
+            else { window.acknowledge(bytes, usize::from(self.our_mss), now); }
+            let segments = window.segments;
+            if segments != self.max_in_flight_segs { self.set_window(segments, true); }
+        }
     }
 
     pub(crate) fn sip_pacing_enabled(&self) -> bool {
@@ -844,11 +949,11 @@ impl TcpProxy {
     }
 
     fn configure_sip_pacing(&mut self, budget: usize, segments: usize, floor: Duration, now: Instant) -> Duration {
+        self.adaptive_window = None;
         self.paced_link_budget = Some(budget);
         self.initial_rto = self.initial_rto.max(floor);
-        self.max_in_flight_segs = segments;
+        self.set_window(segments, true);
         for conn in self.conns.values_mut() {
-            conn.max_in_flight_segs = segments;
             if conn.initial_rto < self.initial_rto {
                 conn.initial_rto = self.initial_rto;
                 conn.rto = conn.rto.max(conn.initial_rto);
@@ -1027,6 +1132,8 @@ impl TcpProxy {
             return;
         }
 
+        let mut acknowledged = 0;
+        let mut lost = false;
         let mut remove = false;
         let our_mss = self.our_mss;
         if let Some(conn) = self.conns.get_mut(&key) {
@@ -1086,7 +1193,7 @@ impl TcpProxy {
                                     conn.send_rst(emit_ip);
                                     remove = true;
                                 } else {
-                                    if conn.max_in_flight_segs == MAX_IN_FLIGHT_SEGS {
+                                    if !conn.defer_tx {
                                         conn.transmit_pending(now, usize::MAX, emit_ip);
                                     }
                                 }
@@ -1149,13 +1256,23 @@ impl TcpProxy {
                     | TcpState::FinWait2
                     | TcpState::Closing
                     | TcpState::LastAck => {
+                        let flight = conn.snd_nxt.wrapping_sub(conn.snd_una) as usize;
+                        let pending_data = flight.min(conn.snd_buf.len());
+                        let backed_up = conn.snd_buf.len() > flight;
+                        let before = conn.snd_una;
+                        let before_dups = conn.dup_acks;
                         if !process_established_segment(conn, seg, our_mss, now, emit_ip) {
                             remove = true;
                         }
+                        if backed_up {
+                            acknowledged = (conn.snd_una.wrapping_sub(before) as usize).min(pending_data);
+                        }
+                        lost = pending_data > 0 && before_dups < 3 && conn.dup_acks >= 3;
                     }
                 }
             }
         }
+        if acknowledged > 0 || lost { self.window_feedback(acknowledged, lost, now); }
 
         if remove {
             self.conns.remove(&key);
@@ -1302,6 +1419,7 @@ impl TcpProxy {
             host_write_shutdown: false,
             last_adv_wnd: OUR_RCV_BUF_CAP as u16,
             max_in_flight_segs: self.max_in_flight_segs,
+            defer_tx: self.defers_tx(),
             initial_rto: self.initial_rto,
             rto: self.initial_rto,
             retries: 0,
@@ -1389,7 +1507,7 @@ impl TcpProxy {
                 if self.conns.contains_key(&key) {continue}
                 let Ok((stream,_))=connect_nonblocking(listener) else {continue};
                 let iss=self.next_isn();
-                let mut conn=TcpConn {key,state:TcpState::SynSent,stream:Some(stream),socks:None,snd_una:iss,snd_nxt:iss.wrapping_add(1),rcv_nxt:0,peer_wnd:0,eff_mss:usize::from(self.our_mss),snd_buf:VecDeque::new(),to_host:VecDeque::new(),host_eof:false,fin_sent:false,fin_acked:false,guest_fin_rcvd:false,host_write_shutdown:false,last_adv_wnd:OUR_RCV_BUF_CAP as u16,max_in_flight_segs:self.max_in_flight_segs,initial_rto:self.initial_rto,rto:self.initial_rto,retries:0,rtx_deadline:Some(now+self.initial_rto),persist_deadline:None,dup_acks:0,created_at:now,last_active:now};
+                let mut conn=TcpConn {key,state:TcpState::SynSent,stream:Some(stream),socks:None,snd_una:iss,snd_nxt:iss.wrapping_add(1),rcv_nxt:0,peer_wnd:0,eff_mss:usize::from(self.our_mss),snd_buf:VecDeque::new(),to_host:VecDeque::new(),host_eof:false,fin_sent:false,fin_acked:false,guest_fin_rcvd:false,host_write_shutdown:false,last_adv_wnd:OUR_RCV_BUF_CAP as u16,max_in_flight_segs:self.max_in_flight_segs,defer_tx:self.defers_tx(),initial_rto:self.initial_rto,rto:self.initial_rto,retries:0,rtx_deadline:Some(now+self.initial_rto),persist_deadline:None,dup_acks:0,created_at:now,last_active:now};
                 let syn=conn.build_seg(FLAG_SYN,iss,Some(self.our_mss),&[]);
                 emit_ip(key.remote_ip,key.guest_ip,PROTO_TCP,&syn);
                 self.conns.insert(key,conn);
@@ -1450,6 +1568,7 @@ impl TcpProxy {
                 host_write_shutdown: false,
                 last_adv_wnd: OUR_RCV_BUF_CAP as u16,
                 max_in_flight_segs: self.max_in_flight_segs,
+            defer_tx: self.defers_tx(),
                 initial_rto: self.initial_rto,
                 rto: self.initial_rto,
                 retries: 0,
@@ -1477,7 +1596,9 @@ impl TcpProxy {
 
         let mut keys: Vec<_> = self.conns.keys().copied().collect();
         let mut link_budget = usize::MAX;
-        if let Some(cap) = self.paced_link_budget {
+        let shared_budget = self.shared_window_budget();
+        let mut window_loss = false;
+        if let Some(cap) = shared_budget {
             let in_flight = self.conns.values().fold(0usize, |total, c|
                 total.saturating_add(c.snd_nxt.wrapping_sub(c.snd_una) as usize));
             link_budget = cap.saturating_sub(in_flight);
@@ -1603,7 +1724,7 @@ impl TcpProxy {
             }
             let before = conn.snd_nxt;
             conn.transmit_pending(now, link_budget, &mut emit_ip);
-            if self.paced_link_budget.is_some() {
+            if shared_budget.is_some() {
                 link_budget = link_budget.saturating_sub(conn.snd_nxt.wrapping_sub(before) as usize);
             }
 
@@ -1621,6 +1742,7 @@ impl TcpProxy {
                         dead.push(key);
                         continue;
                     }
+                    window_loss |= !conn.snd_buf.is_empty() && conn.snd_una != conn.snd_nxt;
                     conn.retries += 1;
                     conn.rto = (conn.rto * 2).min(MAX_RTO.max(conn.initial_rto));
                     conn.rtx_deadline = Some(now + conn.rto);
@@ -1645,6 +1767,7 @@ impl TcpProxy {
             }
         }
 
+        if window_loss { self.window_feedback(0, true, now); }
         for k in dead {
             self.conns.remove(&k);
         }
@@ -1779,7 +1902,7 @@ where
         conn.send_rst(emit_ip);
         return false;
     }
-    if conn.max_in_flight_segs == MAX_IN_FLIGHT_SEGS {
+    if !conn.defer_tx {
         conn.transmit_pending(now, usize::MAX, emit_ip);
     }
 
@@ -1897,10 +2020,78 @@ mod tests {
             eff_mss:usize::from(proxy.our_mss),snd_buf:VecDeque::from(vec![0x41;10000]),
             to_host:VecDeque::new(),host_eof:false,fin_sent:false,fin_acked:false,
             guest_fin_rcvd:false,host_write_shutdown:false,last_adv_wnd:OUR_RCV_BUF_CAP as u16,
-            max_in_flight_segs:proxy.max_in_flight_segs,initial_rto:proxy.initial_rto,rto:proxy.initial_rto,
+            max_in_flight_segs:proxy.max_in_flight_segs,defer_tx:proxy.defers_tx(),initial_rto:proxy.initial_rto,rto:proxy.initial_rto,
             retries:0,rtx_deadline:None,persist_deadline:None,dup_acks:0,
             created_at:now,last_active:now,
         }
+    }
+
+    #[test]
+    fn adaptive_window_grows_only_on_ack_progress_and_recovers_slowly() {
+        let start = Instant::now();
+        let mut proxy = pacing_test_proxy();
+        let conn = pacing_test_conn(&proxy, 1000, start);
+        let key = conn.key;
+        proxy.conns.insert(key, conn);
+        proxy.window_feedback(65536, false, start);
+        assert_eq!(proxy.max_in_flight_segs, 4); // no SIP capability
+        proxy.set_sip_window_members(8, 448_000, start);
+        assert!(proxy.conns[&key].defer_tx);
+        assert!(!proxy.sip_pacing_enabled());
+        proxy.window_feedback(65536, false, start);
+        assert_eq!(proxy.max_in_flight_segs, 4); // no immediate jump
+        for i in 1..=28 {
+            proxy.window_feedback(65536, false, start + Duration::from_millis(i * 250));
+        }
+        assert_eq!(proxy.max_in_flight_segs, 32);
+        assert_eq!(proxy.shared_window_budget(), Some(32 * 512));
+        let loss = start + Duration::from_secs(8);
+        proxy.window_feedback(0, true, loss);
+        assert_eq!(proxy.max_in_flight_segs, 16);
+        proxy.window_feedback(0, true, loss + Duration::from_secs(1));
+        assert_eq!(proxy.max_in_flight_segs, 16); // same recovery episode
+        proxy.window_feedback(65536, false, loss + Duration::from_secs(10));
+        assert_eq!(proxy.max_in_flight_segs, 16); // quiet period extended
+        proxy.window_feedback(65536, false, loss + Duration::from_secs(11));
+        assert_eq!(proxy.max_in_flight_segs, 17);
+        proxy.set_sip_window_members(2, 112_000, loss + Duration::from_secs(12));
+        assert_eq!(proxy.max_in_flight_segs, 12);
+        // A retrain to a low rate shrinks immediately, but never grows
+        // a real serial window beyond its original limit.
+        proxy.set_sip_window_members(1, 9600, loss + Duration::from_secs(12));
+        assert_eq!(proxy.max_in_flight_segs, 4);
+        proxy.window_feedback(65536, false, loss + Duration::from_secs(13));
+        assert_eq!(proxy.max_in_flight_segs, 4);
+        proxy.set_sip_window_members(0, 0, loss + Duration::from_secs(13));
+        assert_eq!(proxy.max_in_flight_segs, 4);
+        assert!(!proxy.conns[&key].defer_tx); // mixed/physical is conservative
+        proxy.protect_serial_after_stall();
+        assert_eq!(proxy.shared_window_budget(), Some(1024));
+        assert!(!proxy.sip_pacing_enabled());
+        proxy.set_sip_window_members(8, 448_000, loss + Duration::from_secs(14));
+        proxy.window_feedback(65536, false, loss + Duration::from_secs(30));
+        assert_eq!(proxy.max_in_flight_segs, 2); // physical stall latch
+    }
+
+    #[test]
+    fn healthy_sip_window_is_shared_and_existing_pacing_gate_wins() {
+        let now = Instant::now();
+        let mut proxy = pacing_test_proxy();
+        proxy.set_sip_window_members(1, 56_000, now);
+        for port in [1000, 1001, 1002] {
+            let conn = pacing_test_conn(&proxy, port, now);
+            proxy.conns.insert(conn.key, conn);
+        }
+        let mut sent = 0;
+        proxy.poll(now, |s,d,_,seg| sent += TcpSegment::parse(s,d,seg).unwrap().payload.len());
+        assert_eq!(sent, 4 * 512);
+        proxy.window_feedback(4096, false, now + Duration::from_secs(1));
+        assert_eq!(proxy.max_in_flight_segs, 5);
+        proxy.enable_sip_pacing(56_000, now + Duration::from_secs(2));
+        assert!(proxy.sip_pacing_enabled());
+        proxy.set_sip_window_members(8, 448_000, now + Duration::from_secs(20));
+        proxy.window_feedback(65536, false, now + Duration::from_secs(21));
+        assert_eq!(proxy.max_in_flight_segs, 2);
     }
 
     #[test]

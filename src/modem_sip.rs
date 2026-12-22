@@ -232,6 +232,8 @@ impl ModemPort for DspPort {
 
     fn disconnected(&self) -> bool { self.pipe.closed.load(Ordering::Acquire) }
 
+    fn sip_ppp_bps(&self) -> Option<u32> { Some(self.pipe.negotiated_tx_bps()) }
+
     fn enable_sip_ppp_pacing(&mut self) -> Option<u32> {
         self.pipe.adaptive_ppp_pacing.store(true, Ordering::Release);
         Some(self.pipe.negotiated_tx_bps())

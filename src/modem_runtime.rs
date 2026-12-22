@@ -35,6 +35,8 @@ pub(crate) trait ModemPort: Read + Write + Send {
     /// negotiated transmit bitrate. Physical serial ports keep their
     /// existing chunk-and-sleep path.
     fn enable_sip_ppp_pacing(&mut self) -> Option<u32> { None }
+    /// A read-only capability probe; does not activate the workaround.
+    fn sip_ppp_bps(&self) -> Option<u32> { None }
 
     /// Null-modem wiring carries local DTR to the peer DCD/DSR.
     fn set_carrier(&mut self, _active: bool) {}
@@ -714,6 +716,9 @@ pub(crate) fn run_ppp_service_with_policy(
     let mut bridge = Bridge::new(config)?;
     bridge.set_browservice_port(browservice_port);
     let session_started = Instant::now();
+    if let Some(bps) = port.sip_ppp_bps() {
+        bridge.set_sip_window_members(1, profile.map_or(bps, |p| p.down_bps.min(bps)), session_started);
+    }
     let mut no_ip_warning_logged = false;
     let connect = port.connect_reply();
     port.write_all(connect.as_bytes())?;
@@ -757,6 +762,9 @@ pub(crate) fn run_ppp_service_with_policy(
             bridge.feed_serial_bytes(&pending_from_client, now);
         }
 
+        if let Some(bps) = port.sip_ppp_bps() {
+            bridge.set_sip_window_members(1, profile.map_or(bps, |p| p.down_bps.min(bps)), now);
+        }
         bridge.poll_network(now);
         if !serial_pacing && bridge.needs_serial_pacing() {
             serial_pacing = true;
@@ -767,6 +775,8 @@ pub(crate) fn run_ppp_service_with_policy(
                 let rto = bridge.enable_sip_tcp_pacing(effective_bps, now);
                 tracing::info!(bps, effective_bps, tcp_retry_ms = rto.as_millis() as u64,
                     "PPP adaptive SIP data pacing enabled");
+            } else {
+                bridge.protect_serial_after_stall();
             }
         }
         let lcp_is_up = bridge.ppp().is_some_and(|ppp| ppp.is_lcp_up());

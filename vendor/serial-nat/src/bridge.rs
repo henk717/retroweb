@@ -193,6 +193,14 @@ impl Bridge {
         self.tcp.update_multilink_sip_pacing(rates, now)
     }
 
+    pub fn set_sip_window_members(&mut self, links: usize, bps: u32, now: Instant) {
+        self.tcp.set_sip_window_members(links, bps, now);
+    }
+
+    pub fn protect_serial_after_stall(&mut self) {
+        self.tcp.protect_serial_after_stall();
+    }
+
     pub fn sip_tcp_pacing_enabled(&self) -> bool {
         self.tcp.sip_pacing_enabled()
     }

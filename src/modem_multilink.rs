@@ -1038,6 +1038,7 @@ impl Drop for BundleKey {
 struct Member {
     peer: Peer,
     queue: LinkQueue,
+    sip_bps: Option<u32>,
     paced_bps: Option<u32>,
     scheduled_until: Instant,
 }
@@ -1053,6 +1054,7 @@ struct Bundle {
     closed: bool,
     profile: Option<LinkProfile>,
     downstream_overflow: bool,
+    physical_serial_pacing: bool,
     tx_packets: u64,
     tx_fragments: u64,
     tx_drops: u64,
@@ -1106,6 +1108,7 @@ fn join_bundle(
     let member = Member {
         peer: peer.clone(),
         queue: LinkQueue::new(id),
+        sip_bps: None,
         paced_bps: None,
         scheduled_until: now,
     };
@@ -1163,6 +1166,7 @@ fn join_bundle(
         closed: false,
         profile,
         downstream_overflow: false,
+        physical_serial_pacing: false,
         tx_packets: 0,
         tx_fragments: 0,
         tx_drops: 0,
@@ -1309,6 +1313,15 @@ impl Bundle {
         for p in packets {
             self.bridge.feed_serial_bytes(&wire(&p), now);
         }
+        // Never increase the flight for a physical or unknown bearer.
+        // Confirm every member independently; a departure lowers the cap.
+        let sip_members = if self.members.values().all(|m| m.sip_bps.is_some()) {
+            self.members.len()
+        } else { 0 };
+        let sip_bps = self.members.values().filter_map(|m| m.sip_bps)
+            .map(|bps| self.profile.map_or(bps, |p| p.down_bps.min(bps)))
+            .fold(0u32, u32::saturating_add);
+        self.bridge.set_sip_window_members(sip_members, sip_bps, now);
         self.bridge.poll_network(now);
         let output = self.bridge.take_tx_bytes();
         let frames = self.decoder.push_bytes(&output);
@@ -1398,6 +1411,7 @@ pub(crate) fn serve_inbound(
     let start = Instant::now();
     let mut checked = start;
     let mut sip_pacing = false;
+    let mut serial_pacing = false;
     let mut membership: Option<Membership> = None;
     let mut bridge = Some(bridge);
     let mut input = [0u8; 4096];
@@ -1476,7 +1490,7 @@ pub(crate) fn serve_inbound(
         }
         if let Some(m) = &membership {
             let frames = up_decoder.push_bytes(&up_queue.take_ready(Instant::now()));
-            let (out, serial_pacing) = {
+            let out = {
                 let mut b = m
                     .bundle
                     .lock()
@@ -1485,15 +1499,17 @@ pub(crate) fn serve_inbound(
                     return Ok(());
                 }
                 let now = Instant::now();
+                b.members.get_mut(&m.id).unwrap().sip_bps = port.sip_ppp_bps();
                 b.pump(Some(m.id), frames, now);
                 if !sip_pacing {
                     sip_pacing = b.enable_member_sip_pacing(m.id, port, now);
                 }
-                let pacing = b.bridge.needs_serial_pacing() || b.bridge.sip_tcp_pacing_enabled();
-                (
-                    b.members.get_mut(&m.id).unwrap().queue.take_ready(now),
-                    pacing,
-                )
+                serial_pacing |= b.bridge.needs_serial_pacing() || b.bridge.sip_tcp_pacing_enabled() || b.physical_serial_pacing;
+                if serial_pacing && !sip_pacing && port.sip_ppp_bps().is_none() {
+                    b.physical_serial_pacing = true;
+                    b.bridge.protect_serial_after_stall();
+                }
+                b.members.get_mut(&m.id).unwrap().queue.take_ready(now)
             };
             // Preserve the upstream adaptive pacing for older serial clients
             // when the bundle's shared TCP proxy identifies that need.
