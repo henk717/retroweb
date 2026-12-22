@@ -206,16 +206,24 @@ impl HayesCommandEngine {
                         let return_to_command = raw_dial.ends_with(';');
                         let dial = raw_dial.trim_end_matches(';').to_string();
                         let tone = !dial.to_ascii_uppercase().starts_with('P') && self.tone_dial;
-                        let number = dial
+                        let number: String = dial
                             .trim_start_matches(['T', 't', 'P', 'p'])
                             .chars()
                             .filter(|ch| !ch.is_ascii_whitespace())
                             .collect();
-                        action = Some(ModemAction::Dial {
-                            number,
-                            tone,
-                            return_to_command,
-                        });
+                        if number.is_empty() {
+                            // ATDT; (or ATDP;) is a dial preparation command.
+                            // Return to command mode without routing an empty
+                            // number to the catch-all PPP profile.
+                            action = None;
+                            error |= !return_to_command;
+                        } else {
+                            action = Some(ModemAction::Dial {
+                                number,
+                                tone,
+                                return_to_command,
+                            });
+                        }
                     }
                     i = commands.len();
                 }
@@ -583,6 +591,29 @@ mod tests {
         assert_eq!(reply.bytes, b"\r\nOK\r\n");
         assert!(modem.echo_enabled());
         assert_eq!(run(&mut modem, "AT").bytes, b"\r\nOK\r\n");
+    }
+
+    #[test]
+    fn empty_dial_preparation_does_not_start_a_call() {
+        let mut modem = HayesCommandEngine::default();
+        for command in ["ATDT;", "ATDP;", "ATD;", "ATDT ;", "atdt;"] {
+            let reply = run(&mut modem, command);
+            assert_eq!(reply.bytes, b"\r\nOK\r\n", "{command}");
+            assert_eq!(reply.action, None, "{command}");
+        }
+        let reply = run(&mut modem, "ATDT");
+        assert_eq!(reply.bytes, b"\r\nERROR\r\n");
+        assert_eq!(reply.action, None);
+        let reply = run(&mut modem, "ATDT3200");
+        assert!(reply.bytes.is_empty());
+        assert_eq!(
+            reply.action,
+            Some(ModemAction::Dial {
+                number: "3200".into(),
+                tone: true,
+                return_to_command: false,
+            })
+        );
     }
 
     #[test]
