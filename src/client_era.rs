@@ -16,7 +16,8 @@ pub(crate) fn windows_archive_year(user_agent: Option<&str>) -> Option<&'static 
             // NT 5.2 identifies both XP x64 and Server 2003; user-agent alone
             // cannot reliably distinguish them, so treat it as the XP family.
             (5, _) => Some("2004"),
-            (6.., _) => Some("2007"),
+            (6, 0) => Some("2007"),
+            (6.., _) => Some("2010"),
         };
     }
     if ua.contains("windows 3.") || ua.contains("windows 3 ") || ua.contains("win16") || ua.contains("windows 95") || ua.contains("win95") {
@@ -28,8 +29,17 @@ pub(crate) fn windows_archive_year(user_agent: Option<&str>) -> Option<&'static 
     if ua.contains("windows xp") || ua.contains("winxp") {
         return Some("2004");
     }
-    if ["windows vista", "windows 7", "windows 8", "windows 10", "windows 11"].iter().any(|s| ua.contains(s)) {
+    if ua.contains("windows vista") {
         return Some("2007");
+    }
+    if ["windows 7", "windows 8", "windows 10", "windows 11"].iter().any(|s| ua.contains(s)) {
+        return Some("2010");
+    }
+    if ua.contains("android") {
+        return Some("2010");
+    }
+    if ua.contains("linux") {
+        return Some("2004");
     }
     None
 }
@@ -52,8 +62,14 @@ mod tests {
             ("Mozilla/4.0 (compatible; MSIE 6.0; Windows XP)", Some("2004")),
             ("Mozilla/4.0 (compatible; MSIE 6.0; WinXP)", Some("2004")),
             ("Mozilla/5.0 (Windows NT 6.0; WOW64)", Some("2007")),
-            ("Mozilla/5.0 (Windows NT 10.0; Win64; x64)", Some("2007")),
-            ("Mozilla/5.0 (X11; Linux x86_64)", None),
+            ("Mozilla/5.0 (Windows NT 6.1)", Some("2010")),
+            ("Mozilla/5.0 (Windows NT 6.2)", Some("2010")),
+            ("Mozilla/5.0 (Windows NT 10.0; Win64; x64)", Some("2010")),
+            ("Mozilla/5.0 (Windows Vista)", Some("2007")),
+            ("Mozilla/5.0 (Windows 7)", Some("2010")),
+            ("Mozilla/5.0 (X11; Linux x86_64)", Some("2004")),
+            ("Mozilla/5.0 (X11; Linux i686)", Some("2004")),
+            ("Mozilla/5.0 (Linux; Android 13)", Some("2010")),
             ("Mozilla/4.0 (compatible; MSIE 5.0; Win32)", None),
             ("Mozilla/5.0 (Windows NT nonsense)", None),
         ] { assert_eq!(windows_archive_year(Some(ua)), expected, "{ua}"); }
