@@ -304,6 +304,10 @@ static int dsp_open(dsp_t *dsp, int role, int alaw, int tx_level,
     /* Echo delay: the gateway has no analogue loop to measure. */
     cfg.echo_delay = 0;
 
+    /* Prefer interoperable full training over V.92 Quick Connect.
+     * Keep V.92 modulation available, including normal V.90/V.34 fallback. */
+    if (cfg.role == V90M_ROLE_ANSWER) cfg.modulations |= V90M_OPT_NO_QC;
+
     dsp->modem = v90m_create(&cfg, &err);
     if (!dsp->modem) {
         fprintf(stderr, "retroweb-modem-dsp: v90m_create failed (%d)\n", err);

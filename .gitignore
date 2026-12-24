@@ -4,7 +4,7 @@
 /ape-overrides
 /rust-toolchain.toml
 /config.toml
-
+*.patch
 # Per-instance state the node creates on first run: caches, the generated HTTPS
 # CA and its key, mail boxes, accounts, sessions and door installs.
 /data/cache/
