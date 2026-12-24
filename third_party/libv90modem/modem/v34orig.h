@@ -27,6 +27,7 @@ typedef struct {
     v34dx_putbit_fn putbit; /* data received */
     void *user;
     int k56_off;            /* K56flex agreed by V.8bis: INFO1c's offset (p2call_cfg.k56_off) */
+    int noisy_rt;           /* (0.9.0, #30) the training watch (v34dx_cfg.noisy_rt) */
     struct v34srch *srch;   /* (0.9.0, #26) the echo search's state (v34dx_cfg.srch), the
                                owner's; NULL: none */
 } v34orig_cfg;
@@ -71,6 +72,8 @@ typedef struct {
 
 void    v34orig_init(v34orig_t *o, const v34orig_cfg *cfg);
 int16_t v34orig_tick(v34orig_t *o, int16_t rx);
+/* (0.9.0, #68) with the receiver's slip watch in sl, or NULL (v34dx_tick_slip) */
+int16_t v34orig_tick_slip(v34orig_t *o, int16_t rx, v34slip_t *sl);
 /* data signalling rates in bit/s, 0 outside data mode: tx = call -> answer */
 int     v34orig_tx_rate(const v34orig_t *o);
 int     v34orig_rx_rate(const v34orig_t *o);

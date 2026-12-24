@@ -1,6 +1,4 @@
 #include <string.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include "ans_scheme.h"
 #include "clock.h"
 #include "pcmenc.h"
@@ -40,7 +38,7 @@ typedef char ans_modes_distinct[ANS_MODES_SUM == ANS_MODES_OR && !(ANS_MODES_OR 
 
 static int16_t tick_ended(answer_t *a, int16_t rx) { (void)a; (void)rx; return 0; }
 /* ANS_FAILED: between engines for the echo delay */
-static const ans_scheme_t ans_ended = { tick_ended, NULL, NULL, NULL, NULL, NULL, ans_mod_echo_delay, 0 };
+static const ans_scheme_t ans_ended = { tick_ended, NULL, NULL, NULL, NULL, NULL, ans_mod_echo_delay, NULL, NULL, 0 };
 
 /* the phase table: the scheme of each phase */
 static const ans_scheme_t *const phase_scheme[] = {
@@ -52,7 +50,7 @@ static const ans_scheme_t *const phase_scheme[] = {
     [ANS_V34] = &ans_v34, [ANS_X2] = &ans_x2,
     [ANS_K56] = &ans_k56, [ANS_K56RT] = &ans_k56rt,
     [ANS_HST_WAIT] = &ans_hst, [ANS_HST] = &ans_hst,
-    [ANS_QC] = &ans_qc,
+    [ANS_QC] = &ans_qc, [ANS_VFC] = &ans_vfc,
     [ANS_FAILED] = &ans_ended
 };
 /* one row per phase: a new last phase without its row fails to compile */
@@ -96,6 +94,7 @@ static const ans_scheme_t *mod_scheme(int mod)
     case ANS_MOD_X2:  return &ans_x2;
     case ANS_MOD_K56: return &ans_k56;
     case ANS_MOD_HST: return &ans_hst;
+    case ANS_MOD_VFC: return &ans_vfc;
     default:          return NULL;
     }
 }
@@ -189,7 +188,8 @@ void answer_init(answer_t *a, const answer_cfg *cfg)
     /* V.92 9.1: Phase 1 is that of V.90, and V.8 cannot say V.92 (the NOTE
      * there; Table 5/V.8 has one bit for "V.90 or V.92 digital modem"), so
      * nothing above depends on ANS_MODE_V92. Phase 2 says it. */
-    a->v92_both = 0; a->v92_data = 0; a->rd_gone = 0;
+    a->v92_both = 0; a->v92_data = 0; a->rd_gone = 0; a->v92_norate = 0;
+    a->via_bell = 0; a->step = ANS_MOD_NONE; a->step_ms = 0; a->v23_try = 0; a->ans_ms = ANS_MS_NONE;
     memset(&a->ev, 0, sizeof a->ev);
     a->pcm_up = local.has_pcm && (cfg->modes & ANS_MODE_V92) != 0;
     /* V.92 Quick Connect is part of V.92 (a QC1a taken: 9.2.4.1);
@@ -229,6 +229,19 @@ void answer_v90_cfg(answer_t *a, const p2d_cfg *cfg)
     x2_offer(a); k56_offer(a);
 }
 
+/* at: the call's sample where the start-up's own signal begins (ans_step:
+ * the next one, the phase being entered on this one's end) */
+void ans_step_at(answer_t *a, int mod, uint32_t at)
+{
+    uint32_t now = at / 8;
+    if (a->used_v8) return;
+    a->step = (uint8_t)mod;
+    a->step_ms = a->ans_ms == ANS_MS_NONE ? 0
+               : (uint16_t)(now - a->ans_ms > 0xFFFFu ? 0xFFFFu : now - a->ans_ms);
+}
+
+void ans_step(answer_t *a, int mod) { ans_step_at(a, mod, a->ev.now + 1); }
+
 void ans_start_no_cm(answer_t *a)
 {
     if (a->cfg.modes & V8_MOD_V22) ans_start_v22(a);
@@ -255,15 +268,37 @@ static void ans_start_no_v8(answer_t *a)
 static int16_t tick_v8(answer_t *a, int16_t rx)
 {
     int16_t tx = 0;
+    /* the answer tone's first sample: the steps' clock (ans_step) */
+    if (a->ans_ms == ANS_MS_NONE && a->v8.state == V8A_ANSAM)
+        a->ans_ms = (uint16_t)(a->ev.now / 8 < ANS_MS_NONE ? a->ev.now / 8 : ANS_MS_NONE - 1);
     /* V.32bis 6.1: a caller without V.8 answers the answer tone with a
      * steady 1800 Hz (only listened for during the tone: our own JM has
      * 1850 Hz in it) */
     if ((a->cfg.modes & V8_MOD_V32) && a->v8.state == V8A_ANSAM && v32_aadet_tick(&a->aadet, rx)) {
         ans_enter(a, ANS_V32_SIL); a->t = 0;
+        ans_step(a, ANS_MOD_V32BIS);
         return 0;
     }
-    if (v8ans_tick(&a->v8, rx, &tx) != V8A_DONE) return tx;
-    
+    /* V.FC (ANS_V8_OPT_VFC): the PN and the "ROCK" ID under our answer
+     * tone from its first sample, and the caller's 800 Hz, before any CM
+     * (vfc/vfc_ans.h, spec 2, 3.1); the tone goes on from where V.8's is */
+    if (a->cfg.v8_opts & ANS_V8_OPT_VFC) {
+        if (a->t == 1) vfc_ans_watch_init(&a->u.vfc, ans_vfc_gain(a));
+        if (a->v8.state == V8A_ANSAM && vfc_ans_watch(&a->u.vfc, rx)) {
+            ans_start_vfc(a);
+            return a->s->tick(a, rx);
+        }
+    }
+    {
+        int tone = a->v8.state == V8A_ANSAM;
+        if (v8ans_tick(&a->v8, rx, &tx) != V8A_DONE) {
+            if (tone && (a->cfg.v8_opts & ANS_V8_OPT_VFC)) {
+                int32_t y = (int32_t)tx + vfc_ans_id(&a->u.vfc);
+                tx = (int16_t)(y > 32767 ? 32767 : y < -32768 ? -32768 : y);
+            }
+            return tx;
+        }
+    }
     if (a->v8.result == V8A_RES_NO_CM) {           /* pre-V.8 caller (or V90M_OPT_NO_V8) */
         ans_start_no_v8(a);
         return tx;
@@ -297,7 +332,7 @@ static int16_t tick_v8(answer_t *a, int16_t rx)
     return tx;
 }
 
-const ans_scheme_t ans_v8 = { tick_v8, NULL, NULL, NULL, NULL, NULL, NULL, 0 };
+const ans_scheme_t ans_v8 = { tick_v8, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0 };
 
 int16_t answer_tick(answer_t *a, int16_t rx)
 {
@@ -368,6 +403,14 @@ int answer_rtd(const answer_t *a)
     return v > 0 ? v : -1;
 }
 
+int answer_early_reneg(const answer_t *a, uint32_t *ago)
+{
+    const v34dx_t *d = &a->v34.dx;
+    if (a->phase != ANS_V34 || !(d->stop_note & DX_NOTE_EARLY)) return 0;
+    *ago = d->now - d->t_neg;
+    return CEV_OF(WHY_OURS);
+}
+
 int answer_v34_echo(const answer_t *a, v34dx_echo_t *e)
 {
     if (a->phase != ANS_V34 || (a->v34.state != V34A_DATA && a->v34.state != V34A_RENEG)) return -1;
@@ -387,16 +430,7 @@ int answer_p34_echo(const answer_t *a, v34dx_echo_t *e)
     return 0;
 }
 
-int answer_renegotiate(answer_t *a)
-{
-    switch (a->phase) {
-    case ANS_V34: return v34ans_renegotiate(&a->v34, 0);
-    case ANS_V90: return p34d_renegotiate(&a->p34);
-    case ANS_V92: return v92d_renegotiate(&a->u.v92);
-    case ANS_V32: return v32_renegotiate(&a->u.v32, V32_NRATES - 1);
-    default: return -1;
-    }
-}
+int answer_renegotiate(answer_t *a) { return a->s->renegotiate ? a->s->renegotiate(a) : -1; }
 
 int answer_cleardown(answer_t *a) { return a->s->cleardown ? a->s->cleardown(a) : -1; }
 
@@ -410,25 +444,7 @@ int answer_moving(const answer_t *a)
 
 int answer_end(const answer_t *a) { return a->phase == ANS_FAILED ? a->end : ANS_END_NONE; }
 
-int answer_reneg_cev(const answer_t *a)
-{
-    switch (a->phase) {
-    case ANS_V90:   /* the caller's S heard (P34_RENEG_S), else our Rd: rate_down's */
-        return a->p34.state == P34_RENEG_S ? CEV_FAR : (a->p34.up_flags & P34_RN_FRAMES) ? CEV_FRAMES
-             : (a->p34.up_flags2 & P34_RESYNC) ? CEV_OF(WHY_RX_ERRORS)
-             : (a->p34.up_flags & P34_UP_LAST) ? CEV_OF(WHY_OURS) : CEV_OF(WHY_RX_ERRORS);
-    case ANS_V92:   /* its Ru, our Rd asked for, or ours to drop the upstream */
-        return a->u.v92.reneg_ours == 0 ? CEV_FAR : a->u.v92.reneg_ours == 2 ? CEV_OF(WHY_RX_ERRORS) : CEV_OF(WHY_OURS);
-    case ANS_V34:   /* the caller's S heard (DX_RN_S), else ours: rate_down's */
-        return v34dx_reneg_cev(&a->v34.dx);
-    case ANS_X2: case ANS_K56:      /* only the client renegotiates */
-        return CEV_FAR;
-    case ANS_V32:   /* the caller's preamble heard, else ours (v32_t.rn_why) */
-        return a->u.v32.rn_why == V32_WHY_FAR ? CEV_FAR : CEV_OF(a->u.v32.rn_why);
-    default:
-        return CEV_OF(WHY_OURS);
-    }
-}
+int answer_reneg_cev(const answer_t *a) { return a->s->reneg_cev ? a->s->reneg_cev(a) : CEV_OF(WHY_OURS); }
 
 /* the engine of the phase (V.90, V.92, x2, K56flex); between engines (a
  * retrain: its silence, its Phase 2; the end) the modulation's */

@@ -550,6 +550,41 @@ static void attn_out(void)
            E.l.mnp.tx_la - la0, lna_ok, P.rx_ld_reason == 255 && code == 0x25 ? "out" : "MISSING");
 }
 
+/* the pump's request made while our 0x1R is out (#66, hstring-B1/B2,
+ * 2026-12-09: our caller's rate_up 0.2 s after its reversal 0x14): its LNA
+ * switches the roles, so the request is the old role's and the pump drops
+ * it at the switch (rc_clear). The endpoint must not take it in the poll
+ * that brings the LNA: taken there, it outlived the pump's state and went
+ * out after the reversal back with no receiver armed for it; the Courier
+ * switched by marks and we lost its forward channel, three times */
+static void ask_at_switch(void)
+{
+    int code = -1, t, kept, held, later = -1;
+    hst_setup(peer_bm(0x01), 14400, 450, 127, 0x7C, 6);
+    CHECK(connect(5000) > 0);
+    S.L.role = HST_ROLE_BACK;            /* we hold back, as our caller did */
+    run(100);
+    S.L.ln_req = 0x14;                   /* our reversal */
+    for (t = 0; t < 3000 && code < 0; t++) { step(); code = mnppeer_get_ln(&P); }
+    CHECK_EQ_I(code, 0x14);
+    S.L.ln_req = 0x35;                   /* the pump's rate_up, 0x14 still out */
+    for (t = 0; t < 3000 && !S.L.rev_lna_rx; t++) step();
+    CHECK_EQ_I(S.L.rev_lna_rx, 1);
+    kept = S.L.ln_req;                   /* left for the pump's switch */
+    held = E.l.mnp.ln_code;              /* the endpoint holds none */
+    CHECK_EQ_I(kept, 0x35);
+    CHECK_EQ_I(held, -1);
+    /* the pump's switch: the old role's request dropped (rc_clear) */
+    S.L.ln_req = 0;
+    S.L.rev_lna_rx = 0;
+    S.L.role = HST_ROLE_FWD;             /* our 0x1R carried out: we hold forward */
+    S.L.epoch++;
+    for (t = 0; t < 3000 && later < 0; t++) { step(); later = mnppeer_get_ln(&P); }
+    CHECK(later != 0x35);
+    printf("ask_at_switch: 0x35 asked with our 0x14 out: at its LNA ln_req %02X kept, endpoint's LN %d; "
+           "after the switch the peer got %s\n", kept, held, later == 0x35 ? "0x35 (stale)" : "no 0x35");
+}
+
 /* a pump that never reports the new state: the hold on our LTs ends after
  * MNP_HST_HOLD_MAX_MS all the same (every wait bounded) */
 static void hold_bound(void)
@@ -1055,6 +1090,7 @@ int main(void)
     attn_same_nsa();
     attn_same_code();
     attn_out();
+    ask_at_switch();
     hold_bound();
     layout_learn();
     unknown();

@@ -448,6 +448,17 @@ static void rx_frame(v34_rx_t *rx)
         for (j = 0; j < 4; j++)
             rx_bits(rx, rx->ibits[j], (j + 8 < n) ? 3 : 2);
     }
+    /* B1's check, at each boundary from half a data frame on: the frames so
+     * far at most one bit in eight wrong. V.34 10.1.3.1 makes B1 a whole
+     * data frame of ones, a duty of the sender's; no clause asks the
+     * receiver to reject it (11.4.1.x.5: it has only to know where data
+     * starts). A D-Modem build of 2026-11 sends ones for 10 of 15 frames,
+     * then data at the agreed rate: 144 of 1092 bits wrong over the frame,
+     * 14 of 582 over 8 frames. A wrong rate, polynomial or frame phase reads
+     * far over 1/8 at every k (a Courier's B1 under the call modem's
+     * polynomial, usrb1: 30 % or more) */
+    if (rx->b1 && 2u * (rx->mf + 1u) >= P && rx->b1_errors * 8u <= rx->b1_bits)
+        rx->b1_ok = (uint8_t)(rx->mf + 1u);
     if (++rx->mf == P) {
         rx->mf = 0;
         rx->swc = 0;
@@ -539,41 +550,55 @@ static void rx_traceback(v34_rx_t *rx)
               (unsigned)(rx->nsteps - rx->nout));    /* 1 .. DEPTH */
 }
 
-/* acs() walks rx->pred a state at a time: 16 branches of 2 bytes each */
+/* v34_acs walks rx->pred a state at a time: 16 branches of 2 bytes each */
 typedef char v34_pred_row_check[sizeof(((v34_rx_t *)0)->pred[0]) == 32 ? 1 : -1];
 
-/* Add-compare-select for every target state, out of line so that its few
- * pointers stay in registers. pp is the whole of rx->pred, read through as
- * bytes; nk (4, 8 or 16) is a multiple of 4, four predecessors a pass. The
- * predecessors are compared in their stored (ascending) order with a strict
- * <, so the first of equal metrics wins; a state none of whose
- * predecessors is reachable keeps PM_INF and its first predecessor. Only the
- * winner's position is carried through the loop: prev[t] and lab[t] (its
- * branch label) are stored at the end. Returns the smallest new metric, its
- * state (the first of equal ones) in *bsp. */
-static V90M_NOINLINE uint32_t acs(const uint32_t *pm, const uint32_t *bm, const uint8_t *pp,
-                                  unsigned ns, unsigned nk, uint32_t *npm, uint8_t *prev,
-                                  uint8_t *lab, unsigned *bsp)
+/* v34_acs for the 64-state code (nk 16), whose 16 predecessors of any state
+ * are four runs of four: states s, s + 1, s + 2, s + 3, s a multiple of 4
+ * with the run in its bits 3:4,
+ * and the labels l, l ^ 24, l ^ 26, l ^ 2 (test/test_acs64 holds rx->pred
+ * to it). The branch metrics are laid out once a step as rows of those
+ * four, and each metric carries its state in its low 6 bits, so that the
+ * least value is the least metric and, of equal ones, the first
+ * predecessor, as v34_acs has it. Only while every metric is below 2^25 (a
+ * sum and its state in 32 bits): else 0 with nothing written, and v34_acs
+ * does the step (a start, with states not yet reached; a subset without a
+ * point). Otherwise 1, v34_acs's results, its return value in *bestp. */
+static V90M_NOINLINE int acs64(const uint32_t *pm, const uint32_t *bm, const uint8_t *pp,
+                               uint32_t *npm, uint8_t *prev, uint8_t *lab, unsigned *bsp, uint32_t *bestp)
 {
-    uint32_t best = PM_INF;
-    unsigned t, bs = 0;
-    for (t = 0; t < ns; t++, pp += 32) {
-        const uint8_t *q = pp, *end = pp + 2 * nk, *pb = pp;
-        uint32_t cb = PM_INF, c;
-        do {
-            c = pm[q[0]] + bm[q[1]]; if (c < cb) { cb = c; pb = q; }
-            c = pm[q[2]] + bm[q[3]]; if (c < cb) { cb = c; pb = q + 2; }
-            c = pm[q[4]] + bm[q[5]]; if (c < cb) { cb = c; pb = q + 4; }
-            c = pm[q[6]] + bm[q[7]]; if (c < cb) { cb = c; pb = q + 6; }
-            q += 8;
-        } while (q != end);
+    uint32_t pk[64], qb[32][4], any = 0, best = UINT32_MAX;
+    unsigned s, t, bs = 0;
+    for (s = 0; s < 64; s++) { uint32_t v = pm[s]; any |= v; pk[s] = v << 6 | s; }
+    for (s = 0; s < 32; s++) {
+        uint32_t v = bm[s];
+        any |= v; v <<= 6;
+        qb[s][0] = v; qb[s ^ 24][1] = v; qb[s ^ 26][2] = v; qb[s ^ 2][3] = v;
+    }
+    if (any >> 25) return 0;
+    for (t = 0; t < 64; t++, pp += 32) {
+        uint32_t cb, c;
+        const uint32_t *p = pk + pp[0], *q = qb[pp[1]];
+        cb = p[0] + q[0];
+        c = p[1] + q[1]; if (c < cb) cb = c;
+        c = p[2] + q[2]; if (c < cb) cb = c;
+        c = p[3] + q[3]; if (c < cb) cb = c;
+#define RUN4(o) p = pk + pp[o]; q = qb[pp[(o) + 1]]; \
+        c = p[0] + q[0]; if (c < cb) cb = c; \
+        c = p[1] + q[1]; if (c < cb) cb = c; \
+        c = p[2] + q[2]; if (c < cb) cb = c; \
+        c = p[3] + q[3]; if (c < cb) cb = c
+        RUN4(8); RUN4(16); RUN4(24);
+#undef RUN4
+        s = cb & 63;
+        cb >>= 6;
         npm[t] = cb;
-        prev[t] = pb[0];
-        lab[t] = pb[1];
+        prev[t] = (uint8_t)s;
+        lab[t] = pp[2 * ((s & 3) | ((s >> 1) & 12)) + 1];
         if (cb < best) { best = cb; bs = t; }
     }
-    *bsp = bs;
-    return best;
+    *bsp = bs; *bestp = best;
+    return 1;
 }
 
 /* The frame watch (README "Resynchronisation"). 9.6.3: the encoder makes
@@ -682,8 +707,13 @@ static void rx_trellis_step(v34_rx_t *rx, const uint32_t *m2)
 
     /* add-compare-select, per target state. A state that cannot be reached
      * yet has metric PM_INF and never wins. st->pair first receives the
-     * winning branch label, then the subset pair that gave its metric. */
-    best = acs(pm, bm, (const uint8_t *)rx->pred, ns, nk, npm, st->prev, st->pair, &bs);
+     * winning branch label, then the subset pair that gave its metric.
+     * The 4-point constellation leaves half the subsets, and so half the
+     * labels, without a point in every step: acs64 would lay out its rows
+     * only to turn each one down. */
+    if (nk != 16 || (p->npts == 1 && !p->precode)
+        || !acs64(pm, bm, (const uint8_t *)rx->pred, npm, st->prev, st->pair, &bs, &best))
+        best = v34_acs(pm, bm, (const uint8_t *)rx->pred, ns, nk, PM_INF, npm, st->prev, st->pair, &bs);
     for (t = 0; t < ns; t++) {
         st->pair[t] = bpair[st->pair[t]];
         rx->pm[t] = (npm[t] >= PM_INF) ? PM_INF : npm[t] - best;

@@ -59,6 +59,7 @@
  * its thresholds are the supervisor's rules, sup90a.c) */
 #define RT_FORGET_FRAMES 80000      /* a minute of data mode forgets a retrain */
 #define AUTO_GRACE   6667           /* still degraded within 5 s of a renegotiation for the line: retrain */
+#define T_HUNT_MS    500            /* the click renegotiation: Rd found within (about 90 ms measured), or retrain */
 #define T_SCR_MS     2000           /* 9.6.2.1.2: SCR for no more than 2000 ms */
 
 enum { U_SIL, U_S1, U_SB1, U_MD, U_S2, U_SB2, U_PP, U_TRN, U_JA, U_QUIET, U_SJ, U_SBJ, U_DILQ, U_S4, U_SB4,
@@ -76,6 +77,11 @@ static inline void ugo(v90a_t *a, int s) { a->us = s; a->un = 0; }
 /* S (a renegotiation, a cleardown): in data mode once the mapping frame
  * under way is out, so that every bit taken from getbit is sent whole */
 static inline void go_s(v90a_t *a) { if (a->us != U_DATA_END) ugo(a, a->us == U_DATA ? U_DATA_END : U_RS); }
+/* No downstream rate fits what was measured. In the start-up that may be a
+ * gap in Jd or the DIL, not the line: measured again in one retrain (9.3.2,
+ * 9.4.2), when it has had none yet. After that, and after data mode, it is
+ * the line */
+static inline int rate_again(const v90a_t *a) { return a->t_data == CLK_NONE && a->rt_recent == 0; }
 static inline unsigned fr_bit(const v90a_t *a, int i) { return (unsigned)(a->fr[i >> 3] >> (i & 7)) & 1u; }
 
 /* modem/v90a.c */
@@ -94,6 +100,10 @@ void    v90a__jd92_bit(v90a_t *a, const v90arx_dec_t *d);
 void    v90a__train92(v90a_t *a, const uint8_t *bits, int D, int32_t m0);
 int16_t v90a__up92_symbol(v90a_t *a);
 /* modem/v90a_down.c */
+/* Jd and what follows it (D_JD), the parts V.90 and V.92 share: */
+int     v90a__jd_sign(v90a_t *a, const v90arx_dec_t *d);        /* the symbol's bit */
+int     v90a__jd_collect(v90a_t *a, int bit, int n);            /* 1: a sequence of n bits is in jb */
+int     v90a__jdp_bit(v90a_t *a, const v90arx_dec_t *d, int bit, int may);  /* 1: Jd' (Jp') is complete, the DIL next */
 int     v90a__dil_known(void *ctx, int32_t m, int *u, int *pos, int32_t *lev);   /* v90arx_cfg_t.known_lv */
 void    v90a__set_cons(v90a_t *a, const v90_cp_t *cp, int32_t m);
 void    v90a__cp_to_cpu(const v90_cp_t *cp, int type, v92_cpu_t *u);
@@ -102,9 +112,20 @@ void    v90a__job_finish(v90a_t *a, int kind);
 void    v90a__dil_finish(v90a_t *a);
 void    v90a__rebase(v90a_t *a);
 void    v90a__on_dec(v90a_t *a, const v90arx_dec_t *d);
+/* the slip watch's repair or its undo (v90arx_slip_found: m0, n): what the
+ * decisions it made again had counted under their old numbers taken out,
+ * and the decision noted (0.9.0, #61) */
+void    v90a__slip_found(v90a_t *a, int32_t m0, int n);
+/* (0.9.0, #61) Jd' complete, the slip watch on: the DIL begins at a data
+ * frame boundary (dil_m0 a multiple of 6, as TRN1d's first symbol, n0,
+ * is one); not so, a sample was dropped or repeated since, where every
+ * interval looked alike to the receiver: the numbers move back in step
+ * (v90arx_renumber), dil_m0 and jdp_m with them, and the decision is noted */
+void    v90a__jdp_check(v90a_t *a);
 /* modem/v90a_watch.c */
 int     v90a__renegotiate(v90a_t *a, int kind);
 void    v90a__line_watch(v90a_t *a);
+void    v90a__click_watch(v90a_t *a);
 void    v90a__watch(v90a_t *a);
 void    v90a__begin_retrain(v90a_t *a, int ours);      /* ours: 0, or why (WHY_*) */
 

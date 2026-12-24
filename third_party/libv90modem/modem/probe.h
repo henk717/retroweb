@@ -40,11 +40,10 @@ int  proberx_level(const proberx_t *r, int m);
 /* signal-to-noise ratio at tone m in units of 0.1 dB (noise = the part of the
  * bin that does not repeat from block to block), clipped to 0..600 */
 int  proberx_snr(const proberx_t *r, int m);
-/* the repeating part of bin m (a tone, or in an empty bin the distortion
+/* proberx_snr() and proberx_level() of bin m at once, and its power: the
+ * repeating part of the bin (a tone, or in an empty bin the distortion
  * that repeats with the probing signal), |X|^2 units per block; 0 with
  * fewer than 3 blocks */
-int64_t proberx_power(const proberx_t *r, int m);
-/* proberx_snr(), proberx_level() and proberx_power() of bin m at once */
 void proberx_bin(const proberx_t *r, int m, int *snr, int *level, int64_t *power);
 /* level at 150*m Hz in the most recent complete block alone (tone detection
  * under the echo of our own probing signal, which never falls in a gap) */

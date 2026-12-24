@@ -122,8 +122,7 @@ static void terminate(v42lapm_t *l, int reason)
     l->pend &= (P_UA | P_DM);         /* replies already owed still go out */
     l->t401 = l->t403 = l->brk_timer = -1;
     l->vq = l->vs = l->vh = l->va;
-    l->timer_rec = 0; l->brk_tx = 0;
-    l->hold_len = l->hold_pos = 0;
+    l->timer_rec = 0; l->brk_tx = 0;  /* the hold is kept: it was acknowledged */
 }
 
 void v42lapm_abort(v42lapm_t *l, int reason)
@@ -542,21 +541,21 @@ static void rx_xid_cmd(v42lapm_t *l, const uint8_t *info, int len)
         }
         /* the USR HST set (decisions 2 to 4): theirs read; ours when allowed,
          * HST in their flags and the opening rate in common. Then no
-         * compression set: none is agreed, whichever link follows */
+         * compression set: none is agreed, whichever link follows (with
+         * hst_comp, a test's, the V.42 bis set stays, as a Courier's) */
         l->hst_theirs.have = x.hst; l->hst_theirs.c0 = x.hst_c0;
         l->hst_theirs.flags = x.hst_flags; l->hst_theirs.rates = x.hst_rates;
         l->hst_theirs.f1 = x.hst_f1;
         memset(&l->hst_ours, 0, sizeof l->hst_ours);
         l->hst_ours.f1 = -1;
-        if (l->hst_allow && x.hst && x.hst_c0 && (x.hst_flags & 1)
+        if (l->hst_allow && !l->originator && x.hst && x.hst_c0 && (x.hst_flags & 1)
             && ((x.hst_rates & l->hst_offer_rates) & V42LAPM_HST_OPEN)) {
             l->hst_ours.have = l->hst_ours.c0 = 1;
             l->hst_ours.flags = (uint8_t)(x.hst_flags & 0x0F);
             l->hst_ours.rates = (uint8_t)(x.hst_rates & l->hst_offer_rates);
             l->hst_ours.f1 = x.hst_f1;
-            l->comp_tx = l->comp_rx = 0;
             l->v44_tx = l->v44_rx = 0;
-            with_comp = 0;
+            if (!l->hst_comp) { l->comp_tx = l->comp_rx = 0; with_comp = 0; }
             with_hst = 1;
         }
         /* 8.10.2: until the SABME shows which FCS is in use, check both */
@@ -582,13 +581,74 @@ static void rx_xid_cmd(v42lapm_t *l, const uint8_t *info, int len)
     l->pend |= P_XID_RESP;
 }
 
+/* the response's compression (originator): V.42 bis (5.1) or V.44 (7.4),
+ * only what we proposed, in legal values, one procedure. 0, or -1 with
+ * the link terminated */
+static int take_comp(v42lapm_t *l, const xid_t *x)
+{
+    int want_p0 = (l->cfg.comp_tx ? 1 : 0) | (l->cfg.comp_rx ? 2 : 0);
+    if (comp_values_bad(x)) { terminate(l, V42LAPM_R_NEGOTIATION); return -1; }
+    l->comp_tx = l->comp_rx = 0;
+    if (x->p0 > 0) {
+        /* V.42 bis 5.1: only directions that were proposed may be granted */
+        if (x->p0 & ~want_p0) { terminate(l, V42LAPM_R_NEGOTIATION); return -1; }
+        l->comp_tx = (x->p0 & 1) != 0;
+        l->comp_rx = (x->p0 & 2) != 0;
+        /* "the lower value shall be selected ... in both DCEs" (V.42 bis
+         * 5.1; V.44 7.4 the same, v44_take): a value answered above ours
+         * is not an error, ours is taken */
+        l->comp_n2 = imin(x->p1 >= 0 ? x->p1 : 512, l->cfg.comp_p1);
+        l->comp_n7 = imin(x->p2 >= 0 ? x->p2 : 6, l->cfg.comp_p2);
+    }
+    l->v44_tx = l->v44_rx = 0;
+    if (x->v44 && (x->v44_p0 < 0 || x->v44_p0 > 0)) {
+        /* the responder's transmit direction (bit 1) is our receive
+         * direction. Only what was proposed may be granted, in legal
+         * values (V.44 7.4), and one procedure only (7.3 NOTE). */
+        int p0 = x->v44_p0 >= 0 ? x->v44_p0 : 3;
+        if (((p0 & 1) && !l->cfg.v44_rx) || ((p0 & 2) && !l->cfg.v44_tx) ||
+            v44_values_bad(x) || l->comp_tx || l->comp_rx) {
+            terminate(l, V42LAPM_R_NEGOTIATION);
+            return -1;
+        }
+        l->v44_rx = (p0 & 1) != 0;
+        l->v44_tx = (p0 & 2) != 0;
+        v44_take(l, x, 0);
+    }
+    return 0;
+}
+
 static void rx_xid_resp(v42lapm_t *l, const uint8_t *info, int len)
 {
     xid_t x;
-    int hi, v, want_p0;
+    int hi, v;
 
     if (l->state != V42LAPM_NEGOTIATING) return;
     if (parse_xid(info, len, &x) != 0) return;
+    /* our USR set sent (v42lapm_hst_allow): theirs read; HST in their
+     * flags and the opening rate in common: our DM in the SABME's place,
+     * the endpoint's commit once it is handed out (the HST-XID path as
+     * recorded from the calling side; hst-facts `Call start` [REC]). The
+     * response's compression is taken too: a USR Courier answering agrees
+     * V.42 bis beside the set and runs it over MNP-HST (P0 3, 2048, 32;
+     * [REC] 2026-12-09, hstcall-we-call-*), so the endpoint does
+     * (v42ec__comp_start at the commit) */
+    if (l->hst_ours.have) {
+        l->hst_theirs.have = x.hst; l->hst_theirs.c0 = x.hst_c0;
+        l->hst_theirs.flags = x.hst_flags; l->hst_theirs.rates = x.hst_rates;
+        l->hst_theirs.f1 = x.hst_f1;
+        if (x.hst && x.hst_c0 && (x.hst_flags & 1) && ((x.hst_rates & l->hst_ours.rates) & V42LAPM_HST_OPEN)) {
+            if (take_comp(l, &x)) return;
+            l->pend &= ~P_XID_CMD;
+            l->state = V42LAPM_IDLE;
+            l->t401 = -1;
+            l->dm_f = 0;
+            l->pend |= P_DM;
+            l->hst_dm = 1;
+            return;
+        }
+        l->hst_sabme = 1;
+    }
     /* the responder's receive direction is our transmit direction. Its
      * value is taken when it is below ours (9.2.4 places it between our
      * value and the default, but fewer or shorter frames than it can take
@@ -602,34 +662,7 @@ static void rx_xid_resp(v42lapm_t *l, const uint8_t *info, int len)
     if (v > V42_MAX_N401 || comp_values_bad(&x)) { terminate(l, V42LAPM_R_NEGOTIATION); return; }
     l->n401_rx = v;
     l->fcs32 = l->cfg.fcs32 && x.has_opt && (x.opt[2] & 0x01);
-    want_p0 = (l->cfg.comp_tx ? 1 : 0) | (l->cfg.comp_rx ? 2 : 0);
-    l->comp_tx = l->comp_rx = 0;
-    if (x.p0 > 0) {
-        /* V.42 bis 5.1: only directions that were proposed may be granted */
-        if (x.p0 & ~want_p0) { terminate(l, V42LAPM_R_NEGOTIATION); return; }
-        l->comp_tx = (x.p0 & 1) != 0;
-        l->comp_rx = (x.p0 & 2) != 0;
-        /* "the lower value shall be selected ... in both DCEs" (V.42 bis
-         * 5.1; V.44 7.4 the same, v44_take): a value answered above ours
-         * is not an error, ours is taken */
-        l->comp_n2 = imin(x.p1 >= 0 ? x.p1 : 512, l->cfg.comp_p1);
-        l->comp_n7 = imin(x.p2 >= 0 ? x.p2 : 6, l->cfg.comp_p2);
-    }
-    l->v44_tx = l->v44_rx = 0;
-    if (x.v44 && (x.v44_p0 < 0 || x.v44_p0 > 0)) {
-        /* the responder's transmit direction (bit 1) is our receive
-         * direction. Only what was proposed may be granted, in legal
-         * values (V.44 7.4), and one procedure only (7.3 NOTE). */
-        int p0 = x.v44_p0 >= 0 ? x.v44_p0 : 3;
-        if (((p0 & 1) && !l->cfg.v44_rx) || ((p0 & 2) && !l->cfg.v44_tx) ||
-            v44_values_bad(&x) || l->comp_tx || l->comp_rx) {
-            terminate(l, V42LAPM_R_NEGOTIATION);
-            return;
-        }
-        l->v44_rx = (p0 & 1) != 0;
-        l->v44_tx = (p0 & 2) != 0;
-        v44_take(l, &x, 0);
-    }
+    if (take_comp(l, &x)) return;
     l->pend &= ~P_XID_CMD;
     send_sabme(l);
 }
@@ -742,7 +775,14 @@ static void rx_i(v42lapm_t *l, const uint8_t *f, int len, int is_cmd)
     if (ns != l->vr) {
         /* 8.5.1: N(S) sequence error; one REJ per exception condition */
         l->rx_i_dropped++;
-        if (!l->rej_exc) { l->rej_exc = 1; l->pend |= P_REJ; }
+        /* One of the last k is a repeat of a frame we have: nothing is
+         * missing, so it is acknowledged. A REJ made the peer go back over
+         * what it had sent since, more repeats, a REJ for those, and so on:
+         * one repeat, and everything came twice from then on (0.9.9) */
+        /* (of at most 63: past that a window's repeats and the frames after a
+         * loss share their numbers, and the loss is what needs the REJ) */
+        if (MOD(l->vr - ns) <= imin(l->k_rx, 63)) l->pend |= P_ACK;
+        else if (!l->rej_exc) { l->rej_exc = 1; l->pend |= P_REJ; }
         if (p) l->pend |= P_RESP_F1;
         return;
     }
@@ -775,6 +815,7 @@ static void rx_s(v42lapm_t *l, const uint8_t *f, int len, int is_cmd)
     switch (type) {
     case C_RR:
         if (process_nr(l, nr, 0) < 0) return;
+        if (is_cmd && pf) l->rr_polls++;
         l->peer_busy = 0;
         if (final && was_rec) {
             /* 8.4.8: checkpoint reply; resume from N(R) */
@@ -820,6 +861,10 @@ static void rx_ui(v42lapm_t *l, const uint8_t *f, int len, int is_cmd)
     msg = f[2] & 0x7F; x = f[2] >> 7;
     if (msg == 0x40 && is_cmd) {
         /* BRK (12.3.1, 8.13.3.2) */
+        /* no room, the break before it not yet with the user: neither taken
+         * nor acknowledged, it comes again (8.13.3.4), as MNP's do. A
+         * destructive one clears that break with the data */
+        if (x == l->vrb && l->brk_rx && !(len >= 4 && (f[3] & 0x80))) return;
         if (x == l->vrb) {
             l->vrb ^= 1;
             l->brk_rx = 1;
@@ -1000,6 +1045,7 @@ int v42lapm_tx_frame(v42lapm_t *l, uint8_t *f, int *fcs32)
     if (l->pend & P_DM) {
         l->pend &= ~P_DM;
         f[0] = rsp_addr(l); f[1] = (uint8_t)(U_DM | (l->dm_f ? U_PF : 0));
+        if (l->originator && l->hst_dm) l->hst_sent = 1;     /* our HST DM: the commit (v42lapm_hst_allow) */
         return 2;
     }
     if (l->pend & P_XID_RESP) {
@@ -1007,7 +1053,7 @@ int v42lapm_tx_frame(v42lapm_t *l, uint8_t *f, int *fcs32)
         f[0] = rsp_addr(l); f[1] = U_XID;
         memcpy(f + 2, l->xid_resp, (size_t)l->xid_resp_len);
         if (l->state != V42LAPM_CONNECTED) *fcs32 = 0;      /* 8.10.2 */
-        if (l->state == V42LAPM_IDLE && l->hst_ours.have) l->hst_sent = 1;
+        if (l->state == V42LAPM_IDLE && l->hst_ours.have && !l->originator) l->hst_sent = 1;
         return 2 + l->xid_resp_len;
     }
     if (l->state == V42LAPM_NEGOTIATING && (l->pend & P_XID_CMD)) {
@@ -1025,6 +1071,21 @@ int v42lapm_tx_frame(v42lapm_t *l, uint8_t *f, int *fcs32)
             n += build_v44(f + n, (l->cfg.v44_tx ? 1 : 0) | (l->cfg.v44_rx ? 2 : 0),
                            l->cfg.v44_p1_tx, l->cfg.v44_p1_rx, l->cfg.v44_p2_tx, l->cfg.v44_p2_rx,
                            l->cfg.v44_p3_tx, l->cfg.v44_p3_rx);
+        /* our USR set (v42lapm_hst_allow), in the user data subfield: the
+         * compression sets go as without it, as the recorded Courier
+         * caller's V.42 bis set did */
+        if (l->hst_allow && (l->hst_offer_rates & V42LAPM_HST_OPEN)) {
+            int k;
+            l->hst_ours.have = l->hst_ours.c0 = 1;
+            l->hst_ours.flags = V42LAPM_HST_CALL_FLAGS;
+            l->hst_ours.rates = l->hst_offer_rates;
+            l->hst_ours.f1 = V42LAPM_HST_CALL_F1;
+            k = build_hst(f + n, &l->hst_ours);
+            /* one user data subfield: V.44's set opened it, so ours
+             * follows without a second GI (parse_user reads 0xFF as a PI) */
+            if (l->cfg.v44_tx || l->cfg.v44_rx) { memmove(f + n, f + n + 1, (size_t)(k - 1)); k--; }
+            n += k;
+        }
         return n;
     }
     if (l->state == V42LAPM_ESTABLISHING && (l->pend & P_SABME)) {
@@ -1137,7 +1198,7 @@ int v42lapm_send_break(v42lapm_t *l, int opt, int len10ms)
 
 int v42lapm_get_break(v42lapm_t *l, int *opt, int *len10ms)
 {
-    if (!l->brk_rx) return 0;
+    if (l->brk_rx != 1) return 0;
     l->brk_rx = 0;
     *opt = l->brk_rx_opt; *len10ms = l->brk_rx_len;
     return 1;

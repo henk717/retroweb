@@ -80,6 +80,12 @@
  *    loss draws on the slow channel come one after another, each of them
  *    a go-back under A.7.3.5 a's literal reading; a loss of the frame
  *    sent again is T401's (A.7.3.5 b) [OURS];
+ *  - through the XID, our first LA is the confirming one: N(R) 0 whatever
+ *    has been taken (A.7.1.2), the LTs taken acknowledged by the LA after
+ *    it [OURS]. It does not stop a Courier answering from sending its
+ *    16-slot ring from N(S) 0xB0 at its T401 (hstcall4-we-call-1 and -2,
+ *    2026-12-09: it heard our `05 00 08` and rang anyway; hst-facts.md
+ *    `Data and attention`) [REC];
  *  - T401 adds to Annex A's formula the far end's one LT ahead of its LA
  *    (an LT at rx_bps, part of Trt's "queuing delay") and the back
  *    receiver's hold-back when we receive the back channel (Trt's
@@ -110,6 +116,16 @@
 /* HST started by the V.42 XID (mnp_start_xid): k, the caller's LA credit
  * as recorded, whatever mnp.link.k says [REC] */
 #define MNP_XID_K   8
+/* HST, our transmitter the slow channel (450 or 300 bit/s back, the far
+ * end's forward faster): our LTs carry at most this, the longest a
+ * Courier sends there (61 octets on the line, 57 of information: [REC]
+ * 2026-12-09, hstcall2-courier-calls-1 and hstcall-courier-calls-1), and
+ * every LT taken is acknowledged before our next LT, as that Courier
+ * does (mnp_tx_frame). Then the far end waits at most one LT and one LA for
+ * an LA, about 1.2 s at 450, under a Courier's T401 holding forward
+ * (about 1.5 s, hstcall2-we-call-*): our 68-octet LT sent with two of its
+ * LTs owed ran past it, and the Courier resent 85 frames (#66) */
+#define MNP_HST_BACK_N401 57
 /* HST: the reversal policy, backlog and the far end's time on the forward
  * channel (`Reversal`, P1:416, P1:466, D14) [PUB] */
 #ifndef MNP_HST_BACKLOG
@@ -198,6 +214,7 @@ typedef struct {
     int rx_unacked;              /* LTs taken, not yet acknowledged */
     int la_due;
     int adv_credit;              /* N(k) of our last LA */
+    int conf_la;                 /* HST through the XID: our next LA is the confirming one */
     int busy;
     uint8_t hold[MNP_MAX_N401];  /* the information of one LT, for the user */
     int hold_len, hold_pos;
@@ -231,7 +248,11 @@ typedef struct {
     int la_told;                 /* the mailbox has la_rx */
     int attn_hold, attn_hold_ms; /* no LT until the epoch changes; ms held */
     int rev_grant;               /* we granted a 0x1R: its LNA not yet out */
-    int rate_grant;              /* we granted a 0x2R/0x3R (its code): its LNA not yet out */
+    int rate_grant;              /* we granted a 0x2R/0x3R (its code): its LNA not yet out; or (#51)
+                                    our own as holder: its LN not yet out */
+    int own_rc;                  /* (#51) holding forward, our own 0x2R as holder (the pump's
+                                    ln_req): 1 its LN not yet sent, 2 sent (carried out once its
+                                    closing flag is out, rate_grant; done with at the epoch) */
     int rev_lna_out;             /* that LNA (either grant's) has just been framed (for the endpoint) */
     int rev_wait;                /* the endpoint waits for that LNA's closing flag */
     unsigned long rev_frame0;    /* the HDLC frame count when it was framed */
@@ -277,6 +298,7 @@ void mnp_init(mnp_t *m, const mnp_cfg_t *c);
 /* Responder: the caller's LR (a body; framing_in 2 or 3) arrived in
  * MNP_S_IDLE. Parse, agree, queue our LR: 0 and MNP_S_CONFIRMING, or the
  * MNP_R_* reason with an LD queued and MNP_S_DISCONNECTED. */
+int  mnp_accept_lr_ex(mnp_t *m, const uint8_t *f, int len, int framing_in, int allow_mnp5);
 int  mnp_accept_lr(mnp_t *m, const uint8_t *f, int len, int framing_in);
 /* a frame body with a good FCS */
 void mnp_rx_frame(mnp_t *m, const uint8_t *f, int len);

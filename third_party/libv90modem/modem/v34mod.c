@@ -65,7 +65,13 @@ int16_t v34mod_tick(v34mod_t *m)
     int k, fr;
     if (m->acc >= m->b) v34mod_put(m, 0, 0);
     g = m->rrc + m->acc * V34MOD_NT; hr = m->hr + m->hpos; hi = m->hi + m->hpos;
-    for (k = 0; k < V34MOD_NT; k++) { br += hr[k] * g[k]; bi += hi[k] * g[k]; }
+    /* (four taps a pass: the same sums) */
+    for (k = 0; k + 4 <= V34MOD_NT; k += 4) {
+        int32_t g0 = g[k], g1 = g[k + 1], g2 = g[k + 2], g3 = g[k + 3];
+        br += hr[k] * g0; bi += hi[k] * g0; br += hr[k + 1] * g1; bi += hi[k + 1] * g1;
+        br += hr[k + 2] * g2; bi += hi[k + 2] * g2; br += hr[k + 3] * g3; bi += hi[k + 3] * g3;
+    }
+    for (; k < V34MOD_NT; k++) { br += hr[k] * g[k]; bi += hi[k] * g[k]; }
     br >>= 13; bi >>= 13;
     m->acc += m->a;
     /* carrier, sine interpolated between table entries */

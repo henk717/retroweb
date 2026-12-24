@@ -117,6 +117,36 @@ int v32_encode(v32_enc_t *e, int rate, int q, int *x, int *y)
     return label;
 }
 
+/* Figure 1/V.32. In quadrant A, Q4 selects the outer column and
+ * Q3 the outer row. Rotate both coordinates through the quadrant
+ * produced by Table 1 (the same differential pair as at 4800). */
+void v32_nr_encode(v32_enc_t *e, int q, int *x, int *y)
+{
+    int u, v, k;
+    v32_encode(e, 0, q >> 2, &u, &v);
+    u = -2 - 4 * (q & 1); v = -2 - 2 * (q & 2);
+    for (k = v32_label_abcd[e->y]; k; k--) {
+        int tmp = u;
+        u = -v; v = tmp;
+    }
+    *x = u * V32_PQ; *y = v * V32_PQ;
+}
+
+int v32_nr_slice(int x, int y, int unit, int *dx, int *dy)
+{
+    int h = x >= 0, v = y >= 0;
+    int col = x < -4 * unit || x >= 4 * unit;
+    int row = y < -4 * unit || y >= 4 * unit;
+    *dx = (h ? 1 : -1) * (2 + 4 * col);
+    *dy = (v ? 1 : -1) * (2 + 4 * row);
+    return ((2 * v + h) << 2) | (h == v ? 2 * row + col : 2 * col + row);
+}
+
+int v32_nr_decode(int label, int *prev)
+{
+    return (v32_decode_bits(0, label >> 2, prev) << 2) | (label & 3);
+}
+
 uint16_t v32_rate_word(unsigned rates)
 {
     uint16_t w = V32_RW_BASE;
@@ -129,6 +159,28 @@ uint16_t v32_rate_word(unsigned rates)
      * reserves (Table 5, Note 2) */
     if (rates & V32_R16800) w |= 1u << 2;       /* B13 */
     if (rates & V32_R19200) w |= 1u << 1;       /* B14 */
+    return w;
+}
+
+int v32_word_bis(uint16_t w)
+{
+    return (w & V32_RW_B4) && (w & V32_RW_B8);
+}
+
+unsigned v32_word_rates_far(uint16_t w)
+{
+    unsigned r;
+    if (v32_word_bis(w)) return v32_word_rates(w);
+    r = (w & (1u << 10)) ? V32_R4800 : 0u;
+    if (w & (1u << 9)) r |= V32_R9600;
+    return r;
+}
+
+uint16_t v32_rate_word_v32(unsigned rates)
+{
+    uint16_t w = V32_RW_BASE & ~(V32_RW_B4 | V32_RW_B8);   /* B7 B11 B15 */
+    if (rates & V32_R4800) w |= 1u << 10;                    /* B5 */
+    if (rates & V32_R9600) w |= (1u << 9) | V32_RW_B8;       /* B6, trellis coded */
     return w;
 }
 

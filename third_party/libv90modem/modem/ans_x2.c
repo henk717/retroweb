@@ -69,4 +69,6 @@ static int snr_den(const answer_t *a, int64_t *num, int64_t *den)
 static int rtd(const answer_t *a) { return a->v34.p2.rtd; }
 static int echo_delay(const answer_t *a) { return a->u.x2.ecd.delay; }
 
-const ans_scheme_t ans_x2 = { tick, cleardown, NULL, moving, snr_den, rtd, echo_delay, 1 };
+/* only the client renegotiates */
+static int far_cev(const answer_t *a) { (void)a; return CEV_FAR; }
+const ans_scheme_t ans_x2 = { tick, cleardown, NULL, moving, snr_den, rtd, echo_delay, NULL, far_cev, 1 };

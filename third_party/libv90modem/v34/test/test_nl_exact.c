@@ -13,7 +13,8 @@
  *   - Phi also for energies of any size, and negative ones down to
  *     -2^32 (below that zeta^2 overflows int64 in the v0.5.0 code too);
  *   - divlu and div_s64_u32 against / on 10^7 random cases each and their
- *     edges; V90M_CLZ32 against a count of the bits.
+ *     edges, divlu's reciprocal table against its formula and at both ends
+ *     of every entry's span; V90M_CLZ32 against a count of the bits.
  * The Makefile builds this twice: test_nl_exact, and test_nl_exact_nb with
  * -DV90M_NO_BUILTINS (the library's v34_nl.c and this file both), so that
  * the builtins and their C fallbacks are both checked.
@@ -140,7 +141,7 @@ static void phi_any(const v34_params_t *p, int64_t e)
     }
 }
 
-static long n_lu, d_lu, n_sd, d_sd, n_clz, d_clz;
+static long n_lu, d_lu, n_sd, d_sd, n_clz, d_clz, d_tab;
 
 static void one_divlu(uint32_t u1, uint32_t u0, uint32_t v)
 {
@@ -213,6 +214,20 @@ static void divisions(void)
             for (k = 0; k < sizeof ne / sizeof ne[0]; k++) one_sdiv(ne[k], vs[j]);
         }
     }
+    /* divlu's table: each entry its formula, and the divisors at both ends
+     * of the span each entry serves, at every normalising shift (a shift
+     * drops the low bits that do not fit) */
+    for (i = 0; i < 512; i++) {
+        uint32_t lo = (512u + i) << 22, dv[4];
+        dv[0] = lo; dv[1] = lo + 1; dv[2] = lo + 0x3FFFFEu; dv[3] = lo + 0x3FFFFFu;
+        if (fixdiv_tab[i] != ((1u << 24) - (1u << 14) + (1u << 9)) / (512u + i)) d_tab++;
+        for (j = 0; j < 4; j++) for (s = 0; s < 32; s++) {
+            uint32_t v = dv[j] >> s;
+            for (k = 0; k < sizeof ue / sizeof ue[0]; k++) {
+                one_divlu(0, ue[k], v); one_divlu(v / 2, ue[k], v); one_divlu(v - 1, ue[k], v);
+            }
+        }
+    }
     /* random: v of every length, u1 anywhere below it or just below it;
      * n of every length and either sign, d of every length */
     for (n = 0; n < N_DIV; n++) {
@@ -232,7 +247,8 @@ static void divisions(void)
     printf("  divlu: %ld cases, %ld differences\n", n_lu, d_lu);
     printf("  div_s64_u32: %ld cases, %ld differences\n", n_sd, d_sd);
     printf("  V90M_CLZ32: %ld cases, %ld differences\n", n_clz, d_clz);
-    CHECK_EQ_I(d_lu, 0); CHECK_EQ_I(d_sd, 0); CHECK_EQ_I(d_clz, 0);
+    printf("  fixdiv_tab: 512 entries, %ld differences\n", d_tab);
+    CHECK_EQ_I(d_lu, 0); CHECK_EQ_I(d_sd, 0); CHECK_EQ_I(d_clz, 0); CHECK_EQ_I(d_tab, 0);
 }
 
 int main(int argc, char **argv)
@@ -298,6 +314,6 @@ int main(int argc, char **argv)
     CHECK_EQ_I(nsets, 130);
     CHECK_EQ_I(d_dec, 0); CHECK_EQ_I(d_enc, 0); CHECK_EQ_I(d_phi, 0);
     if (shard == 0) divisions();
-    printf("  %ld differences\n", d_dec + d_enc + d_phi + d_lu + d_sd + d_clz);
+    printf("  %ld differences\n", d_dec + d_enc + d_phi + d_lu + d_sd + d_clz + d_tab);
     T_REPORT("nl_exact");
 }

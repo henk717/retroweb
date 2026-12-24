@@ -46,14 +46,23 @@ typedef struct {                /* one trellis frame of survivor history */
                                    the surviving branch, 2 bits each */
 } v92_vstep_t;
 
+/* a data frame's K bits in one call, in place of K calls of put(): bits[j]
+ * (0 or 1) is the frame's bit j, b0 first */
+typedef void (*v92_frame_fn)(void *user, const uint8_t *bits, int nbits);
+
 typedef struct {
     const v92_map_t *map;
-    v92_putbit_fn put;
+    union {
+        v92_putbit_fn bit;      /* by_frame 0 */
+        v92_frame_fn frame;     /* by_frame 1 (v92_dec_set_frame) */
+    } out;
     void     *user;
     v90_scr_t scr;
     v92_mod_t mod;
     uint8_t   descramble;       /* 1: bits are descrambled before put() */
     uint8_t   hard;             /* 1: no trellis decoding (diagnostic) */
+    uint8_t   by_frame;         /* 1: out.frame, else out.bit (in padding: the
+                                   struct's size is unchanged) */
     /* code tables, built by v92_dec_init */
     uint8_t   nstates;          /* 16, 32 or 64 */
     uint8_t   nin;              /* branches into each state: 4, 8 or 16 */
@@ -87,8 +96,9 @@ int  v92_dec_init(v92_dec_t *d, const v92_map_t *map, v92_putbit_fn put,
 
 /* One received symbol, linear scale. If tent is not NULL it receives at
  * once the nearest constellation point of this interval's set (a plain
- * slicer decision, for the caller's adaptive loops). */
-void v92_dec_put(v92_dec_t *d, int32_t r, int32_t *tent);
+ * slicer decision, for the caller's adaptive loops). Returns that point's
+ * index: v92_slice of *tent. */
+int  v92_dec_put(v92_dec_t *d, int32_t r, int32_t *tent);
 
 /* Right after v92_dec_init: the state of the convolutional encoder at the
  * first symbol is not taken to be zero (8.7.1 says it is; a real analogue
@@ -105,6 +115,10 @@ void v92_dec_set_descramble(v92_dec_t *d, int on);
  * constellation, no trellis decoding and no delay. The reference the BER
  * test compares against. Call right after v92_dec_init(). */
 void v92_dec_set_hard(v92_dec_t *d, int on);
+
+/* fn takes each data frame's bits in one call, with the same user, in place
+ * of put() (which is no longer called). Call right after v92_dec_init(). */
+void v92_dec_set_frame(v92_dec_t *d, v92_frame_fn fn);
 
 /* Force out the decisions still inside the Viterbi decoder (end of a test,
  * before a cleardown). Only whole data frames are delivered. */
@@ -124,6 +138,22 @@ void v92_dec_flush_before(v92_dec_t *d, unsigned n, const int32_t *y);
  * variance). It rises to the scale of the squared point spacing when frame
  * alignment is lost. Not maintained in hard mode. */
 uint32_t v92_dec_quality(const v92_dec_t *d);
+
+/* (0.9.0, #68) An erasure: the next symbol, of interval i_in, put in with
+ * nothing known of it (every residue class with a point equally likely),
+ * the decoder's count of symbols and intervals moved on by one: the place
+ * of a sample the line dropped. */
+void v92_dec_erase(v92_dec_t *d);
+
+/* (0.9.0, #68) How well n received values y[0..n-1] fit the code with y[0]
+ * in data frame interval i0 (as v92_dec_put would take them, i0 its
+ * i_in): a Viterbi over the whole trellis frames among them from any state,
+ * the best path's metric gained per trellis frame (linear units squared)
+ * after the first V92_FIT_SETTLE frames; 0xFFFFFFFF if no frame is left.
+ * Reads d's code and map only. The upstream slip watch's test of a
+ * numbering against another (v92_p34d.c). */
+#define V92_FIT_SETTLE 2
+uint32_t v92_dec_fit(const v92_dec_t *d, const int32_t *y, int n, int i0);
 
 /* The slicer on its own: index of the constellation point of data frame
  * interval i nearest to r (a tie goes to the lower index). */

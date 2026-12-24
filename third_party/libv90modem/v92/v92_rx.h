@@ -51,6 +51,12 @@ int  v92_p6_tick(v92_p6_t *d, int16_t x, int32_t floor_rms);
 #define V92_EQ_NB     32    /* feedback taps */
 #define V92_TRN_REF   1900  /* symbols of TRN1u taken as known (it lasts >= 2040) */
 #define V92_TRN_EST0  600   /* estimator steps before the cursor is chosen */
+#define V92_TRN_CUR_LO 8    /* the cursor's range of taps (a channel a few ms long) */
+#define V92_TRN_CUR_HI 56
+#define V92_TRN_ALIGN_K0  32    /* TRN1u's start is looked for on samples K0..K1-1, */
+#define V92_TRN_ALIGN_K1  160   /* ... at the estimator's first step (V92_TRN_DL + 80) */
+#define V92_TRN_ALIGN_LATE 64   /* ... from LATE - V92_CH_LEAD samples early (the receiver started late) */
+#define V92_TRN_ALIGN_TAP 28    /* where a peak found outside the cursor's range is put */
 #define V92_SYM_UNIT  4096  /* LU in the symbol scale used here (Q12) */
 
 typedef struct {
@@ -77,7 +83,8 @@ typedef struct {
     int32_t  neq;               /* symbols equalised */
     uint32_t mse;               /* smoothed squared error, symbol scale */
     /* the decision just made (valid when v92_trn_tick returned 1) */
-    int32_t  dec_m;             /* symbol number, 0 = first symbol of TRN1u */
+    int32_t  dec_m;             /* symbol number, 0 = first symbol of TRN1u (renumbered
+                                   by a constant if the start was found off, v92_trn_init) */
     int16_t  dec_level;         /* +-1 (2 levels) or +-1, +-3 (4 levels) */
     int32_t  dec_y;             /* equaliser output, symbol scale */
 } v92_trn_t;
@@ -85,7 +92,11 @@ typedef struct {
 /* Start. The next sample given to v92_trn_tick() is taken as the one at
  * which the first symbol of TRN1u arrives, give or take: an error of a few
  * samples either way and the delay of the channel (up to about 30 samples)
- * are absorbed and measured (cpk). */
+ * are absorbed and measured (cpk). A start further off, from 40 samples late
+ * (TRN1u began 40 samples before the first sample given) to some 70 early,
+ * is found on the first V92_TRN_ALIGN_K1 samples and the symbols numbered
+ * afresh from it (cpk V92_TRN_ALIGN_TAP); symbol numbers then differ from
+ * TRN1u's count by a constant, which nothing that follows depends on. */
 void v92_trn_init(v92_trn_t *t);
 
 /* One sample in. Returns 1 when a symbol was decided (dec_m, dec_level,

@@ -337,8 +337,34 @@ static void test_terbo_tables(void)
     }
 }
 
+/* Table 1 and Figure 1/V.32 (1993), rows from +3i to -3i. The
+ * coordinates in the modem have twice the figure's scale. */
+static void nonredundant(void)
+{
+    static const int quad[4][4] = { {1,3,0,2}, {0,1,2,3}, {3,2,1,0}, {2,0,3,1} };
+    static const int rows[16] = { 11,9,14,15, 10,8,12,13, 1,0,4,6, 3,2,5,7 };
+    int p, q;
+    for (p = 0; p < 4; p++) for (q = 0; q < 16; q++) {
+        int x, y, dx, dy, prev = p, i;
+        int label = 4 * quad[q >> 2][p] + (q & 3);
+        v32_enc_t e = { p, 0 };
+        for (i = 0; i < 16 && rows[i] != label; i++) {}
+        v32_nr_encode(&e, q, &x, &y);
+        CHECK_EQ_I(x, (4 * (i % 4) - 6) * V32_PQ);
+        CHECK_EQ_I(y, (6 - 4 * (i / 4)) * V32_PQ);
+        CHECK_EQ_I(v32_nr_slice(x, y, V32_PQ, &dx, &dy), label);
+        CHECK_EQ_I(dx * V32_PQ, x); CHECK_EQ_I(dy * V32_PQ, y);
+        CHECK_EQ_I(v32_nr_decode(label, &prev), q);
+        CHECK_EQ_I(e.y, prev);
+    }
+    CHECK_EQ_I(v32_word_rates_far(0x0311), V32_R9600);
+    CHECK_EQ_I(v32_word_rates_far(0x0711), V32_R4800 | V32_R9600);
+}
+
 int main(void)
 {
+    nonredundant();
+
     test_scrambler();
     test_tables();
     test_subsets();

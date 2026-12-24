@@ -22,7 +22,5 @@ int  ansam_run(ansam_t *a, int16_t *out, int nsamp);
 /* After ansam_init: plain ANS (V.25: 2100 Hz, the envelope constant, the
  * reversals as they were set), not ANSam. The same average amplitude. */
 void ansam_plain(ansam_t *a);
-/* 1 when ansam_plain was called */
-int  ansam_is_plain(const ansam_t *a);
 
 #endif

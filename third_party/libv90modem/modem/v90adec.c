@@ -16,12 +16,6 @@ int v90adec_init(v90adec_t *d, const v90_map_t *m)
     return 0;
 }
 
-void v90adec_reset(v90adec_t *d)
-{
-    memset(d->gprev, 0, sizeof d->gprev);
-    d->qodd = 0; d->sprev = 0;
-}
-
 /* the label of Ucode u in interval i; a non-member is taken as the member
  * nearest by Ucode, and flagged */
 static int label(const v90adec_t *d, int i, unsigned u, int *bad)

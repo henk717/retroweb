@@ -76,8 +76,6 @@ void k56dec_init(k56dec_t *d, int rate, int pad, uint8_t rbs, int alaw, int sign
     }
 }
 
-int k56dec_bits(const k56dec_t *d) { return k56enc_bits(&d->e); }
-
 int k56dec_frame(k56dec_t *d, const uint8_t *oct, uint8_t *bits)
 {
     uint8_t in[K56ENC_N];

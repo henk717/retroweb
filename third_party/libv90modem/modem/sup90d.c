@@ -40,7 +40,7 @@ static void frames_reneg(p34d_t *p, int resync)
         p->mp.max_rate++;
         p->up_flags |= P34_UP_LAST; rate_moved(p);
     }
-    if (resync) p->up_flags2 = (uint8_t)((p->up_flags2 & 0x3Cu) | P34_RESYNC);
+    if (resync) p->up_flags2 = (uint8_t)((p->up_flags2 & RESYNC_COUNTS) | RESYNC_ON);
     else { p->up_flags |= P34_RN_FRAMES; p->up_flags2 = 0; }
     p->up_flags |= P34_HOLD; v34up_hold(&p->up);
     start_rd(p);
@@ -75,82 +75,32 @@ static void rate_down(p34d_t *p, int one_step, int rule)
     start_rd(p);
 }
 
-/* The error watch's rules for a resync of ours, as v34dx's rs_worse (the
- * relapse within P34_RESYNC_MS, P34_RS_RUN alarms within P34_RS_GAP_MS) */
-static int rs_worse(const p34d_t *p, unsigned *run, unsigned *byp, unsigned *bypl, int *relapse)
+/* The resync rules (resync.h), on this engine's state */
+static resync_t rs_of(p34d_t *p)
 {
-    int entry = (p->up_flags2 & P34_RS_ENTRY) != 0;
-    int near = entry && (int64_t)p->t < MS(P34_RS_GAP_MS);
-    *relapse = entry && (int64_t)p->t < MS(P34_RESYNC_MS);
-    *run = near ? ((p->up_flags2 >> 2) & 3u) + 1u : 0u;
-    if (*run > 3u) *run = 3u;               /* (two bits) */
-    *byp = *relapse ? (p->up_flags2 >> 4) & 3u : 0u;
-    *bypl = near ? (p->up_flags2 >> 4) & 3u : 0u;
-    return *relapse || *run >= P34_RS_RUN;
+    resync_t r = { &p->up, &p->note, p->now, p->t, p->slip_at, &p->slip_on, &p->up_flags2,
+                   &p->byp_at, &p->host_at, &p->byp_used, &p->host_used, p->cfg.sym_rate };
+    return r;
 }
 
-static void rs_go(p34d_t *p, unsigned run, unsigned byp)
-{
-    p->slip_on = 0;
-    p->up_flags2 = (uint8_t)((run << 2) | (byp << 4));
-    frames_reneg(p, 1);
-}
-
-static int32_t rs_syms(const p34d_t *p, int32_t ms) { return (int32_t)((int64_t)ms * p->cfg.sym_rate / 1000); }
-
-/* as v34dx's rs_bypass */
-static int rs_bypass(p34d_t *p, unsigned byp)
-{
-    return byp < P34_RS_RUN && v34up_budget(p->now, &p->byp_at, &p->byp_used, (uint32_t)MS(P34_BYP_EVERY_MS), P34_BYP_BURST);
-}
-
-/* a slip's run, as v34dx's rs_slip: one that began at a hole in the
- * signal (a bearer's fill), or followed the host's report and lasted
- * P34_SLIP_HOST_MS from it */
-static int rs_slip(const p34d_t *p)
-{
-    int32_t run = p->up.run;
-    int32_t lead = run - p->up.since_hole - p->up.hole_len;   /* (its first bad symbol to the hole's start) */
-    if (run >= V34UP_BAD_SYMS / 2 && p->up.since_hole < V34UP_NO_HOLE && lead >= -P34_HOLE_SLACK && lead <= P34_HOLE_LEAD) return 1;
-    return p->slip_on && (int32_t)(p->now - p->slip_at) >= 0
-        && run >= rs_syms(p, P34_SLIP_HOST_MS)
-        && run <= (int32_t)((int64_t)(int32_t)(p->now - p->slip_at) * p->cfg.sym_rate / 8000) + P34_HOLE_SLACK;
-}
-
-/* The error watch's alarm (V34UP_SLOW, the frames not suspect): as
- * v34dx's resync_rule */
+/* The error watch's alarm (V34UP_SLOW, the frames not suspect; inrow: its
+ * bad symbols in a row): the resync, or the drop */
 static void resync_rule(p34d_t *p, int32_t inrow)
 {
-    unsigned run, byp, bypl; int relapse;
-    int rx = CEV_OF(WHY_RX_ERRORS);
-    if (!rs_worse(p, &run, &byp, &bypl, &relapse)) { supnote(&p->note, SUPR_RESYNC, SUPA_RENEG_SAME, rx, 0); rs_go(p, run, bypl); }
-    else if (rs_slip(p) && rs_bypass(p, byp)) { supnote(&p->note, SUPR_RESYNC_BYPASS, SUPA_RENEG_SAME, rx, 0); rs_go(p, run, byp + 1); }
-    else if (!rs_slip(p) && inrow >= V34UP_BAD_SYMS / 2 && bypl < P34_RS_RUN) {
-        supnote(&p->note, SUPR_RESYNC_F19, SUPA_RENEG_SAME, rx, 0); rs_go(p, run, bypl + 1);    /* (F19's rule) */
-    }
-    else { p->slip_on = 0; rate_down(p, 0, SUPR_DROP); }
+    resync_t r = rs_of(p);
+    if (resync_alarm(&r, inrow) == RESYNC_GO) frames_reneg(p, 1);
+    else rate_down(p, 0, SUPR_DROP);
 }
 
-/* the host's slip report (p34d_slip) on each data symbol: as v34dx's
- * rs_tick */
+/* On each data symbol with nothing from the watches: the host's slip
+ * report (p34d_slip) */
 static void rs_tick(p34d_t *p)
 {
-    int32_t d;
+    resync_t r;
     if (!p->slip_on) return;
     if (p->state != P34_DATA || p->in_reneg || p->clearing) { p->slip_on = 0; return; }
-    d = (int32_t)(p->now - p->slip_at);
-    if (d < 0) return;
-    if (rs_slip(p)) {
-        unsigned run, byp, bypl; int relapse, worse = rs_worse(p, &run, &byp, &bypl, &relapse);
-        p->slip_on = 0;
-        if (relapse || !v34up_budget(p->now, &p->host_at, &p->host_used, (uint32_t)MS(P34_HOST_EVERY_MS), P34_HOST_BURST)) {
-            supnote(&p->note, SUPR_HOST_SLIP_REFUSED, SUPA_NONE, CEV_FRAMES, 0);
-            return;
-        }
-        if (!worse) { supnote(&p->note, SUPR_HOST_SLIP, SUPA_RENEG_SAME, CEV_FRAMES, 0); rs_go(p, run, bypl); }
-        else if (rs_bypass(p, byp)) { supnote(&p->note, SUPR_HOST_SLIP_BYPASS, SUPA_RENEG_SAME, CEV_FRAMES, 0); rs_go(p, run, byp + 1); }
-        else supnote(&p->note, SUPR_HOST_SLIP_REFUSED, SUPA_NONE, CEV_FRAMES, 0);
-    } else if (d > MS(P34_SLIP_WAIT_MS + P34_SLIP_HOST_MS)) p->slip_on = 0;
+    r = rs_of(p);
+    if (resync_host(&r) == RESYNC_GO) frames_reneg(p, 1);
 }
 
 int p34d_slip(p34d_t *p, int32_t rel)
@@ -200,7 +150,7 @@ void sup90d_reneg_limit(p34d_t *p)
 {
     int drn;
     if (p->rxmode != RX_SEQ) return;
-    if ((p->up_flags & P34_RN_FRAMES) || (p->up_flags2 & P34_RESYNC)) return;     /* (as v34dx's reneg_limits) */
+    if ((p->up_flags & P34_RN_FRAMES) || (p->up_flags2 & RESYNC_ON)) return;     /* (as v34dx's reneg_limits) */
     drn = v34up_rate_n(v34up_snr_db10(p->up.rx.mse), p->cfg.sym_rate);
     if (drn < 2) drn = 2;
     if (drn < p->mp.max_rate) {
@@ -228,9 +178,31 @@ void sup90d_far_reneg(p34d_t *p)
     }
 }
 
+/* (0.9.0, #30) The training watch (suptrn.h; cfg.noisy_rt): the start-up's
+ * TRN2d has measured the line (snr_db10, before data_snr's correction) */
+void sup90d_trained(p34d_t *p)
+{
+    sup_noisy_trained(&p->best_db10, &p->clean_db10, &p->noisy_fl, &p->noisy_at, p->snr_db10, (uint16_t)(p->now >> 13));
+}
+
+/* ... and in data mode, the start-up having trained in noise: once the
+ * noise has gone and the rate is still short of the call's best, a
+ * retrain, whose TRN1d trains the canceller on the clean line (as v34dx's,
+ * sup34.c) */
+static void noisy_watch(p34d_t *p)
+{
+    if (!p->up.rx_ready || p->clearing) { p->noisy_at = (uint16_t)(p->now >> 13); return; }
+    if (!sup_noisy_due(p->best_db10, p->clean_db10, &p->noisy_fl, &p->noisy_at, (uint16_t)(p->now >> 13),
+                       v34up_snr_db10(v34up_mse_mean(&p->up)), p->up_rate / 2400, p->cfg.sym_rate)) return;
+    supnote(&p->note, SUPR_NOISY_TRAINING, SUPA_RETRAIN, CEV_RATE_UP, 0);
+    retrain(p, WHY_OURS);
+}
+
 /* A data-mode symbol's event (the watches are off during a renegotiation) */
 void sup90d_rules(p34d_t *p, int ev, int32_t inrow)
 {
+    /* (the training watch: any event is a moment the line is not clean) */
+    if (ev != V34UP_NONE && (p->noisy_fl & SUP_NF_ON)) p->noisy_at = (uint16_t)(p->now >> 13);
     switch (ev) {
     /* in a renegotiation the call was up: not its end */
     case V34UP_B1_BAD:
@@ -239,7 +211,7 @@ void sup90d_rules(p34d_t *p, int ev, int32_t inrow)
          * it, which renegotiates again (as v34dx's; a
          * retrain, as before, was the far more fragile answer on a slipping
          * bearer: 0.8.0 line E with PR #22) */
-        if (p->in_reneg && !(p->stop_note & P34_NOTE_FAR) && (!(p->up_flags & P34_UP_LAST) || (p->up_flags & P34_RN_FRAMES) || (p->up_flags2 & P34_RESYNC))) {
+        if (p->in_reneg && !(p->stop_note & P34_NOTE_FAR) && (!(p->up_flags & P34_UP_LAST) || (p->up_flags & P34_RN_FRAMES) || (p->up_flags2 & RESYNC_ON))) {
             p->in_reneg = 0; p->up_flags2 = 0; rate_down(p, 1, SUPR_B1_OURS_STEP); p->up_flags |= P34_HOLD; v34up_hold(&p->up);
         }
         else if (p->in_reneg) {     /* (the caller's, or our up-step's) */
@@ -268,6 +240,8 @@ void sup90d_rules(p34d_t *p, int ev, int32_t inrow)
     case V34UP_NONE:
         rs_tick(p);
         if (p->state == P34_DATA && !p->in_reneg) up_watch(p);
+        /* (0.9.0, #30) the training watch, where nothing above began a renegotiation */
+        if ((p->noisy_fl & SUP_NF_ON) && p->state == P34_DATA && !p->in_reneg) noisy_watch(p);
         break;
     default: break;
     }

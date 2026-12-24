@@ -20,6 +20,7 @@ void ans_v34_cfg(const answer_t *a, v34ans_cfg *c)
     c->k56 = (uint8_t)(ANS_K56_AGREED_OF(a) ? (a->p2cfg.alaw ? 2 : 1) : 0);     /* 2: A-law (spec K7) */
     c->tx_cap = (a->cfg.modes & ANS_MODE_V34_TX_CAP) != 0;
     c->srch = NULL;         /* (ans_start_v34 gives the echo search its storage) */
+    c->noisy_rt = (a->cfg.v8_opts & ANS_V8_OPT_RETRAIN_CLEAN) != 0;     /* (0.9.0, #30) */
 }
 
 void answer_v34_tx_cap(const answer_t *a, int *proj_bps, int *ask_bps, int *capped)
@@ -51,14 +52,21 @@ void ans_start_v34(answer_t *a)
     v34ans_cfg c;
     ans_v34_cfg(a, &c);
     /* the echo search (0.9.0, #26): its state in u (answer.h) */
-    c.srch = (a->cfg.v8_opts & ANS_V8_OPT_V34_ECHO_SEARCH) ? &a->u.srch : NULL;
+    c.srch = (a->cfg.v8_opts & ANS_V8_OPT_V34_ECHO_SEARCH) ? &a->u.v34w.srch : NULL;
     v34ans_init(&a->v34, &c);
     ans_enter(a, ANS_V34); a->t = 0;
 }
 
+/* (0.9.0, #68) the slip watch's storage (answer.h u.v34w.slip), or NULL */
+static v34slip_t *slip_watch(answer_t *a)
+{
+    if (!(a->cfg.v8_opts & ANS_V8_OPT_UP_SLIP)) return NULL;
+    return a->modulation == ANS_MOD_NONE || a->modulation == ANS_MOD_V34 || a->modulation == ANS_MOD_V90 ? &a->u.v34w.slip : NULL;
+}
+
 static int16_t tick(answer_t *a, int16_t rx)
 {
-    int16_t tx = v34ans_tick(&a->v34, rx);
+    int16_t tx = v34ans_tick_slip(&a->v34, rx, slip_watch(a));
     if (a->v34.from_v90) {
         /* the caller chose V.34 in INFO1a: a retrain is Phase 2 of V.90
          * again, whoever began it (V.90 9.2.1.1.8), with the silence and
@@ -119,4 +127,7 @@ static int snr_den(const answer_t *a, int64_t *num, int64_t *den)
 /* V.34 after V.90 Phase 2 has that Phase 2's figure */
 static int rtd(const answer_t *a) { return a->v8.selected == V8_SEL_V90 ? a->p2.rtd : a->v34.p2.rtd; }
 
-const ans_scheme_t ans_v34 = { tick, cleardown, retrain, moving, snr_den, rtd, NULL, 0 };
+static int renegotiate(answer_t *a) { return v34ans_renegotiate(&a->v34, 0); }
+/* the caller's S heard (DX_RN_S), else ours: rate_down's */
+static int reneg_cev(const answer_t *a) { return v34dx_reneg_cev(&a->v34.dx); }
+const ans_scheme_t ans_v34 = { tick, cleardown, retrain, moving, snr_den, rtd, NULL, renegotiate, reneg_cev, 0 };

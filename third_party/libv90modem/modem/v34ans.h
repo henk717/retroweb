@@ -31,6 +31,8 @@ typedef struct {
     int x2;                 /* offer x2 in Phase 2 (p2ans_cfg.x2): V.8 made our JM x2's */
     uint8_t k56;            /* K56flex was agreed in V.8bis (answer_t.k56, ANS_K56_AGREED): Phase 2
                                (p2ans_cfg.k56) may flag INFO1a, first and in a retrain */
+    uint8_t noisy_rt;       /* (0.9.0, #30) the training watch (v34dx_cfg.noisy_rt), in what
+                               was padding; not given to V.34 chosen by V.90's Phase 2 */
     uint8_t tx_cap;         /* 1: our MP's transmit ceiling capped at the caller's INFO1c /
                                INFO1a projection (v34_tx_ceiling); 0: max_tx_rate alone */
     struct v34srch *srch;   /* (0.9.0, #26) the echo search's state (v34dx_cfg.srch), the
@@ -83,6 +85,8 @@ typedef struct {
 
 void    v34ans_init(v34ans_t *a, const v34ans_cfg *cfg);
 int16_t v34ans_tick(v34ans_t *a, int16_t rx);
+/* (0.9.0, #68) with the receiver's slip watch in sl, or NULL (v34dx_tick_slip) */
+int16_t v34ans_tick_slip(v34ans_t *a, int16_t rx, v34slip_t *sl);
 /* data signalling rates in bit/s, 0 before data mode: tx = answer -> call */
 int     v34ans_tx_rate(const v34ans_t *a);
 int     v34ans_rx_rate(const v34ans_t *a);

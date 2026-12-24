@@ -62,48 +62,65 @@ void v90a__set_cons(v90a_t *a, const v90_cp_t *cp, int32_t m)
 
 /* ---- downstream ---- */
 
-/* Jd, Jd': the sign of UINFO, differentially, through the GPC descrambler
- * that has run since TRN1d began (8.4.2, 8.4.3) */
-static void jd_bit(v90a_t *a, const v90arx_dec_t *d)
+/* Jd, Jd' (V.92: Jd, Jp, Jp'): the sign of UINFO, differentially, through the
+ * GPC descrambler that has run since TRN1d began (8.4.2, 8.4.3) */
+int v90a__jd_sign(v90a_t *a, const v90arx_dec_t *d)
 {
-    int c = d->sign ^ a->jprev, bit;
+    int c = d->sign ^ a->jprev;
     a->jprev = d->sign;
-    bit = v90_descramble_gpc(&a->jscr, c);
-    if (!a->jd_ok) {
-        if (a->jbn > 0) {
-            a->jb[a->jbn++] = (uint8_t)bit;
-            if (a->jbn == V90_JD_BITS) {
-                if (v90_jd_parse(a->jb, V90_JD_BITS, &a->jd) == V90_JD_BITS) {
-                    a->jd_ok = 1; a->t_jd = a->now; a->jdp_zeros = 0; a->jbn = 0;
-                    if (a->us == U_QUIET) ugo(a, U_SJ);         /* 9.3.2.7: S */
-                } else a->jbn = 0;
-                a->jsh.ones = 0;
-            }
-            return;
-        }
+    return v90_descramble_gpc(&a->jscr, c);
+}
+
+/* the hunt for the first sequence: its sync, then the rest of its n bits */
+int v90a__jd_collect(v90a_t *a, int bit, int n)
+{
+    if (a->jbn == 0) {
         if (seqhunt_bit(&a->jsh, bit)) { memset(a->jb, 1, 17); a->jb[17] = 0; a->jbn = 18; }
-        return;
+        return 0;
     }
-    /* after a good Jd: another Jd (it begins with ones), or Jd' (12 zeros) */
-    if (a->jbn == 0 && !bit) {
+    a->jb[a->jbn++] = (uint8_t)bit;
+    if (a->jbn < n) return 0;
+    a->jbn = 0; a->jsh.ones = 0;
+    return 1;
+}
+
+/* in step with the sequences, which begin with ones: 12 zeros where one
+ * would begin (may: where they can come) are the end of them */
+int v90a__jdp_bit(v90a_t *a, const v90arx_dec_t *d, int bit, int may)
+{
+    int s;
+    if (a->jbn == 0 && !bit && may) {
         a->jdp_m = d->m; a->jdp_zeros = 1;
         /* the DIL begins 12 symbols on, at a data frame boundary: known from
          * here, nothing learnt while it runs */
         a->dil_m0 = d->m + 12; a->dil_mnext = a->dil_m0; a->dil_end = -1;
         v90dil_cur_init(&a->dcur);
         v90arx_hold(&a->rx, 1);
-    } else if (a->jdp_zeros > 0) {
-        if (bit) { a->jdp_zeros = 0; a->dil_m0 = -1; v90arx_hold(&a->rx, 0); }     /* a Jd after all */
-        else if (++a->jdp_zeros == 12) {
-            int s;
-            a->t_jdp = a->now;
-            for (s = 0; s < 6; s++) a->sig_jd[s] = (uint32_t)v90arx_mse_slot(&a->rx, s);
-            v90dil_acc_init(&a->acc);
-            a->acc_on = 1;
-            a->ds = D_DIL;
-            return;
-        }
+        return 0;
     }
+    if (a->jdp_zeros == 0) return 0;
+    if (bit) { a->jdp_zeros = 0; a->dil_m0 = -1; v90arx_hold(&a->rx, 0); return 0; }    /* a sequence after all */
+    if (++a->jdp_zeros < 12) return 0;
+    v90a__jdp_check(a);
+    a->t_jdp = a->now;
+    for (s = 0; s < 6; s++) a->sig_jd[s] = (uint32_t)v90arx_mse_slot(&a->rx, s);
+    v90dil_acc_init(&a->acc);
+    a->acc_on = 1;
+    a->ds = D_DIL;
+    return 1;
+}
+
+static void jd_bit(v90a_t *a, const v90arx_dec_t *d)
+{
+    int bit = v90a__jd_sign(a, d);
+    if (!a->jd_ok) {
+        if (v90a__jd_collect(a, bit, V90_JD_BITS) && v90_jd_parse(a->jb, V90_JD_BITS, &a->jd) == V90_JD_BITS) {
+            a->jd_ok = 1; a->t_jd = a->now; a->jdp_zeros = 0;
+            if (a->us == U_QUIET) ugo(a, U_SJ);                 /* 9.3.2.7: S */
+        }
+        return;
+    }
+    if (v90a__jdp_bit(a, d, bit, 1)) return;
     if (++a->jbn >= V90_JD_BITS) a->jbn = 0;
 }
 
@@ -150,8 +167,9 @@ void v90a__job_step(v90a_t *a)
         if (v90dil_design_step(&a->jw.cp, &a->res, &a->cp, &a->cp_ch)) {
             a->job = JOB_NONE;
             if (a->jw.cp.k == 0 || v90_map_from_cp(&a->dmap, &a->cp) != 0) {
+                if (rate_again(a)) { v90a__end(a, V90A_ERR_RATE); return; }
                 /* nothing fits: CP with drn = 0 is the cleardown (8.5.2; V.92: CPu, 9.11) */
-                a->clearing = 1; a->error = V90A_ERR_RATE; a->cpus_left = CLEAR_CPS;
+                a->clearing = 1; a->clear_err = V90A_ERR_RATE; a->cpus_left = CLEAR_CPS;
             }
             a->cp_ready = 1;
         }
@@ -207,9 +225,34 @@ void v90a__dil_finish(v90a_t *a)
     a->ds = D_DILEND;
 }
 
+/* Some digital peers send Ri before hearing our S/S-bar. A click can
+ * invert the fourth symbol, so keep learning normally until the next
+ * +++--- unit confirms the transition. Leave the first three references
+ * (identical in DIL and Ri) and remove only samples we counted. */
+static int early_ri(v90a_t *a)
+{
+    int32_t m = a->seg_m;
+    int32_t h = v90_ucode_linear(a->alaw, (unsigned)a->cfg.uinfo) * (1 << YF) / 2;
+    int k;
+    if (m - a->dil_m0 < V90DIL_PASS || a->ry[(m + 3) & 63] >= -h) return 0;
+    for (k = 0; k < 3; k++) if (a->ry[(m + k) & 63] <= h) return 0;
+    for (k = 6; k < 12; k++) if ((a->ry[(m + k) & 63] > 0) != (k < 9)) return 0;
+    for (k = 3; k < 11; k++) {
+        int i = (m + k) & 63;
+        if (a->cfg.slip_watch) {
+            int j = (m + k) & (V90A_SWR - 1);
+            if (!(a->swr_k[j] & V90A_SWR_ON)) continue;
+            a->swr_k[j] = 0;
+        }
+        v90dil_acc_sub(&a->acc, (m + k) % 6, a->dsu[i], a->dsp[i], a->ry[i]);
+    }
+    return v90dil_acc_min(&a->acc) >= 2;
+}
+
 static void dil_dec(v90a_t *a, const v90arx_dec_t *d)
 {
     int32_t m = d->m;
+    if (a->cfg.slip_watch) a->swr_k[m & (V90A_SWR - 1)] = 0;     /* (below: what it counts) */
     if (a->dil_m0 < 0 || m < a->dil_m0 || (a->dil_end >= 0 && m >= a->dil_end)) return;
     if (a->dsf[m & 63]) {
         int mn = a->acc_on ? v90dil_acc_min(&a->acc) : 0;
@@ -220,7 +263,55 @@ static void dil_dec(v90a_t *a, const v90arx_dec_t *d)
         if (a->acc_on && mn >= 2 && a->rx.hold) v90arx_hold(&a->rx, 0);
         if (a->acc_on && mn >= DIL_MIN) { v90a__dil_finish(a); if (a->state == V90A_ENDED) return; }
     }
-    if (a->acc_on) v90dil_acc_add(&a->acc, d->slot, a->dsu[m & 63], a->dsp[m & 63], d->y);
+    if (a->acc_on && !a->pcm && m == a->seg_m + 11 && early_ri(a)) {
+        v90a__dil_finish(a);
+        a->ri_m0 = a->dil_end = a->seg_m; a->t_ri = a->now;
+        a->hold_until = m + V90ARX_NB;
+        v90arx_hold(&a->rx, 1);
+        a->ri_units = 1;    /* the second unit, as in ri_dec */
+        a->ds = D_RI;
+        return;
+    }
+    /* the slip watch on: a symbol off by more than its level and far off
+     * (8 sigma: the other sign, a slip the watch has yet to find, some 24
+     * symbols) is not counted, or the level its next symbols are known at
+     * would be the slip's (a 6 dB pad, the most a line takes off, is half
+     * a level) */
+    if (a->cfg.slip_watch) {
+        int64_t e2 = (int64_t)d->e * d->e, l = (int64_t)d->y - d->e;
+        if (e2 > l * l && e2 > 64 * v90arx_sw_gate(&a->rx)) return;
+    }
+    if (a->acc_on && v90dil_acc_add(&a->acc, d->slot, a->dsu[m & 63], a->dsp[m & 63], d->y) && a->cfg.slip_watch) {
+        int i = (int)(m & (V90A_SWR - 1));
+        a->swr_y[i] = d->y;
+        a->swr_k[i] = (uint16_t)(V90A_SWR_ON | (unsigned)d->slot << 8 | (a->dsp[m & 63] ? 0x80u : 0u) | a->dsu[m & 63]);
+    }
+}
+
+void v90a__slip_found(v90a_t *a, int32_t m0, int n)
+{
+    int32_t m;
+    for (m = m0; a->acc_on && m < m0 + n; m++) {     /* (the DIL's sums, while it counts) */
+        int i = (int)(m & (V90A_SWR - 1));
+        unsigned k = a->swr_k[i];
+        if (!(k & V90A_SWR_ON)) continue;
+        v90dil_acc_sub(&a->acc, (int)(k >> 8) & 7, (int)(k & 127), (k & 0x80u) != 0, a->swr_y[i]);
+        a->swr_k[i] = 0;
+    }
+    supnote(&a->note, SUPR_V90A_SLIP, SUPA_REPAIR, CEV_FRAMES, 0);
+}
+
+void v90a__jdp_check(v90a_t *a)
+{
+    int c;
+    if (!a->cfg.slip_watch) return;
+    memset(a->swr_k, 0, sizeof a->swr_k);      /* the DIL's records begin */
+    c = (int)(((a->dil_m0 % 6) + 6) % 6);
+    if (c == 0) return;
+    c = c > 3 ? 6 - c : -c;             /* (-3 .. 2, as v90arx_renumber takes it) */
+    v90arx_renumber(&a->rx, c);
+    a->jdp_m += c; a->dil_m0 += c; a->dil_mnext = a->dil_m0;
+    supnote(&a->note, SUPR_V90A_SLIP, SUPA_REPAIR, CEV_FRAMES, 0);
 }
 
 static void ri_dec(v90a_t *a, const v90arx_dec_t *d)
@@ -249,7 +340,7 @@ static void ri_dec(v90a_t *a, const v90arx_dec_t *d)
         a->trn2d_syms = 0;
         if (a->pcm) {
             /* a Phase 4: its first CPd must carry all three parts */
-            v92aseq_phase4(&a->aseq); a->got_suvd = a->got_cpd = a->got_ack = 0;
+            v92aseq_init(&a->aseq); a->got_suvd = a->got_cpd = a->got_ack = 0;
         }
         a->ds = D_TRAIN;
     }
@@ -371,7 +462,8 @@ static void frame(v90a_t *a, int32_t m0)
         }
         if (pol && (a->rd_frames == 0 || pol == a->rd_pol)) { a->rd_pol = pol; a->rd_frames++; }
         else a->rd_frames = 0;
-        if (a->rd_frames >= 2 && !a->col_frames) {      /* (a lost receiver decides anything) */
+        /* (a lost receiver decides anything; #29: the hunt found Rd) */
+        if (a->rd_frames >= 2 && (a->reneg_ours == 4 ? a->rx.hunt_got != 0 : !a->col_frames)) {
             /* 9.6.2.2: the digital modem renegotiates; S, S-bar, CP from us.
              * V.92 (9.8.2.2): our Ru waits for its Rd-bar. Of the two frames
              * held back the newer is the first Rd; the older is data (unless
@@ -408,7 +500,10 @@ static void frame_dec(v90a_t *a, const v90arx_dec_t *d)
     if (d->m < mref) return;
     k = (d->m - mref) % 6;
     a->fu[k] = d->ucode; a->fp[k] = d->sign;
-    if (a->ds == D_TRAIN && ++a->trn2d_syms == TRN2D_MEAS && !a->cp_ready) design_cp(a);
+    if (a->ds == D_TRAIN && ++a->trn2d_syms == TRN2D_MEAS && !a->cp_ready) {
+        /* (#29) the click renegotiation: the line as it was, CP as it was */
+        if (a->reneg_ours == 4) a->cp_ready = 1; else design_cp(a);
+    }
     if (a->ds == D_DATA && !a->clearing) {
         /* the downstream gone: the equaliser's input 12 dB under what it was
          * for 0.5 s (its error says nothing: with nothing coming in, the
@@ -421,6 +516,7 @@ static void frame_dec(v90a_t *a, const v90arx_dec_t *d)
     if (k == 5) {
         frame(a, d->m - 5);
         if (a->ds == D_DATA && a->state == V90A_DATA) v90a__line_watch(a);
+        else if (a->reneg_ours == 4 && a->state == V90A_RENEG) v90a__click_watch(a);     /* (#29) */
     }
 }
 

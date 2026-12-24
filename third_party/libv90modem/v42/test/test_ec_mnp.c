@@ -276,6 +276,28 @@ static void odp_lapm(void)
            st[1] == V42EC_CONNECTED ? "connected" : "NOT CONNECTED", pr[1], h[0] == h[1] ? "the same as" : "DIFFERENT FROM");
 }
 
+/* Drop acknowledgments through two recovery attempts. */
+static void feedback_loss(void)
+{
+    mnp_peer_cfg pc = peer_cfg(3);
+    uint8_t data[512], got[512];
+    int i;
+    rig_init(&R, SRC_PEER, 1, 1, &pc);
+    rig_run(&R, 1500);
+    CHECK_EQ_I(v42ec_state(&R.e), V42EC_CONNECTED);
+    for (i = 0; i < 512; ++i) data[i] = (uint8_t)i;
+    R.cut = 1;
+    CHECK_EQ_I(v42ec_write(&R.e, data, sizeof data), sizeof data);
+    rig_run(&R, 2 * R.e.l.mnp.t401_ms + 500);
+    CHECK_EQ_I(R.e.phase.watch.cuts, 1);
+    CHECK_EQ_I(R.e.phase.watch.limit, 32);
+    R.cut = 0;
+    rig_run(&R, 5000);
+    CHECK_EQ_I(mnppeer_read(&R.p, got, sizeof got), sizeof got);
+    CHECK(!memcmp(data, got, sizeof data));
+    CHECK_EQ_I(v42ec_state(&R.e), V42EC_CONNECTED);
+}
+
 /* an LR in framing mode 2 or 3: MNP, our LR in that framing, then 2 KiB
  * each way */
 static void lr_mode(int framing)
@@ -307,7 +329,7 @@ static void lr_mode(int framing)
            lr2 ? "start-stop" : "HDLC", ok && up.h_out == up.h_in && down.h_out == down.h_in ? "intact" : "DAMAGED");
 }
 
-/* an ODP for T400, then an LR: the ODP wins, LAPM */
+/* An ODP followed by an HDLC LR keeps the existing LAPM preference. */
 static void odp_then_lr(void)
 {
     mnp_peer_cfg pc = peer_cfg(3);
@@ -319,6 +341,121 @@ static void odp_then_lr(void)
     CHECK(R.p.est_tries >= 1);
     CHECK_EQ_I(v42ec_state(&R.e), V42EC_ESTABLISH);
     printf("odp_then_lr: protocol %d (LAPM) after the peer's %d LRs\n", proto(&R.e), R.p.est_tries);
+}
+
+/* V.42 (1996) 7.2.1.2, A.6.4: the caller missed the ADP. Its LR and
+ * confirming LA use start-stop even when the data will use HDLC. */
+static void odp_then_startstop(void)
+{
+    static const uint8_t syn_lr[] = { 0x16, 0x10, 0x02 };
+    mnp_peer_cfg pc = peer_cfg(3);
+    stream_t up, down;
+    v42ec_status_t s;
+    int ok;
+    pc.odp_first = 1;
+    pc.lr_delay_ms = 1250;
+    pc.k = 4; pc.send_opt = 1; pc.opt = 3; pc.param9 = 1;
+    rig_init(&R, SRC_PEER, 1, 0, &pc);
+    R.p.est_framing = 2;
+    R.bps = 19200;
+    v42ec_set_rates(&R.e, R.bps, R.bps);
+    rig_run(&R, 1200);
+    CHECK_EQ_I(proto(&R.e), V42EC_PROTO_LAPM);
+    CHECK_EQ_I(v42ec_state(&R.e), V42EC_DETECT);
+    CHECK(R.e.t_est > 0);
+    rig_run(&R, 300);
+    v42ec_get_status(&R.e, &s);
+    CHECK_EQ_I(s.protocol, V42EC_PROTO_MNP);
+    CHECK_EQ_I(s.state, V42EC_CONNECTED);
+    CHECK_EQ_I(R.e.t_est, -1);
+    CHECK_EQ_I(s.mnp_framing, 3);
+    CHECK_EQ_I(s.comp_alg, V42EC_COMP_NONE);
+    CHECK(v42det_tx_boundary(&R.e.det_tx));
+    CHECK_EQ_I(R.p.est_tries, 1);
+    CHECK_EQ_I(mnppeer_state(&R.p), MNPP_CONNECTED);
+    CHECK(async_has(&R, syn_lr, 3));
+    CHECK_EQ_I(v42ec_read_avail(&R.e), 0);
+    if (s.state != V42EC_CONNECTED) return;
+    stream_init(&up, 123u); stream_init(&down, 987u);
+    ok = rig_data(&R, &up, &down, 2048, 5000);
+    CHECK(ok);
+    CHECK_EQ_I(up.h_out, up.h_in);
+    CHECK_EQ_I(down.h_out, down.h_in);
+    printf("odp_then_startstop: LR and LA in start-stop, MNP data in mode %d, 2 KiB each way %s\n",
+           s.mnp_framing, ok && up.h_out == up.h_in && down.h_out == down.h_in ? "intact" : "DAMAGED");
+}
+
+static void odp_in(rig_t *r)
+{
+    int i;
+    for (i = 0; i < 4; i++) {
+        char_in(r, (uint8_t)((i & 1) ? 0x91 : 0x11));
+        mark_in(r, 14);
+    }
+}
+
+/* A short LR finishes before the last of the ten required ADPs. */
+static void odp_short_lr(void)
+{
+    rig_init(&R, SRC_BITS, 1, 1, NULL);
+    odp_in(&R);
+    frame2_in(&R, lr_courier, sizeof lr_courier, 0);
+    rig_run(&R, 183);  /* 439 bits, LR complete at 438, tenth ADP ends at 448 */
+    CHECK_EQ_I(proto(&R.e), V42EC_PROTO_MNP);
+    CHECK_EQ_I(R.e.det_tx.patterns, 9);
+    rig_run(&R, 20);
+    CHECK_EQ_I(R.e.det_tx.patterns, 10);
+    CHECK(v42det_tx_boundary(&R.e.det_tx));
+    CHECK_EQ_I(R.out[448], 0);  /* start of SYN */
+}
+
+/* A bad checksum, a malformed request, MNP off or a protocol phase
+ * already under way must not replace LAPM. */
+static void odp_lr_guards(void)
+{
+    enum { OFF, BAD_FCS, BAD_CONST, NO_CREDIT, BAD_MODE, EXTRA_DATA, FLAGS, N_CASES };
+    int test, j;
+    for (test = 0; test < N_CASES; test++) {
+        uint8_t lr[sizeof lr_courier + 1] = { 0 };
+        memcpy(lr, lr_courier, sizeof lr_courier);
+        rig_init(&R, SRC_BITS, test != OFF, 1, NULL);
+        odp_in(&R);
+        mark_in(&R, 480);
+        if (test == BAD_CONST) lr[2] = 0;
+        if (test == BAD_MODE) lr[13] = 4;
+        if (test == NO_CREDIT) lr[16] = 0;
+        if (test == FLAGS) for (j = 0; j < 12; j++) flag_in(&R);
+        frame2_in(&R, lr, (int)sizeof lr_courier + (test == EXTRA_DATA), test == BAD_FCS);
+        rig_run(&R, 1000);
+        CHECK_EQ_I(R.max_proto & (1 << V42EC_PROTO_MNP), 0);
+        CHECK_EQ_I(proto(&R.e), V42EC_PROTO_LAPM);
+        CHECK_EQ_I(v42ec_state(&R.e), test == FLAGS ? V42EC_ESTABLISH : V42EC_DETECT);
+    }
+}
+
+/* no ODP: an LR after a stuck transmit buffer's flags (an abort and five
+ * flags over and over, as a USR Courier's data can start) and mark, in
+ * start-stop and in HDLC; and after ten flags in HDLC, which are fewer than
+ * start LAPM by themselves on a fast line */
+static void ring_then_lr(void)
+{
+    int mode, i, j;
+    for (mode = 2; mode <= 4; mode++) {
+        rig_init(&R, SRC_BITS, 1, 1, NULL);
+        CHECK_EQ_I(v42ec_set_rates(&R.e, 50666, 34667), 0);
+        if (mode == 4) for (i = 0; i < 10; i++) flag_in(&R);
+        else {
+            for (i = 0; i < 8; i++) {
+                for (j = 0; j < 8; j++) bit_in(&R, j > 0);
+                for (j = 0; j < 5; j++) flag_in(&R);
+            }
+            mark_in(&R, 240);
+        }
+        if (mode == 2) frame2_in(&R, lr_courier, sizeof lr_courier, 0);
+        else frame3_in(&R, lr_courier, sizeof lr_courier, 0);
+        rig_run(&R, 600);
+        CHECK_EQ_I(proto(&R.e), V42EC_PROTO_MNP);
+    }
 }
 
 /* no ODP, no LR: start-stop after T400, or NO_EC with fallback off */
@@ -398,9 +535,9 @@ static void lr_off(void)
     rig_run(&R, 760);
     CHECK_EQ_I(v42ec_state(&R.e), V42EC_ASYNC);
     CHECK_EQ_I(proto(&R.e), V42EC_PROTO_ASYNC);
-    CHECK_EQ_I((long)R.e.hunt2.frames, 0);
-    CHECK_EQ_I((long)R.e.hunt2.bad, 0);
-    CHECK_EQ_I(R.e.hunt2.len, 0);
+    CHECK_EQ_I((long)R.e.phase.hunt2.frames, 0);
+    CHECK_EQ_I((long)R.e.phase.hunt2.bad, 0);
+    CHECK_EQ_I(R.e.phase.hunt2.len, 0);
     CHECK(v42ec_read_avail(&R.e) > 0);
     printf("lr_off: MNP off, an LR in start-stop: start-stop at T400, as 0.6.0\n");
 }
@@ -485,6 +622,40 @@ static void breaks(void)
     CHECK_EQ_I(v42ec_state(&R.e), V42EC_CONNECTED);
     printf("breaks: the peer's LN 1 delivered as a break, ours with 300 octets after it: %s\n",
            ok && up.h_out == up.h_in ? "delivered" : "LOST");
+}
+
+/* MNP5: our destructive break while the decoder still holds most of a run that
+ * the full ring had no room for: none of it comes after the break */
+static void break_mnp5(void)
+{
+    mnp_peer_cfg pc = peer_cfg(3);
+    static uint8_t in[20000], z[4000], buf[4000];
+    mnp5_t enc;
+    size_t zl = 0;
+    int i, n, ready;
+    long old = 0;
+    pc.param9 = 1;
+    rig_init(&R, SRC_PEER, 1, 1, &pc);
+    R.e.mnp5_enabled = 1;
+    for (i = 0; i < 5000 && v42ec_state(&R.e) != V42EC_CONNECTED; i++) rig_ms(&R);
+    CHECK_EQ_I(R.e.comp_alg, V42EC_COMP_MNP5);
+    memset(in, 'A', sizeof in);
+    mnp5_init(&enc);
+    CHECK_EQ_I(mnp5_encode(&enc, in, sizeof in, z, sizeof z, &zl), sizeof in);
+    while (!mnp5_flush(&enc, z, sizeof z, &zl)) { }
+    CHECK_EQ_I(mnppeer_write(&R.p, z, (int)zl), (int)zl);
+    rig_run(&R, 3000);
+    ready = v42ec_read_avail(&R.e);
+    CHECK(ready > 1000 && ready < 20000);
+    CHECK_EQ_I(v42ec_send_break(&R.e, V42_BRK_DESTRUCTIVE_EXPEDITED, 0), 0);
+    CHECK_EQ_I(v42ec_read_avail(&R.e), 0);
+    for (i = 0; i < 3000; i++) {
+        rig_ms(&R);
+        while ((n = v42ec_read(&R.e, buf, sizeof buf)) > 0) old += n;
+    }
+    CHECK_EQ_I(old, 0);
+    CHECK_EQ_I(v42ec_state(&R.e), V42EC_CONNECTED);
+    printf("breaks: ours on an MNP5 link that holds more than the ring: %ld old octets after it\n", old);
 }
 
 /* the user does not read: the endpoint goes busy (credit 0), nothing is
@@ -790,7 +961,7 @@ static void t400_hold(void)
         st749 = v42ec_state(&R.e);
         rig_run(&R, 1);
         if (st749 == V42EC_DETECT && v42ec_state(&R.e) == V42EC_ASYNC) t_typed[on] = 750;
-        if (on) CHECK(mnp2_rx_in_frame(&R.e.hunt2));    /* the hunter was inside the "frame" */
+        if (on) CHECK(mnp2_rx_in_frame(&R.e.phase.hunt2));    /* the hunter was inside the "frame" */
         rig_run(&R, 1000);
         n_typed[on] = (int)v42ec_read(&R.e, got, sizeof got);
         CHECK_EQ_I(t_typed[on], 750);
@@ -836,15 +1007,21 @@ static void rates_300(void)
 int main(void)
 {
     odp_lapm();
+    feedback_loss();
     lr_mode(2);
     lr_mode(3);
     odp_then_lr();
+    odp_then_startstop();
+    odp_short_lr();
+    odp_lr_guards();
+    ring_then_lr();
     nothing();
     junk();
     typed_syn();
     lr_off();
     status();
     breaks();
+    break_mnp5();
     busy();
     peer_busy();
     release_mode2();

@@ -11,19 +11,20 @@ ARM_CC  ?= $(wildcard $(CURDIR)/../toolchain/*/bin/arm-linux-gcc)
 QEMU    ?= qemu-arm-static
 
 INC     := -I. -Itest -I../test -I../v90 -I../v34 -I../modem
-LIB_SRC := v92_map.c v92_mod.c v92_enc.c v92_dec.c v92_seq.c v92_info.c v92_sig.c v92_rx.c v92_design.c v92_p34d.c
-LIB_HDR := v92.h v92_mod.h v92_enc.h v92_dec.h v92_seq.h v92_info.h v92_sig.h v92_rx.h v92_design.h v92_p34d.h
+LIB_SRC := v92_map.c v92_mod.c v92_enc.c v92_dec.c v92_seq.c v92_sig.c v92_rx.c v92_design.c v92_p34d.c
+LIB_HDR := v92.h v92_mod.h v92_enc.h v92_dec.h v92_seq.h v92_sig.h v92_rx.h v92_design.h v92_p34d.h
 # pieces of the tree this library calls: the V.34 scrambler (v90_scr), the
 # CRC and the V.90 DIL descriptor types (v90_seq), Figure 9 / Table 13 and the
 # convolutional encoders of V.34 (v34_core, which needs v34_constel to link),
-# the sine table (tonedet)
+# the sine table (tonedet), the link supervisor's V.92 rules (sup92d, 0.9.0 #31, #71)
 EXT_SRC := ../v90/v90_scr.c ../v90/v90_seq.c ../v34/v34_core.c ../v34/v34_constel.c \
-           ../v90/v90_tx.c ../v90/v90_enc.c ../modem/ec.c ../modem/ecdly.c ../modem/tonedet.c ../modem/sintab.c
-EXT_HDR := ../v90/v90_scr.h ../v90/v90_seq.h ../v34/v34.h ../v34/v34_priv.h \
+           ../v90/v90_tx.c ../v90/v90_enc.c ../modem/ec.c ../modem/ecdly.c ../modem/tonedet.c ../modem/sintab.c \
+           ../modem/sup92d.c
+EXT_HDR := ../modem/sup92.h ../modem/supnote.h ../v90/v90_scr.h ../v90/v90_seq.h ../v90/v90_frame.h ../v34/v34.h ../v34/v34_priv.h \
            ../v90/v90_tx.h ../v90/v90_enc.h ../modem/ec.h ../modem/ecdly.h ../modem/tonedet.h ../modem/sintab.h
-# test-only support: Table 1/V.90 for realistic constellations
-SUP_SRC := ../v90/v90_pcm.c ../v90/v90_pcm_tab.c ../modem/pcmenc.c
-SUP_HDR := ../v90/v90_pcm.h ../modem/pcmenc.h ../test/test.h test/testutil.h
+# test-only support: Table 1/V.90 for realistic constellations, the INFO codecs
+SUP_SRC := ../v90/v90_pcm.c ../v90/v90_pcm_tab.c ../modem/pcmenc.c test/v92_info.c
+SUP_HDR := ../v90/v90_pcm.h ../modem/pcmenc.h ../test/test.h test/testutil.h test/v92_info.h
 TESTS   := test_mod test_map test_enc test_dec test_seq test_info test_sig test_e2e test_rx test_design
 
 .PHONY: all test test-arm cost-arm clean build-tests build-tests-arm print-tests print-tests-arm

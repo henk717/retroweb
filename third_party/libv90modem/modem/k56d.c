@@ -69,7 +69,7 @@ int k56d_init(k56d_t *d, const k56d_cfg *cfg)
     d->js_at = CLK_NONE;
     d->state = K56D_TRAIN1;
     if (d->cfg.rtd < 0 || d->cfg.max_up_rate < 0 || d->cfg.max_down_rate < 0
-        || d->cfg.shift < 0 || d->cfg.shift > 23 || d->cfg.md_ms < 0) { end(d, K56D_ERR_CFG); return -1; }
+        || d->cfg.shift < 0 || d->cfg.shift > 23 || d->cfg.md_ms < 0 || d->cfg.md_ms > 127 * 35) { end(d, K56D_ERR_CFG); return -1; }
     return 0;
 }
 
@@ -149,6 +149,19 @@ static void on_mp(k56d_t *d, const v34_mp_t *m)
 {
     v34_mp_t a = *m, b = d->cand;
     a.ack = b.ack = 0;
+    /* A caller that missed our MP can keep repeating its unacknowledged
+     * MP throughout our MP' transmission. Only retry on a fresh matching
+     * CRC-valid request after a second, never on silence or after an ACK.
+     * The MP' deadline still runs from its original start. */
+    if (d->got_mp && !d->got_e && !d->tx.repeat_at) {
+        v34_mp_t agreed = d->far_mp;
+        agreed.ack = 0;
+        if (m->ack || memcmp(&agreed, &a, sizeof a) != 0) d->tx.repeat_at = -1;
+        else if (d->state == K56D_MP && d->tx.seg == K56TX_MPA && d->tx.n >= MS(1000)) {
+            int frame = V34_MP0_BITS / 2;
+            d->tx.repeat_at = (d->tx.n + frame - 1) / frame * frame;
+        }
+    }
     if (!d->cand_ok || memcmp(&a, &b, sizeof a) != 0) {
         d->cand = *m; d->cand_ok = 1;
         return;
@@ -156,6 +169,7 @@ static void on_mp(k56d_t *d, const v34_mp_t *m)
     if (d->got_mp) return;
     TR("K56D %.3f MP rate_ca %d rate_ac %d mask %04X\n", d->now / 8000.0, m->max_ca, m->max_ac, m->rates);
     d->far_mp = *m;
+    if (m->ack || d->cand.ack) d->tx.repeat_at = -1;
     /* in a renegotiation, rate 0 both ways is V.34's cleardown (11.7; "Rate
      * renegotiation") */
     if (d->state == K56D_RENEG && !m->max_ac && !m->max_ca) { end(d, K56D_ERR_CLEARDOWN); return; }
@@ -566,6 +580,10 @@ static void wait_s(k56d_t *d, int16_t x)
      * MD (the maker's) is taken for S until it has run */
     if (d->md_until != CLK_NONE) {
         if (clk_diff(d->now, d->md_until) < 0) return;
+        /* INFO1c allows 127 x 35 ms of MD. The second S cannot be
+         * detected during it. Start its own bounded wait here, or
+         * at the end of Js if that is later. */
+        d->t_mark = d->now;
         d->md_until = CLK_NONE;
         sdet_init(&d->sdet, SYM_RATE, d->car_num, d->car_den);
         d->sdet.div = 16;
@@ -577,7 +595,6 @@ static void wait_s(k56d_t *d, int16_t x)
     if (d->cfg.md_ms > 0 && !d->md_seen) {
         d->md_seen = 1;
         d->md_until = d->now + (uint32_t)MS(d->cfg.md_ms);
-        d->t_mark = d->now;                     /* K56D_T_S from here: the second S */
         TR("K56D %.3f S (MD %d ms next)\n", d->now / 8000.0, d->cfg.md_ms);
         return;
     }
@@ -617,6 +634,7 @@ uint8_t k56d_tick(k56d_t *d, int16_t rxs)
     ecdly_put(&d->ecd, (int16_t)v90_octet_linear(d->cfg.alaw != 0, octet));
     x = ec_tick(&d->ec, ecdly_ref(&d->ecd, 0), rxs, d->ec_mu);
     ecdly_next(&d->ecd);
+    if (linegone(&d->gone, rxs, d->rxmode == RX_DATA)) x = 0;
 
     if (seg >= K56TX_TRN1A && seg <= K56TX_TRN1C) ec_schedule(d, rxs);
     else d->ec_mu = -1;
@@ -672,7 +690,7 @@ uint8_t k56d_tick(k56d_t *d, int16_t rxs)
             d->t_mark = CLK_NONE;
             enter(d, K56D_TRAIN2);
         } else if (d->rxmode == RX_WAIT_S) {
-            if (clk_diff(d->now, d->t_mark) > MS(K56D_T_S)) end(d, K56D_ERR_NO_S);
+            if (d->md_until == CLK_NONE && clk_diff(d->now, d->t_mark) > MS(K56D_T_S)) end(d, K56D_ERR_NO_S);
         } else if (clk_diff(d->now, d->t_mark) > MS(K56D_T_J)) {
             end(d, K56D_ERR_NO_J);
         }

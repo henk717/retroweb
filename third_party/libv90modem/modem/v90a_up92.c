@@ -37,6 +37,7 @@ void v90a__start_p3_v92(v90a_t *a)
     rc.alaw = a->alaw; rc.uinfo = a->cfg.uinfo;
     rc.known_lv = v90a__dil_known; rc.known_ctx = a;
     v90arx_init(&a->rx, &rc);
+    if (a->cfg.slip_watch) v90arx_slip_watch(&a->rx, 1);
     v90arx_deaf(&a->rx, 1);             /* until Ja: our own Ru has Sd's period */
     v90arx_clock(&a->rx, a->p2.clk_ppm_q8);     /* the symbol clock from the start (6.2/V.92) */
     a->rx_on = 1;
@@ -58,51 +59,28 @@ void v90a__start_p3_v92(v90a_t *a)
  * since TRN1d began, as in V.90 */
 void v90a__jd92_bit(v90a_t *a, const v90arx_dec_t *d)
 {
-    int c = d->sign ^ a->jprev, bit, kind;
-    a->jprev = d->sign;
-    bit = v90_descramble_gpc(&a->jscr, c);
+    int bit = v90a__jd_sign(a, d), kind;
     if (!a->jd_ok) {
-        if (a->jbn > 0) {
-            a->jb[a->jbn++] = (uint8_t)bit;
-            if (a->jbn == V92_J_BITS) {
-                if (v92_j_kind(a->jb, V92_J_BITS) == V92_J_JD && v92_jd_parse(a->jb, V92_J_BITS, &a->jd92) == V92_J_BITS) {
-                    a->jd_ok = 1; a->t_jd = a->now; a->jdp_zeros = 0;
-                    a->jd.rates = a->jd92.rates;
-                    if (a->us == P_QUIET) { ugo(a, P_SU1); a->t_su = a->now; }    /* 9.5.2.1.6 */
-                }
-                a->jbn = 0; a->jsh.ones = 0;
-            }
-            return;
+        if (v90a__jd_collect(a, bit, V92_J_BITS) && v92_j_kind(a->jb, V92_J_BITS) == V92_J_JD
+            && v92_jd_parse(a->jb, V92_J_BITS, &a->jd92) == V92_J_BITS) {
+            a->jd_ok = 1; a->t_jd = a->now; a->jdp_zeros = 0;
+            a->jd.rates = a->jd92.rates;
+            if (a->us == P_QUIET) { ugo(a, P_SU1); a->t_su = a->now; }    /* 9.5.2.1.6 */
         }
-        if (seqhunt_bit(&a->jsh, bit)) { memset(a->jb, 1, 17); a->jb[17] = 0; a->jbn = 18; }
         return;
     }
     /* in step with the sequences: more Jd, Jp, and after a Jp maybe Jp' */
-    if (a->jbn == 0 && !bit && a->jp_ok) {
-        a->jdp_m = d->m; a->jdp_zeros = 1;
-        a->dil_m0 = d->m + 12; a->dil_mnext = a->dil_m0; a->dil_end = -1;
-        v90dil_cur_init(&a->dcur);
-        v90arx_hold(&a->rx, 1);
-    } else if (a->jdp_zeros > 0) {
-        if (bit) { a->jdp_zeros = 0; a->dil_m0 = -1; v90arx_hold(&a->rx, 0); }
-        else if (++a->jdp_zeros == 12) {
-            int s;
-            a->t_jdp = a->now;
-            for (s = 0; s < 6; s++) a->sig_jd[s] = (uint32_t)v90arx_mse_slot(&a->rx, s);
-            v90dil_acc_init(&a->acc);
-            a->acc_on = 1;
-            a->ds = D_DIL;
-            /* V.92: our transmitter runs on this loop's clock (6.2/V.92), and
-             * the DIL's repetitive patterns, on levels still being measured,
-             * pull the estimate the loop follows (0.01 to 0.03 sample on the
-             * pad and robbed bit lines, back during TRN2d), moving our
-             * symbols while the digital modem measures them for CPd. The
-             * clock from L2 is within 0.1 ppm: the loop stands until Ri-bar
-             * (docs/history/PROGRESS.md, robust 2b). V.90's clock comes from Sd (off by up
-             * to 1.6 ppm) and nothing follows it: its loop runs on. */
-            v90arx_timing_hold(&a->rx, 1);
-            return;
-        }
+    if (v90a__jdp_bit(a, d, bit, a->jp_ok)) {
+        /* V.92: our transmitter runs on this loop's clock (6.2/V.92), and
+         * the DIL's repetitive patterns, on levels still being measured,
+         * pull the estimate the loop follows (0.01 to 0.03 sample on the
+         * pad and robbed bit lines, back during TRN2d), moving our
+         * symbols while the digital modem measures them for CPd. The
+         * clock from L2 is within 0.1 ppm: the loop stands until Ri-bar
+         * (docs/history/PROGRESS.md, robust 2b). V.90's clock comes from Sd (off by up
+         * to 1.6 ppm) and nothing follows it: its loop runs on. */
+        v90arx_timing_hold(&a->rx, 1);
+        return;
     }
     a->jb[a->jbn] = (uint8_t)bit;
     if (++a->jbn < V92_J_BITS) return;

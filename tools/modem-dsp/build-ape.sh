@@ -99,9 +99,9 @@ fi
 # The library's own build lists, so the APE build compiles exactly the same
 # translation units as the upstream Makefile.
 cd "$V90MODEM_DIR"
-V42_SRC="v42/v42_hdlc.c v42/v42_detect.c v42/v42_comp.c v42/v44_comp.c v42/v42_lapm.c v42/v42.c v42/v42_mnp.c v42/mnp_frame.c v42/mnp.c"
-LIB_SRC="api/v90modem.c api/v90modem_diag.c"
-for d in modem v90 v34 v32 v92; do
+V42_SRC="v42/v42_hdlc.c v42/v42_detect.c v42/v42_comp.c v42/v44_comp.c v42/v42_lapm.c v42/v42.c v42/v42_mnp.c v42/mnp_frame.c v42/mnp.c v42/mnp5.c"
+LIB_SRC="api/v90modem.c api/v90modem_diag.c api/v90m_spec.c"
+for d in modem v90 v34 v32 v92 vfc; do
     for f in "$d"/*.c; do
         LIB_SRC="$LIB_SRC $f"
     done
@@ -109,7 +109,7 @@ done
 for f in $V42_SRC; do
     LIB_SRC="$LIB_SRC $f"
 done
-INC="-Iinclude -Iapi -Imodem -Iv90 -Iv92 -Iv34 -Iv32 -Iv42 -Isim"
+INC="-Iinclude -Iapi -Imodem -Iv90 -Iv92 -Iv34 -Iv32 -Iv42 -Ivfc -Isim"
 
 ARCHES="${ARCHES:-x86_64 aarch64}"
 # libv90modem puns float*/int16_t* through its filter and G.711 paths.  At -O2 the
@@ -138,9 +138,12 @@ for arch in $ARCHES; do
         printf '%s' "$DSPFLAGS" > "$stamp"
     fi
     echo "==> compiling the modem DSP for $arch"
+    lib_objects=()
     for src in $LIB_SRC; do
         obj="$objdir/lib/$(echo "$src" | tr '/' '_').o"
-        if [ ! -f "$obj" ] || [ "$V90MODEM_DIR/$src" -nt "$obj" ]; then
+        lib_objects+=("$obj")
+        if [ ! -f "$obj" ] || [ "$V90MODEM_DIR/$src" -nt "$obj" ] || \
+            [ -n "$(find include api modem v90 v34 v32 v92 v42 vfc -name '*.h' -newer "$obj" -print -quit)" ]; then
             sh "$CC" $DSPFLAGS $INC \
                 -c "$V90MODEM_DIR/$src" -o "$obj"
         fi
@@ -151,7 +154,7 @@ for arch in $ARCHES; do
         -c "$HERE/retroweb-modem-dsp.c" -o "$objdir/retroweb-modem-dsp.o"
     echo "==> linking the sidecar for $arch"
     sh "$CC" -o "$objdir/retroweb-modem-dsp.com" \
-        "$objdir/retroweb-modem-dsp.o" "$objdir"/lib/*.o -lm
+        "$objdir/retroweb-modem-dsp.o" "${lib_objects[@]}" -lm
 done
 
 # --------------------------------------------------------------- the APE

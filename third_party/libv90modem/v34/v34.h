@@ -348,6 +348,12 @@ typedef struct {
     uint8_t   z;             /* Z(m-1) */
     uint8_t   j;             /* 4D symbol within the mapping frame */
     uint8_t   mf, swc, b1;
+    uint8_t   b1_ok;         /* B1's check: the largest k from ceil(P/2) to P
+                                at whose mapping-frame boundary frames 0..k-1
+                                were at most one bit in eight wrong; 0: none
+                                (yet). P: the whole of B1 was (rx_frame,
+                                v34_rx.c; the verdict: modem/v34up.h,
+                                v34up_b1_ok) */
     uint8_t   ring[8];
     uint8_t   fa_bad;        /* frame watch: windows in a row out of step, and 0x80
                                 once found lost (until v34_rx_init) */
@@ -368,7 +374,7 @@ typedef struct {
 } v34_rx_t;
 
 /* The decoder expects its first input to be the first symbol of B1; the N
- * bits of B1 are checked against ones (b1_bits / b1_errors) and not
+ * bits of B1 are checked against ones (b1_bits / b1_errors, b1_ok) and not
  * delivered. p must outlive rx. */
 void v34_rx_init(v34_rx_t *rx, const v34_params_t *p, v34_putbit_fn put,
                  void *user);

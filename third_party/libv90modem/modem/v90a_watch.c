@@ -39,6 +39,19 @@ void v90a__line_watch(v90a_t *a)
     sup90a_frame(a, e, d);
 }
 
+/* (0.9.0, #29) once a data frame of the click renegotiation (sup90a.c):
+ * from TRN2d on, its hunt over, the receiver's error against the noise CP
+ * was designed for, as in data mode (v90a__line_watch) */
+void v90a__click_watch(v90a_t *a)
+{
+    uint64_t e = 0, d = 0;
+    int s;
+    if (a->rx.hunt_on) return;          /* (its own limit: T_HUNT_MS) */
+    for (s = 0; s < 6; s++) { e += v90arx_mse_slot(&a->rx, s); d += a->dsn[s]; }
+    if (!d) return;
+    sup90a_click_frame(a, e, d);
+}
+
 /* time limits and the transitions that do not come with a symbol */
 void v90a__watch(v90a_t *a)
 {
@@ -65,11 +78,15 @@ void v90a__watch(v90a_t *a)
     if (a->ds == D_DILEND && clk_diff(a->now, a->t_dil_end) > MS(T_RI_MS)) { v90a__end(a, V90A_ERR_RI); return; }
     if ((a->state == V90A_P3 || a->state == V90A_P4)
         && clk_diff(a->now, a->t_info1a) > (a->pcm ? MS(T_P4_92_MS) + 6 * rtd : MS(T_P4_MS) + 5 * rtd)) { v90a__end(a, V90A_ERR_PHASE4); return; }
-    if (a->state == V90A_RENEG && !a->clearing
-        && (int64_t)a->t > (a->pcm ? MS(T_RENEG92_MS) : MS(T_RENEG_MS)) + 2 * rtd) { v90a__end(a, V90A_ERR_CARRIER); return; }
+    if (a->state == V90A_RENEG) {
+        if (!a->clearing && (int64_t)a->t > (a->pcm ? MS(T_RENEG92_MS) : MS(T_RENEG_MS)) + 2 * rtd) { v90a__end(a, V90A_ERR_CARRIER); return; }
+        /* (0.9.0, #29) the click renegotiation: no Rd found */
+        if (a->rx.hunt_on && (int64_t)a->t > MS(T_HUNT_MS)) sup90a_click_lost(a);
+    }
     if ((a->state == V90A_P4 || a->state == V90A_RENEG) && a->rx_ready && a->tx_ready && !a->clearing) {
         if (a->state == V90A_RENEG) a->renegs++;
         if (a->reneg_ours >= 2) a->since_auto = 0;
+        if (a->rx.hunt_on) v90arx_hunt(&a->rx, 0, 0, NULL);     /* (#29: Rd heard without it) */
         a->reneg_ours = 0;
         a->state = V90A_DATA; a->t = 0;
         if (a->t_data == CLK_NONE) a->t_data = a->now;

@@ -23,12 +23,14 @@
 #ifndef V90D_MODEM_V34DX_H
 #define V90D_MODEM_V34DX_H
 #include <stdint.h>
+#include "linegone.h"
 #include "seqhunt.h"
 #include "ec.h"
 #include "ecdly.h"
 #include "tonedet.h"
 #include "callev.h"
 #include "supnote.h"
+#include "resync.h"
 #include "v34up.h"
 #include "v34mod.h"
 #include "v34mp.h"
@@ -66,11 +68,14 @@ typedef struct {
     int ask_nonlinear;      /* MP bit 31 */
     int ask_shaping;        /* MP bit 32 */
     int16_t ask_h[3][2];    /* precoder coefficients, 2.14; non-zero = MP Type 1 */
-    int reneg_type0;        /* send the MP of a rate renegotiation as Type 0 (coefficients not repeated) */
+    int16_t reneg_type0;    /* send the MP of a rate renegotiation as Type 0 (coefficients not repeated) */
+    int16_t noisy_rt;       /* (0.9.0, #30) V90M_OPT_RETRAIN_CLEAN: the training watch (sup34.c,
+                               noisy_watch); 0 none, as before. (With reneg_type0, the int
+                               that was reneg_type0: v34dx_t keeps its size) */
     v34dx_getbit_fn getbit; /* data to send */
     v34dx_putbit_fn putbit; /* data received */
     void *user;
-    /* (0.9.0, #26) the echo search (V90M_OPT_ECHO_SEARCH): its state, which the
+    /* (0.9.0, #26) the echo search (unless V90M_OPT_NO_ECHO_SEARCH): its state, which the
      * owner keeps (v34srch.h); its rules are the supervisor's (sup34.c).
      * NULL: none, the rules of 0.8.0 alone */
     struct v34srch *srch;
@@ -94,7 +99,7 @@ typedef enum {
 enum {
     DX_OK = 0,
     DX_ERR_CFG,         /* symbol rate / carrier / filter that does not exist */
-    DX_ERR_NO_S,        /* call: the first S never came */
+    DX_ERR_NO_S,        /* call: the first S never came (not since 0.9.8: a retrain) */
     DX_ERR_RATE,        /* no data signalling rate in common, or parameters we cannot do */
     DX_ERR_B1,          /* B1 wrong */
     DX_ERR_CLEARDOWN,   /* the far modem cleared down (11.7) */
@@ -107,6 +112,9 @@ enum {
 #define DX_STOPPED_TX  0x0100       /* our transmitter was sending data (B1 out) */
 #define DX_STOPPED_RX  0x0200       /* our receiver was delivering data (the far B1 passed) */
 #define DX_NOTE_FAR    0x0400       /* the far end's S began the renegotiation under way */
+#define DX_NOTE_EARLY  0x0800       /* #133: a renegotiation of ours began as data mode did, before
+                                       any data moved (the host saw none): set until the next
+                                       renegotiation or stop, for v90m_get_restarts to count it */
 
 /* Renegotiating back up (0.8.0, audit §6): after a rate drop of ours
  * (rate_down), once our receiver's error has been good for a higher rate
@@ -118,8 +126,6 @@ enum {
  * configured cap. Only ever lowered inside a renegotiation the far end
  * began (reneg_limits): the raise is ours alone */
 #define V34DX_UP_GRACE_MS 10000
-#define DX_RESYNC_MS 2500           /* the error watch within this of data mode back from a resync: a drop;
-                                       later, a renegotiation at the same ceilings first (a slip?) */
 #define V34DX_UP_SYMS(sym_rate) (5 * (sym_rate))
 #define DX_UP_DROPPED  0x01         /* up_flags: a drop of ours this call: up-steps may follow */
 #define DX_UP_LAST     0x02         /* ... the last renegotiation of ours was an up-step */
@@ -127,35 +133,7 @@ enum {
                                        receiver out of step with them (0.7.7's watch, V34UP_FRAMES;
                                        0.8.0: a renegotiation at the same ceilings, whose B1 brings
                                        the decoder back in step, where 0.7.7 retrained) */
-#define DX_RS_ENTRY    0x02         /* up_flags2: data mode came back from a resync of ours (bits 2:3:
-                                       the resyncs running, each soon after the last: DX_RS_RUN) */
-#define DX_RS_RUN      3
-#define DX_RS_GAP_MS   5000
-#define DX_RS_BYP      0x30         /* up_flags2 bits 4:5: resyncs in a row that took a run judged
-                                       a slip's (0.8.0 F19 review; rs_slip), each after
-                                       one that relapsed (a resync left quiet for DX_RESYNC_MS
-                                       starts the count afresh), DX_RS_RUN at most before the drop */
-#define DX_HOLE_SLACK  32           /* rs_slip: a slip's run begins at the hole's start: up to this many
-                                       symbols after it (the error rising as the fill ends), */
-#define DX_HOLE_LEAD   64           /* ... or up to this many before (zpw sees the hole some 2 x 16
-                                       symbols late: measured 28 to 36 in test_slips). A hole inside
-                                       a run that was already going (a burst's) is no slip's */
-#define DX_BYP_BURST   4            /* resyncs for slips where the rules drop: this many at once, */
-#define DX_BYP_EVERY_MS 4000        /* ... one more back every this (15 a minute: slips every 5 s
-                                       hold; a backstop under DX_RS_RUN; and the limit: a stream
-                                       of slip-like runs this often is kept, rs_slip) */
-#define DX_SLIP_HOST_MS 400         /* a run that follows a host's report and lasts this is a slip's (bursts of up to
-                                       0.25 s with reports every 0.1 s brought a resync each;
-                                       it waits for the run to outlast them) */
-#define DX_HOST_BURST  2            /* resyncs a host's reports bring: this many at once, */
-#define DX_HOST_EVERY_MS 5000       /* ... one more back every this */
-#define DX_SLIP_ON     0x01         /* up_spare: the host's slip report waits for its confirmation
-                                       (v34dx_slip, rs_tick: 0.8.0 follow-up) */
-#define DX_SLIP_WAIT_MS 250         /* ... its run beginning within this of the slip's sample (the equaliser's
-                                       delay, a host's count a little late), else it lapses */
-#define DX_RESYNC      0x01         /* up_flags2: the renegotiation of ours under way is the error
-                                       watch's first answer, at the same ceilings (a slip?); cause
-                                       rx_errors, its time-out as a drop's */
+#define DX_B1_RETRY    0x40         /* up_flags2: one repeat after a peer's failed B1, cleared at data */
 #define DX_HOLD        0x08         /* nothing decoded goes to putbit (v34up_hold): from a renegotiation for the
                                        frames to its B1 (rx_begin_data clears it; up.rx_ready alone,
                                        without clearing B1's count, came back at once: 0.8.0 review I1) */
@@ -200,6 +178,7 @@ typedef struct {
     ec_t        ec, fec;            /* near; far (round trip later), when far_on */
     int         ec_mu, far_on;
     ecdly_t     ecd;                /* what we sent; ecd.delay is our own path's delay in use */
+    linegone_t gone;                    /* data mode: the line silent, whatever the canceller leaves */
     int32_t     trn_t;              /* samples of Phase 3 TRN sent */
     int32_t     pw_in, pw_res;      /* smoothed power into and out of the cancellers */
     int32_t     far_rtd;            /* the far echo's lag past the near one, samples: cfg.rtd,
@@ -208,15 +187,32 @@ typedef struct {
     int         far_back;           /* the far canceller's window starts this many samples
                                        before the near one's (during the far search: the near
                                        delay, kept while the search uses ecd.delay) */
-    int         far_search;         /* Phase 2's round trip is past the near search's reach:
+    uint8_t     far_search;         /* Phase 2's round trip is past the near search's reach:
                                        Phase 3 also searches for the far echo near it */
+    /* (0.9.0, #30) the training watch (cfg.noisy_rt; sup34.c noisy_watch), kept
+     * through retrains with best_db10 below: the call's best receive rate
+     * reached (DX_NOISY_RN), the retrains the watch took (DX_NOISY_RTS_*),
+     * and whether this data mode's start-up trained in noise
+     * (DX_NOISY_ON). noisy_at: when the line was last not clean (units of
+     * 8192 samples, as t_rate). (With far_search, the int that was
+     * far_search: v34dx_t keeps its size) */
+    uint8_t     noisy_fl;
+    uint16_t    noisy_at;
     /* ---- receive ---- */
     sdet_t      sdet;
     v34up_t     up;                 /* the receiver; up.rx_ready: data */
     sres_t      sres;
     int         rxmode;
-    int         md_done; int32_t md_wait;
-    int         rx16;               /* 16-point decisions */
+    int16_t     md_done;
+    int16_t     best_db10;          /* (0.9.0, #30) the call's best start-up measure (snr_db10 of
+                                       each Phase 4 not a renegotiation's), kept through
+                                       retrains; 0 none yet (with md_done, the int that was
+                                       md_done) */
+    int32_t     md_wait;
+    int16_t     rx16;               /* 16-point decisions */
+    int16_t     clean_db10;         /* (0.9.0, #30) this start-up's measure and DX_CLEAN_DB10: the
+                                       data's mean over it, the noise it trained in is gone
+                                       (with rx16, the int that was rx16) */
     /* sequences */
     uint16_t    jsr; int32_t jbits, j_at; int j_type;
     int         seq_j, seq_mp;
@@ -242,9 +238,9 @@ typedef struct {
                                        renegotiation for the frames (0.8.0 review C1; with
                                        tx_ready: the int that was tx_ready) */
     int16_t     in_reneg;
-    uint8_t     up_flags2;          /* DX_RESYNC (0.8.0 review C1; with in_reneg and up_spare, the int that
+    uint8_t     up_flags2;          /* RESYNC_*, resync.h (0.8.0 review C1; with in_reneg and slip_on, the int that
                                        was in_reneg) */
-    uint8_t     up_spare;           /* DX_SLIP_ON (0.8.0 follow-up) */
+    uint8_t     slip_on;            /* the host's slip report waits for its confirmation (v34dx_slip, 0.8.0 follow-up) */
     int16_t     clearing;
     int16_t     up_good;            /* symbols in a row with the line good for a higher rate (and
                                        clearing: the int that was clearing) */
@@ -255,15 +251,31 @@ typedef struct {
     /* the far modem's retrain tone, 10 ms blocks */
     tonedet_t   tone;               /* the far modem's retrain tone */
     int         rate_drops;
-    uint32_t    slip_at;            /* the host's slip report (DX_SLIP_ON): from this sample of our clock */
-    uint32_t    byp_at, host_at;    /* v34up_budget's clocks: DX_BYP_*, DX_HOST_* (0.8.0 follow-up) */
+    uint32_t    slip_at;            /* the host's slip report (slip_on): from this sample of our clock */
+    uint32_t    byp_at, host_at;    /* v34up_budget's clocks: RESYNC_BYP_*, RESYNC_HOST_* (0.8.0 follow-up) */
     uint8_t     byp_used, host_used;
     supnote_t   note;               /* the decision taken last (the supervisor's records) */
+    uint8_t     slip_ok;            /* (0.9.0, #68) the mode the slip watch's storage (v34dx_tick_slip's
+                                       sl) was last begun for, V34UP_SL_DATA or _SEQ; 0 none (in the
+                                       tail's padding: v34dx_t keeps its size) */
+    uint8_t     far_precoded;       /* (#133) a far MP of this call asked us to precode (answering at
+                                       3429): our MP offers at most 28800 from then on (also in the
+                                       tail's padding) */
 } v34dx_t;
 
 /* Returns 0, or -1 (state DX_FAILED, DX_ERR_CFG). */
 int     v34dx_init(v34dx_t *p, const v34dx_cfg *cfg);
 int16_t v34dx_tick(v34dx_t *p, int16_t rx);
+/* (0.9.0, #68) v34dx_tick with our receiver's slip watch (v34up.h, v34slip_*)
+ * in sl, the owner's storage, or NULL (v34dx_tick: none). It watches in data
+ * mode (B1 passed, no renegotiation) and in the 4-point sequences of Phases
+ * 3 and 4 (TRN, J, J', MP and E when 4-point), begun again at each change
+ * between them (slip_ok); with the echo search (cfg.srch), not while the
+ * search has the receiver (put back, or coasting to find its phase). Each
+ * repair is a note (rule SUPR_V34_SLIP, action repair, cause frames). The
+ * owner keeps sl where nothing else is in use from Phase 3 on and passes the
+ * same storage, or NULL, on every sample of a start-up */
+int16_t v34dx_tick_slip(v34dx_t *p, int16_t rx, v34slip_t *sl);
 /* From data mode: rate renegotiation (11.6); max_rx_rate > 0 sets a new
  * ceiling for our receive direction first. Returns 0, or -1 when not in
  * data mode. */
@@ -275,8 +287,8 @@ int     v34dx_retrain(v34dx_t *p);
 /* The host says the stream slipped rel samples from now (rel < 0: before it;
  * v90m_line_slip): from data mode, the error watch's resync (the alarm's same-
  * rate renegotiation, under its rules) as soon as a run of bad symbols that
- * begins within DX_SLIP_WAIT_MS of it has lasted DX_SLIP_HOST_MS, where the
- * watch takes about a second (rs_tick; DX_HOST_* bound how many);
+ * begins within RESYNC_SLIP_WAIT_MS of it has lasted RESYNC_SLIP_HOST_MS, where the
+ * watch takes about a second (resync_host; RESYNC_HOST_* bound how many);
  * if no such run comes, nothing. Returns 0, or -1 when not in data mode. */
 int     v34dx_slip(v34dx_t *p, int32_t rel);
 /* who began the renegotiation now under way (CEV_* of callev.h): the far
@@ -284,7 +296,7 @@ int     v34dx_slip(v34dx_t *p, int32_t rel);
 static inline int v34dx_reneg_cev(const v34dx_t *p)
 {
     return p->state == DX_RN_S ? CEV_FAR : (p->up_flags & DX_RN_FRAMES) ? CEV_FRAMES
-         : (p->up_flags2 & DX_RESYNC) ? CEV_OF(WHY_RX_ERRORS)
+         : (p->up_flags2 & RESYNC_ON) ? CEV_OF(WHY_RX_ERRORS)
          : (p->up_flags & DX_UP_LAST) ? CEV_OF(WHY_OURS) : CEV_OF(WHY_RX_ERRORS);
 }
 

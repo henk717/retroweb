@@ -449,6 +449,7 @@ int mnp_lr_build(uint8_t *out, int max, const mnp_lr_t *lr)
     b[n++] = 3; b[n++] = 1; b[n++] = (uint8_t)lr->k;
     b[n++] = 4; b[n++] = 2; b[n++] = (uint8_t)(lr->n401 & 0xFF); b[n++] = (uint8_t)(lr->n401 >> 8);
     if (lr->have_opt) { b[n++] = 8; b[n++] = 1; b[n++] = (uint8_t)lr->opt; }
+    if (lr->mnp5) { b[n++] = 9; b[n++] = 1; b[n++] = 1; }
     if (lr->have_c0) { b[n++] = 0xC0; b[n++] = 2; b[n++] = lr->c0_flags; b[n++] = lr->c0_rates; }
     b[0] = (uint8_t)(n - 1);
     if (n > max) return -1;
@@ -458,7 +459,7 @@ int mnp_lr_build(uint8_t *out, int max, const mnp_lr_t *lr)
 
 int mnp_lr_parse(const uint8_t *f, int len, mnp_lr_t *lr)
 {
-    int li, i, end, have_c2 = 0, have_framing = 0, have_k = 0;
+    int li, i, end, have_c2 = 0, have_framing = 0, have_k = 0, param9 = 0;
 
     memset(lr, 0, sizeof *lr);
     lr->n401 = 64;
@@ -481,6 +482,11 @@ int mnp_lr_parse(const uint8_t *f, int len, mnp_lr_t *lr)
             if (l == 2) lr->n401 = v[0] | (v[1] << 8);
             else if (l == 1) lr->n401 = v[0];
             else return -1;
+            break;
+        case 9:
+            /* A malformed or duplicate parameter cannot enable a codec. */
+            lr->mnp5 = (uint8_t)(!param9 && l == 1 && (v[0] & 1));
+            param9 = 1;
             break;
         case 8: if (l == 1) { lr->opt = v[0] & 3; lr->have_opt = 1; } break;
         case 0xC0:
@@ -506,6 +512,7 @@ int mnp_lr_merge(const mnp_lr_t *ours, const mnp_lr_t *theirs, int hst_profile, 
 {
     memset(reply, 0, sizeof *reply);
     reply->const1 = 2;
+    reply->mnp5 = (uint8_t)(!hst_profile && ours->mnp5 && theirs->mnp5);
     reply->framing = imin(ours->framing, theirs->framing);
     reply->k = imin(ours->k, theirs->k);
     reply->n401 = imin(imin(ours->n401, theirs->n401), MNP_MAX_N401);

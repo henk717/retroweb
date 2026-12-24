@@ -19,9 +19,10 @@
  * the 70 ms of silence, runs Phase 2 again and then a fresh v92d (or p34d,
  * if that Phase 2 decides for V.34 upstream).
  *
- * In data mode: rate renegotiation (9.8) started by either side, without the
- * silence option, and cleardown (9.11) by either side. An upstream signal
- * that stays away for half a second ends the module (V92D_ERR_CARRIER), as
+ * In data mode: rate renegotiation (9.8) started by either side, with the
+ * silence the caller may ask for (V92D_SIL_*; we never ask), and cleardown
+ * (9.11) by either side. An upstream signal
+ * that stays away for 2.5 s ends the module (V92D_ERR_CARRIER), as
  * in ../modem/p34d: the Recommendation has no procedure for a caller that
  * is gone. The signal is looked for in the line as well as after the echo
  * canceller, and a line that brings only the idle code has no Ru in it,
@@ -33,6 +34,7 @@
 #include <stdint.h>
 #include "../modem/seqhunt.h"
 #include "../modem/callev.h"
+#include "../modem/supnote.h"
 #include "../modem/ec.h"
 #include "../modem/ecdly.h"
 #include "../modem/tonedet.h"
@@ -62,8 +64,18 @@ typedef struct {
                                (what INFO0d bits 33:37 told the caller); 0 = -9 dBm0.
                                The echo the upstream has to live with follows from it */
     int kappa_q4;           /* constellation spacing, see v92_design.h; 0 = default */
-    int rx_linear;          /* the received samples did not pass a G.711 encoder (a codec
+    uint8_t rx_linear;      /* the received samples did not pass a G.711 encoder (a codec
                                run in linear mode): no quantiser in the noise model */
+    uint8_t rate_up;        /* (0.9.0, #31) V90M_OPT_V92_RATE_UP: the upstream rate raised
+                               again after a drop of ours, once data mode measures the
+                               line good for it (modem/sup92d.c). (With rx_linear, the
+                               int that was rx_linear: v92d_t keeps its size) */
+    uint8_t up_lc_cap;      /* (0.8.12, #88) V90M_OPT_V92_UP_LC: no modulus above LC, even
+                               where Ja allows no rate on LC (v92_dsn_cfg.lc_cap; in the
+                               octet that was rx_linear's high half) */
+    uint8_t up_slip;        /* (0.9.0, #68) V90M_OPT_UP_SLIP_REPAIR: the data mode's slip
+                               watch (v92_p34d.c, slip_*; in the octet that was rate_up's
+                               high half) */
     int dsn_pace;           /* the CPd design takes one of its steps every so many
                                samples; 0 or 1 = every sample. A step costs two to
                                four times what a sample of data mode costs (reading
@@ -101,8 +113,9 @@ enum {
     V92D_ERR_B1,        /* B1u not received in time, or wrong */
     V92D_ERR_CLEARDOWN, /* the caller asked to clear down */
     V92D_ERR_HANGUP,    /* we cleared down (v92d_cleardown) */
-    V92D_ERR_CARRIER    /* upstream signal lost in data mode; or our renegotiation's Rd
+    V92D_ERR_CARRIER,   /* upstream signal lost in data mode; or our renegotiation's Rd
                            answered by no Ru in its time: the caller gone */
+    V92D_ERR_B1_FIT     /* a start-up's B1u off the points (V92D_B1U_MIN): no PCM upstream */
 };
 
 /* v92d_t.rd_unanswered (0.8.0), as p34d's P34_RD_* (modem/p34d.h): an Rd
@@ -112,6 +125,24 @@ enum {
 #define V92D_RD_RETRAIN 1
 #define V92D_RD_SPENT   2
 
+/* v92d_t.reneg_ours, a renegotiation of ours that the supervisor's rules
+ * (../modem/sup92d.c) began */
+#define V92D_OURS_DROP 2        /* to drop the upstream rate (its design one step, 4000 bit/s, below up_rate) */
+#define V92D_OURS_UP   3        /* to raise it again (0.9.0, #31) */
+
+/* v92d_t.sil: in a rate renegotiation the caller's SUVu may ask for silence
+ * (bit 32; 9.8.1.1.3, 9.8.1.1.4, Figure 18). It then sends no CPu and wants
+ * no CPd until it has had it: SUVd' from us, its acknowledge (or E2u), our
+ * Ed and Ucode 0 while it sends TRN2u (up to 8004 T), its SUVu with the bit
+ * clear, our Rt, Rt-bar and SUVd; then 9.6.1.1.2 as without it. Once in a
+ * renegotiation, and not in our cleardown. The design runs on meanwhile. */
+#define V92D_SIL_NONE  0
+#define V92D_SIL_ASKED 1        /* SUVu with bit 32: SUVd' */
+#define V92D_SIL_ACKED 2        /* ... and SUVu' or E2u: Ed after the SUVd' */
+#define V92D_SIL_ON    3        /* Ed, then silence */
+#define V92D_SIL_OVER  4        /* SUVu with the bit clear: Rt, Rt-bar, SUVd */
+#define V92D_SIL_DONE  5
+
 #define V92D_MAX_ECHO_DELAY 1919 /* the longest echo delay that can be given */
 #define V92D_FBUF  2752     /* longest received sequence (Ja) plus a next frame sync */
 #define V92D_B1U_LEAD 2     /* data frames of Ki = 0 passed over before B1u at most (reading 57) */
@@ -119,8 +150,121 @@ enum {
                                tolerated (see put_data) */
 #define V92D_UP_EST 144    /* B1u symbols the caller's gain is measured on (within the
                                255 samples the training receiver keeps) */
+/* (0.9.4) The B1u gate, start-ups alone (not a renegotiation's B1u). Of
+ * B1u's first V92D_UP_EST symbols, the most within a quarter of the spacing
+ * of their point at any scale the gain measurement tries (v92d_up_scale's
+ * fit). Under V92D_B1U_MIN the caller's PCM upstream is not on the
+ * network's sampling instants (an unlocked clock, a rate converter on the
+ * way: ticket 196) and data mode would carry nothing: the start-up fails
+ * there, 18 ms into B1u, with V92D_ERR_B1_FIT, and the answerer's retrain
+ * offers no PCM upstream for the rest of the call (modem/ans_v90.c), so the
+ * caller gets V.90. Measured (2026-12-16): D-Modem over SIP 143 and 144 (8
+ * calls, 44000 and 28000); the recorded hardware calls that connect 113
+ * (cxe, 26666) to 143; every recorded B1u at or under 90 (21 calls) also
+ * fails its bits; simulated callers off the clock (1 to 20 ppm for the
+ * whole call, 100 to 5000 ppm from B1u on) 71 to 90; noise, at one scale,
+ * 66 to 75 (on_watch's 46 to 52 %). The call's first start-up after
+ * short Phase 1 keeps PCM upstream on offer once, as for any start-up
+ * failure (ans_v90.c). The host reads the figure as v90m_phase2_t.b1u_fit.
+ * V92D_B1U_REJECT 1, the bench's switch (a build of its own, e.g. v90d's
+ * LIBV90M_DEFS=-DV92D_B1U_REJECT=1): every start-up's B1u fails the gate,
+ * whatever its fit (still measured and reported). Never in a release. The
+ * equalised start (24000 A-law after a lead frame, eq_fit) is not gated:
+ * the equaliser is what puts its symbols on the points. */
+#ifndef V92D_B1U_MIN
+#define V92D_B1U_MIN 100
+#endif
+#ifndef V92D_B1U_REJECT
+#define V92D_B1U_REJECT 0
+#endif
 #define V92D_EQ_TAPS 9
 #define V92D_SBUF  (324 + 17 * (V92_DSN_LZ2 + V92_DSN_LP1 + V92_MAX_LC) + 72)  /* our CPd, bits */
+
+/* (0.9.0, #68) The PCM upstream's slip watch, data mode (cfg.up_slip;
+ * v92_p34d.c slip_*). A packet bearer's slip (a sample dropped or
+ * repeated) puts every later symbol in the next or the last data frame
+ * interval: the trellis frames and the moduli are decoded out of step, the
+ * points hardly further off (the intervals' constellations are much
+ * alike). At the end of each window of V92D_SL_WIN trellis frames, a rise
+ * in the best path's mean gain a frame over its calm level, or a frame the
+ * decoder flagged bad, starts a test: the last V92D_SL_TEST symbols fitted
+ * to the code numbered as they were and (0.9.0) a symbol later or earlier,
+ * (#150) every other numbering of the data frame (v92_dec_fit). The
+ * numbering that fits under 7/8 of the others' error is the slip's: an
+ * erasure put in for each sample dropped (v92_dec_erase), each one
+ * repeated left out. A hole of many samples is the same slip as its
+ * length modulo 12. */
+#define V92D_SL_WIN   64        /* trellis frames a window (256 symbols) */
+#define V92D_SL_TEST  192       /* symbols tested (trn.rb holds the last 256) */
+#define V92D_SL_TRIES 4         /* rises in a row that no numbering explains before the level is the calm one */
+/* (#150) The test sets every numbering of the data frame's 12 against the
+ * one in use (V92D_SL_MIN to V92D_SL_MAX symbols away), each of those the
+ * fit cannot tell apart (4 or 8 symbols apart, the intervals they swap
+ * on the same constellations) fitted once. The best is a slip only when
+ * it fits under 7/8 of every numbering it can be told from; of those it
+ * cannot be told from, the one nearest the numbering in use is taken (a
+ * sample, not five). What the fit cannot tell (a move of 4 or 8 where
+ * every interval of the same parity uses one constellation) the bits
+ * watch tries (sup92d.c) */
+#define V92D_SL_MIN   (-5)
+#define V92D_SL_MAX   6
+typedef struct {
+    uint32_t err_prev;          /* dec.err_avg after the last symbol */
+    uint32_t sum;               /* the window's gains so far */
+    uint32_t calm;              /* the calm level of a window's mean gain a frame, Q4; 0: none yet */
+    uint32_t bad_seen;          /* dec.bad_frames at the last window's end */
+    uint16_t n;                 /* trellis frames in the window so far */
+    uint16_t hold;              /* symbols before the next test (after the start or a repair) */
+    uint8_t  tries;             /* rises in a row that no numbering explained */
+    uint8_t  pad[3];
+} v92slip_t;
+
+/* (#150) The PCM upstream's bits watch, data mode, always on (v92_p34d.c
+ * hd_*; the rule is the supervisor's, modem/sup92d.c). A slip can leave
+ * the decoder out of step with the data frames (12 symbols) while it stays
+ * in step with the trellis frames (4): a hole of 160 samples (a lost packet
+ * of 20 ms, no fill) moves the numbering by 4 (mod 12), and where every
+ * interval uses one constellation (44000 bit/s: LC 56, M0 54) the decoder's
+ * points and its error stay as they were, its moduli nearly always in
+ * range (a frame flagged a second); only the bits are wrong. So the
+ * delivered bits are watched for what HDLC (V.42's LAPM) cannot send: a
+ * run of 7 to 14 ones (bit stuffing leaves at most 5 in a frame, 6 in a
+ * flag; 7 and more ending an abort, 15 and more a marking idle). Random
+ * bits bring one such run in some 256. Armed by a second with HDLC's fill
+ * (V92D_HD_FILL flags or more in a row, a zero shared or two between) and
+ * no such run. A start-stop link never arms: its stop and start bits put a
+ * run of ones between any two runs of 6 (two such in a row at the most),
+ * and its characters 0xFC to 0xFF bring runs of 7 to 9 that could pass for
+ * garble at full load. That fill, or a marking idle (V92D_HD_MARK ones), is
+ * a sign of life that random bits do not give. Per second (8192 samples):
+ * garbled when armed, no sign of life, and one such run or more in every
+ * V92D_HD_GARBLED bits. Started again at each data mode. It takes the
+ * decoder's data frames whole (v92_dec_set_frame), 32 bits to a word: only
+ * a word's first zero and the zeros with 6 ones before them in it are
+ * looked at one by one (hd_word). Its cost (ARMv5, cost-check's qprof
+ * count of cost-v92a, 34666 bit/s): 0.67 % of the call's (some 200k
+ * instructions a second, about 6 a bit), where the first version, a bit
+ * at a time in put_data, took 1.48 %. The decoder's descrambler working a
+ * frame at a time (v90_descramble_gpa_bits), which came in with it, saved
+ * 0.70 %: cost-v92a went from 29478774 to 29467736 with the two. */
+#define V92D_HD_FILL      4     /* flags in a row, contiguous: fill */
+#define V92D_HD_MARK      32    /* ones in a row: a marking idle */
+#define V92D_HD_GARBLED   1024  /* bits per illegal run at most, in a garbled second */
+#define V92D_HD_FAR       (-0x40000000)   /* hd.flag_z: no flag for a long time */
+typedef struct {
+    uint32_t s;                 /* bits delivered this second (high 16: 49152 at most, the
+                                   check runs every 8192 samples), the ones in a row
+                                   now (low 16; at most 1024 kept at a second's end) */
+    int32_t  flag_z;            /* the zero that closed the last flag, counted as s's high
+                                   half was then (this second's count; < 0 an earlier one) */
+    uint16_t ill;               /* runs of 7 to 14 ones ended this second */
+    uint8_t  fill;              /* flags in a row, contiguous (to 255) */
+    uint8_t  life;              /* this second: fill or a marking idle */
+    uint8_t  filled;            /* this second: fill */
+    uint8_t  armed;
+    uint8_t  q;                 /* seconds in a row garbled (to 255) */
+    uint8_t  pad;
+} v92hd_t;
 
 typedef struct {
     v92d_cfg   cfg;
@@ -134,7 +278,14 @@ typedef struct {
     v92_jp_t   jp;
     uint8_t    xjp[9], xsuvd[2][16], xcpd[2][(V92D_SBUF + 7) / 8];
     int        ncpd;                /* bits of our CPd */
-    uint8_t    sbits[V92D_SBUF];    /* scratch for building sequences */
+    union {
+        uint8_t   b[V92D_SBUF];     /* scratch for building sequences (no value kept between calls) */
+        struct {                    /* data mode alone (no sequence is built then; started
+                                       again at each data mode) */
+            v92slip_t slip;         /* (0.9.0, #68) the slip watch (cfg.up_slip) */
+            v92hd_t   hd;           /* (#150) the bits watch */
+        } dm;
+    } sbits;
     /* echo */
     ec_t       ec;
     int        ec_mu;
@@ -143,6 +294,10 @@ typedef struct {
     ecdly_t    ecd;                 /* what we sent; ecd.delay is the echo delay in use, given or measured */
     int32_t    base_q4;             /* data mode: the baseline under the caller's symbols, Q4 */
     int16_t    up_eq_q14[V92D_EQ_TAPS];
+    int16_t    b1u_fit;             /* (0.9.4) this start-up's B1u gate figure (v92d_up_scale's
+                                       fit, of V92D_UP_EST); -1 not measured: before B1u, or the
+                                       equalised start. In the hole the taps leave before the
+                                       int below: v92d_t keeps its size (v90m_mem_size) */
     int        up_equalized;
     int32_t    up_scale;            /* data mode: what the received samples are multiplied by
                                        before the decoder, Q14: 1 / the caller's gain over
@@ -177,12 +332,30 @@ typedef struct {
     int        after_seq;           /* bits since a sequence was completed, -1 = none yet */
     v92_ja_t   ja;
     v92_cpu_t  cpx;                 /* CPt, later CPu */
-    int        got_ja, got_cpt, got_e1u, got_suvu, got_cpu, got_ack, got_e2u;
-    int        ri_sent, cpd_sent; uint32_t t_cpd;
+    uint8_t    got_ja, got_cpt, got_e1u, got_suvu, got_cpu, got_ack, got_e2u;
+    uint8_t    ri_sent, cpd_sent;   /* (cpd_sent 0, 1 or 2) */
+    /* (0.9.0, #31) the rate-up after a drop of ours (cfg.rate_up; the rules
+     * are the supervisor's, modem/sup92d.c, its constants modem/sup92.h).
+     * In what were the ints of the flags above: v92d_t keeps its size */
+    uint8_t    up_cause;            /* the cause of our last drop (SUP92_C_*) */
+    uint8_t    up_fl;               /* SUP92_F_*: a raise in flight, one not yet judged */
+    uint8_t    up_dbl[3];           /* per drop cause: the raise's grace doubled this often */
+    uint16_t   up_from;             /* bit/s: the rate before our drops, to come back to; 0 none */
+    uint16_t   up_was;              /* bit/s: the rate a raise in flight left */
+    uint16_t   up_at, up_raise_at;  /* units of 8192 samples (1.024 s, 16 bits): since when data
+                                       mode has measured room (our last move of the rate, or the
+                                       last check without room), and the last raise's landing */
+    supnote_t  note;                /* the supervisor's decisions for this engine (modem/sup92d.c;
+                                       every one since the V.92 stage, #71) */
+    uint8_t    sil;                 /* V92D_SIL_*: the silence a caller asked for in this rate
+                                       renegotiation (in the hole before t_cpd: no growth) */
+    uint32_t   t_cpd;
     uint32_t   t_clear;             /* sample our cleardown began */
     /* design */
     v92_dsn_t  dsn;
-    int        dsn_state;           /* 0 idle, 1 running, 2 done */
+    int        dsn_state;           /* 0 idle, 1 running, 2 done; 3 failed: no rate Ja allows
+                                       fits (V92_DSN_ERR_RATE; the answerer records it,
+                                       modem/ans_v90.c) */
     /* data mode */
     v92_cpd_t  cpd;                 /* what we told the caller to use */
     v92_dec_t  dec;
@@ -200,12 +373,16 @@ typedef struct {
     uint8_t    rd_unanswered;       /* V92D_RD_*: our Rd that no Ru answered (0.8.0; with clearing
                                        and on_mild_n, the int that was clearing: no growth) */
     uint8_t    on_mild_n;           /* windows under 13/16 among the last 16 (on_mild; 0.8.0, T21.10) */
-    int        reneg_ours;          /* 0 the caller's, 1 ours, 2 ours to drop the upstream rate
-                                       (its design one step, 4000 bit/s, below up_rate) */
+    int        reneg_ours;          /* 0 the caller's, 1 ours, V92D_OURS_DROP, V92D_OURS_UP */
     int        renegs;              /* renegotiations completed */
     int        retrain_ours;        /* V92D_RETRAIN: ours, why (WHY_* of callev.h; 0 the caller's) */
-    int        up_floor;            /* the retrain is ours because the upstream did not hold
+    uint8_t    up_floor;            /* the retrain is ours because the upstream did not hold
                                        even the lowest PCM rate in data mode */
+    uint8_t    bad_hold;            /* blocks of 10 ms that the frames watch's count still stands
+                                       at bad_kept: a silence, and the decoder's memory of it
+                                       (v92_p34d.c, quiet_begin) */
+    uint8_t    bad_at[2];           /* dec.bad_frames, its low octet, at the last block's end and
+                                       the one before's (in what was up_floor's int) */
     tonedet_t  tone_a;              /* Tone A (2400 Hz) watch */
     /* line quality in data mode */
     uint32_t   on_win;              /* the decisions' watch (v92_p34d.c, on_watch): in bits 0:9
@@ -213,7 +390,8 @@ typedef struct {
                                        spacing of their point, 10:25 one bit per window of the
                                        last 16, 1 = off the points, 26 a window has begun,
                                        27:31 how many of those 16 are off (on_bad; 0.8.0) */
-    int16_t    q_bad;               /* seconds in a row with 4 or more bad frames (0 to 2) */
+    int8_t     q_bad;               /* seconds in a row with 4 or more bad frames (0 to 2) */
+    uint8_t    bad_kept;            /* this second's bad frames of before a silence (255: or more) */
     uint16_t   on_mild;             /* one bit per window of the last 16, 1 = under 13/16 near the
                                        points (on_watch; 0.8.0, T21.10: in what was q_bad's int) */
     uint32_t   bad_seen;
@@ -250,9 +428,23 @@ int     v92d_retrain(v92d_t *p);
  * the V92D_UP_EST samples of t from k0 on (the first symbols of B1u, data
  * frame interval 0 at k0), sliced on m, with eu2 the mean square of u(n)
  * the design expects (linear^2), what the samples are to be multiplied by
- * before the decoder, Q14: 16384 when they are taken as they are. Used by
+ * before the decoder, Q14: 16384 when they are taken as they are. *fit
+ * (fit may be NULL): the most of the samples within a quarter of the
+ * spacing of their point, at scale 1 or the fine search's best (the B1u
+ * gate's figure, V92D_B1U_MIN). Used by
  * v92d_tick; open for the tests. */
-int32_t v92d_up_scale(const v92_map_t *m, const v92_trn_t *t, int32_t k0, uint32_t eu2);
+int32_t v92d_up_scale(const v92_map_t *m, const v92_trn_t *t, int32_t k0, uint32_t eu2, int *fit);
+
+/* (#150) The slip test's choice (v92_p34d.c slip_test): f[d - V92D_SL_MIN]
+ * the fit of the numbering d symbols from the one in use (d = V92D_SL_MIN
+ * .. V92D_SL_MAX; numberings the fit cannot tell apart on map m,
+ * v92d_same_fit, have the same). Returns the d of the slip, 0 for none.
+ * Used by the slip watch; open for the tests. */
+int     v92d_slip_pick(const v92_map_t *m, const uint32_t *f);
+/* 1 when the fit cannot tell numberings a and b apart on map m (b - a a
+ * multiple of 4, and every interval's constellation that of the interval
+ * b - a away) */
+int     v92d_same_fit(const v92_map_t *m, int a, int b);
 
 #ifdef P34D_TRACE
 /* Debug hook for a replay tool (../live/replay.c), called once per sample:

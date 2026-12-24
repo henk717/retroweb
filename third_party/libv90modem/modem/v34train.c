@@ -132,7 +132,13 @@ enum { SRES_WAIT, SRES_PHASE, SRES_TIME, SRES_SBAR };
 #define SRES_ON      6      /* symbols of energy before S is believed */
 #define SRES_SKIP    8      /* symbols left to the filters before measuring */
 #define SRES_AVG     16     /* symbols averaged for the carrier phase (even) */
-#define SRES_MINTIME 24     /* symbols of timing recovery before S-bar is looked for */
+#define SRES_MINTIME 24     /* symbols of timing recovery before S is sure (sres_in_s) */
+/* S-bar sooner than that is the end of an S that reached us short (0.9.9: a
+ * caller's second S of V.90's Phase 3, some 48 symbols of its 128, was taken
+ * for random symbols and the start-up never went on). It is believed when
+ * all V34_SBAR_LEN symbols of it are S-bar's, which random ones are not */
+#define SRES_SHORT   2      /* symbols of timing recovery there must be even so */
+#define SRES_EARLY   3      /* in neg: this S-bar is one of those, not sure yet */
 /* qamrx's point is wrapped to int32 by design, so on hostile input it can
  * reach full scale. Held to +-(2^30 - 1) here, every energy (2^61), pair
  * sum of energies (2^62) and pair sum of points (2^31 - 2) below fits; real
@@ -141,7 +147,7 @@ enum { SRES_WAIT, SRES_PHASE, SRES_TIME, SRES_SBAR };
 
 int sres_in_s(const sres_t *s)
 {
-    return (s->state == SRES_TIME && s->cnt >= SRES_MINTIME) || s->state == SRES_SBAR;
+    return (s->state == SRES_TIME && s->cnt >= SRES_MINTIME) || (s->state == SRES_SBAR && s->neg != SRES_EARLY);
 }
 
 void sres_init(sres_t *s)
@@ -151,13 +157,14 @@ void sres_init(sres_t *s)
 
 void sres_resume(sres_t *s)
 {
-    s->state = SRES_TIME; s->cnt = 0; s->neg = 0; s->sr = s->si = 0;
+    s->state = SRES_TIME; s->cnt = 0; s->neg = 0; s->sr = s->si = 0; s->en = 0;
 }
 
 int sres_symbol(sres_t *s, qamrx_t *r)
 {
     int32_t zr = r->zr, zi = r->zi, dr, di;
-    int64_t e;
+    int64_t e, m;
+    int lo;
     const int64_t half = (int64_t)QRX_REF * QRX_REF;        /* half the power of S */
 
     if (zr > SRES_ZMAX) zr = SRES_ZMAX; else if (zr < -SRES_ZMAX) zr = -SRES_ZMAX;
@@ -171,19 +178,23 @@ int sres_symbol(sres_t *s, qamrx_t *r)
          * of the two comes out strong and the other weak, symbol after
          * symbol. So a symbol counts by itself, as ever, or with the one
          * before it (sr: that symbol's energy), the pair holding the power
-         * of S between them */
-        s->cnt = (e > half / 2 || e + s->sr > half) ? s->cnt + 1 : 0;
+         * of S between them. From half S's level (0.9.9): a gateway fades
+         * its caller in after silence, 6 dB every 10 ms, and of the 128
+         * symbols that end the DIL only the last 32 came at full level */
+        s->cnt = (e > half / 8 || e + s->sr > half / 4) ? s->cnt + 1 : 0;
         s->sr = e;
-        if (s->cnt >= SRES_ON + SRES_SKIP) { s->state = SRES_PHASE; s->cnt = 0; s->sr = s->si = 0; }
+        if (s->cnt >= SRES_ON + SRES_SKIP) { s->state = SRES_PHASE; s->cnt = 0; s->sr = s->si = 0; s->en = 0; }
         qamrx_update(r, zr, zi, 0, 12);
         return 0;
 
     case SRES_PHASE:
         s->sr += zr; s->si += zi;
+        s->en += (int32_t)((e < 64 * half ? e : 64 * half) / (half / 256 * SRES_AVG));
         qamrx_update(r, zr, zi, 0, 12);
         if (++s->cnt < SRES_AVG) return 0;
         s->sr /= SRES_AVG; s->si /= SRES_AVG;
-        if (s->sr * s->sr + s->si * s->si < half / 2) {     /* no carrier line: not S */
+        m = s->sr * s->sr + s->si * s->si;
+        if (m < half / 8 || m < half / 1024 * s->en) {     /* no carrier line (half of S's energy): not S */
             sres_init(s);
             return 0;
         }
@@ -196,20 +207,24 @@ int sres_symbol(sres_t *s, qamrx_t *r)
         /* it went away again: this symbol, and the pair it makes with the
          * one before (sr, si: that symbol, or the mean of SRES_PHASE), as in
          * SRES_WAIT */
-        if (e < half / 4 && e + s->sr * s->sr + s->si * s->si < half / 2) {
+        lo = s->en > 0 && s->en < 256 ? 4 : 1;      /* (S still fading in when measured) */
+        if (e < half / (4 * lo) && e + s->sr * s->sr + s->si * s->si < half / (2 * lo)) {
             qamrx_update(r, zr, zi, 0, 12);
             sres_init(s);
             return 0;
         }
-        if (zi < 0 && s->cnt < SRES_MINTIME) {
-            /* S stays in the upper half plane whatever the timing; random
-             * symbols (SCR) do not for long */
+        if (s->cnt < SRES_MINTIME && (s->neg ? zi >= 0 : zi < 0 && s->cnt < SRES_SHORT)) {
+            /* S stays in the upper half plane whatever the timing, and S-bar
+             * in the lower; random symbols (SCR) do not for long */
             qamrx_update(r, zr, zi, 0, 12);
             sres_init(s);
             return 0;
         }
         if (zi < 0) {
-            if (++s->neg == 2) { s->state = SRES_SBAR; s->cnt = 1; }   /* counted below */
+            if (++s->neg == 2) {
+                if (s->cnt < SRES_MINTIME) s->neg = SRES_EARLY;
+                s->state = SRES_SBAR; s->cnt = 1;       /* counted below */
+            }
         } else {
             s->neg = 0;
         }
@@ -226,6 +241,11 @@ int sres_symbol(sres_t *s, qamrx_t *r)
         return 0;
 
     default:    /* SRES_SBAR: s->cnt symbols of S-bar seen */
+        if (s->neg == SRES_EARLY && zi >= 0) {          /* random symbols after all */
+            qamrx_update(r, zr, zi, 0, 12);
+            sres_init(s);
+            return 0;
+        }
         if (s->cnt > 2)
             r->theta += (uint32_t)((int32_t)(v34_angle(zr + (int32_t)s->sr, zi + (int32_t)s->si) - 0xC0000000u) / 4);
         s->sr = zr; s->si = zi;

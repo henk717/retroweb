@@ -304,12 +304,22 @@ static void reply_at(p2call_t *p, int32_t line, p2call_state s)
     go(p, s);
 }
 
+/* what goes out, whatever the state: the DPSK transmitter and the probe; the clock */
+static int16_t send_tick(p2call_t *p)
+{
+    int32_t out = dpsktx_tick(&p->tx);
+    if (p->probing) out += probetx_tick(&p->ptx, p->probing == 1);
+    if (out > 32767) out = 32767;
+    if (out < -32768) out = -32768;
+    p->now++; p->t++;
+    return (int16_t)out;
+}
+
 static int16_t p2call_tick_v90(p2call_t *p, int16_t x);
 
 int16_t p2call_tick(p2call_t *p, int16_t x)
 {
     int ev;
-    int32_t out;
     if (p->v90) return p2call_tick_v90(p, x);
     ev = dpskrx_tick(&p->rx, x);
 
@@ -501,12 +511,7 @@ int16_t p2call_tick(p2call_t *p, int16_t x)
         break;
     }
 
-    out = dpsktx_tick(&p->tx);
-    if (p->probing) out += probetx_tick(&p->ptx, p->probing == 1);
-    if (out > 32767) out = 32767;
-    if (out < -32768) out = -32768;
-    p->now++; p->t++;
-    return (int16_t)out;
+    return send_tick(p);
 }
 
 /* ---- V.90 Phase 2, analogue modem (9.2.2) ---- */
@@ -641,10 +646,19 @@ int32_t p2call_clock_q8(const proberx_t *r)
     return (int32_t)(q > 256000 ? 256000 : q < -256000 ? -256000 : q);
 }
 
+/* our retrain within Phase 2 (9.5.2.1): silence, then Tone A and 9.2.2.1.3
+ * again; one of the MAX_RESTARTS, past them the end (why) */
+static void retrain_v90(p2call_t *p, int why)
+{
+    if (p->restarts >= MAX_RESTARTS) { fail(p, why); return; }
+    p->restarts++;
+    dpsktx_off(&p->tx);
+    go(p, P2L_RT_SILENCE);
+}
+
 static int16_t p2call_tick_v90(p2call_t *p, int16_t x)
 {
     int ev = dpskrx_tick(&p->rx, x);
-    int32_t out;
 
     switch (p->state) {
     case P2L_A_INFO0:
@@ -744,7 +758,7 @@ static int16_t p2call_tick_v90(p2call_t *p, int16_t x)
             proberx_init(&p->prx);
             go(p, P2L_A_PROBE_RX);
         } else if (p->t > MS(T_A_REV2_MS)) {
-            fail(p, P2L_ERR_REV);
+            retrain_v90(p, P2L_ERR_REV);                /* (9.2.2.2 has no procedure of its own here) */
         }
         break;
 
@@ -758,8 +772,6 @@ static int16_t p2call_tick_v90(p2call_t *p, int16_t x)
                 dpsktx_on(&p->tx);                      /* Tone A; INFO1d comes */
                 go(p, P2L_A_WAIT_INFO1D);
             }
-        } else if (p->t > MS(1000)) {
-            fail(p, P2L_ERR_REV);
         }
         break;
 
@@ -774,7 +786,17 @@ static int16_t p2call_tick_v90(p2call_t *p, int16_t x)
             p->t_info1a = p->now;
             go(p, P2L_A_INFO1A);
         } else if (p->t > MS(T_A_INFO1D_MS) + 2 * p->rtd) {
-            fail(p, P2L_ERR_INFO1A);                    /* 9.2.2.2.4: a retrain is not done here */
+            retrain_v90(p, P2L_ERR_INFO1A);             /* 9.2.2.2.4 */
+        }
+        break;
+
+    case P2L_RT_SILENCE:
+        if (p->t >= MS(70)) {
+            /* a late INFO1d is not an INFO0d: the receiver back at its length */
+            dpskrx_expect(&p->rx, INFO_PAYLOAD(INFO0D_BITS));
+            dpsktx_on(&p->tx);
+            p->tone_since = p->now;
+            go(p, P2L_A_INFO0);
         }
         break;
 
@@ -787,10 +809,5 @@ static int16_t p2call_tick_v90(p2call_t *p, int16_t x)
         break;
     }
 
-    out = dpsktx_tick(&p->tx);
-    if (p->probing) out += probetx_tick(&p->ptx, p->probing == 1);
-    if (out > 32767) out = 32767;
-    if (out < -32768) out = -32768;
-    p->now++; p->t++;
-    return (int16_t)out;
+    return send_tick(p);
 }

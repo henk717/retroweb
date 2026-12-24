@@ -18,6 +18,7 @@ void v90a__start_p3(v90a_t *a)
     rc.alaw = a->alaw; rc.uinfo = a->cfg.uinfo;
     rc.known_lv = v90a__dil_known; rc.known_ctx = a;
     v90arx_init(&a->rx, &rc);
+    if (a->cfg.slip_watch) v90arx_slip_watch(&a->rx, 1);
     a->rx_on = 1;
     v90dil_design(&a->dil, a->cfg.uinfo);
     for (k = 0; k < 13; k++) {          /* CP bits 36:48: bit k = 4800 + 2400 k bit/s */

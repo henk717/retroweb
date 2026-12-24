@@ -20,4 +20,18 @@ static inline void tu_map_uniform(v92_map_t *m, int K, int trellis,
     for (e = 0; e < lc; e++) m->pt[0][e] = (uint16_t)((2 * e + 1) * half);
 }
 
+/* Branch labels (nlab of them) that no pair of 2D subsets gives, in the
+ * decoder's table of the 64 pairs, and pairs whose label is none: 0 for
+ * every code, or v92_dec's label_metrics would leave one unset. */
+static inline int tu_labels_without_pair(const uint8_t pairlab[64], int nlab)
+{
+    int l, n, has, bad = 0;
+    for (l = 0; l < nlab; l++) {
+        for (n = has = 0; n < 64; n++) has += pairlab[n] == l;
+        bad += has == 0;
+    }
+    for (n = 0; n < 64; n++) bad += pairlab[n] >= nlab;
+    return bad;
+}
+
 #endif

@@ -13,6 +13,7 @@
  *   ans_v8bis   ANS_V8BIS; ans_k56 ANS_K56; ans_k56rt ANS_K56RT (modem/ans_k56.c)
  *   ans_hst     ANS_HST_WAIT, ANS_HST (modem/ans_hst.c)
  *   ans_qc      ANS_QC: V.92 short Phase 1 (modem/ans_qc.c)
+ *   ans_vfc     ANS_VFC: V.FC (modem/ans_vfc.c, vfc/vfc_ans)
  *   ans_v8      ANS_V8; ans_ended ANS_FAILED (modem/answer.c)
  * The signal to noise, round trip and (between engines) echo delay are the
  * modulation's, not the phase's: answer.c finds those through the scheme of
@@ -32,14 +33,26 @@ typedef struct ans_scheme {
     int     (*snr_den)(const answer_t *, int64_t *num, int64_t *den);
     int     (*rtd)(const answer_t *);        /* NULL: -1 */
     int     (*echo_delay)(const answer_t *); /* NULL: -1 */
+    int     (*renegotiate)(answer_t *);      /* NULL: -1 */
+    /* who began the renegotiation under way (CEV_*, callev.h). NULL: ours */
+    int     (*reneg_cev)(const answer_t *);
     uint8_t pcm_out;                         /* the codeword of the sample is a->pcm (answer_tick_lin) */
 } ans_scheme_t;
 extern const ans_scheme_t ans_legacy, ans_v90, ans_v92, ans_v34, ans_x2, ans_k56;
-extern const ans_scheme_t ans_v8, ans_v8bis, ans_p2, ans_k56rt, ans_hst, ans_qc;
+extern const ans_scheme_t ans_v8, ans_v8bis, ans_p2, ans_k56rt, ans_hst, ans_qc, ans_vfc;
+/* ANS_VFC from here (modem/ans_vfc.c): u.vfc's engine, its 800 Hz watch
+ * having heard the caller's tone during V.8's ANSam */
+void ans_start_vfc(answer_t *a);
+/* V.FC's transmit gain (vfc_ans_init's gain_q12) for our level */
+int  ans_vfc_gain(const answer_t *a);
 /* ANS_HST's scheme while the XID switch runs (modem/ans_hst.c): set by
  * ans_start_hst_xid in place of the phase's own, which takes over again once
  * the back lane is locked */
 extern const ans_scheme_t ans_hst_switch;
+/* ANS_HST's scheme with V90M_OPT_HST_ADAPT (modem/ans_hst.c tick_ad): set
+ * by ans_start_hst, and by the XID switch when it is done, in place of
+ * the phase's own */
+extern const ans_scheme_t ans_hst_ad;
 /* enter phase p: answer_t.phase and the scheme of it (answer_t.t is the caller's) */
 void ans_enter(answer_t *a, ans_phase p);
 
@@ -80,6 +93,12 @@ int  ans_mod_echo_delay(const answer_t *a);
 
 /* the phases' starts, from the phase before (V.8's result, Phase 2's end, a
  * marker) */
+/* (0.9.0) a caller without V.8: the start-up mod (ANS_MOD_*) begins, on
+ * our own timing or on what was heard (answer_t.step, .step_ms;
+ * v90m_get_step). ans_step: its phase entered on this sample, its signal
+ * from the next; ans_step_at: from the call's sample at. Nothing after V.8 */
+void ans_step(answer_t *a, int mod);    /* modem/answer.c */
+void ans_step_at(answer_t *a, int mod, uint32_t at);
 void ans_start_no_cm(answer_t *a);      /* modem/answer.c: a caller without V.8, as 0.6.0
                                            answers it: V.22bis, else V.21, else the end */
 void ans_start_v22(answer_t *a);        /* modem/ans_legacy.c */

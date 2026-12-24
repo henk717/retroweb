@@ -60,8 +60,11 @@ enum { P2D_OK = 0, P2D_ERR_INFO0 = 1, P2D_ERR_REV, P2D_ERR_TONE_A, P2D_ERR_INFO1
 #define P2D_EXCHANGE_MS 20000   /* from p2d_init / p2d_init_retrain to P2D_DONE */
 #define P2D_RT_REV1_MS 2000     /* WAIT_REV1 after our retrain within Phase 2: this, two
                                    round trips and 300 ms (the caller's 9.2.2.2.4) */
-#define P2D_INFO1A_LISTEN_MS 2000 /* 9.2.1.2.6: after INFO1a's time-out, Tone A or INFOMARKSa
-                                   listened for this long plus a round trip */
+#define P2D_INFO1A_LISTEN_MS 3000 /* 9.2.1.2.6: after INFO1a's time-out, Tone A or INFOMARKSa
+                                   listened for this long plus a round trip (the text sets no
+                                   limit). A caller whose INFO1a was lost finds out by our
+                                   missing Sd: ours asks 3.3 s after INFO1a (V.90 9.3.2.4), and
+                                   with 2000 we had just gone at short round trips */
 #define P2D_MAX_RECOVER 4       /* entries into P2D_RECOVER (9.2.1.2.3) and P2D_RT_SIL
                                    (9.2.1.2.5, 9.2.1.2.6); the next one fails */
 /* INFO0a again once the INFO0 exchange is behind us (9.2.1.2.1): from

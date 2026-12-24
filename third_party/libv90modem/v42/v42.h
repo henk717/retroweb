@@ -23,9 +23,19 @@
  *
  * Behaviour worth knowing:
  *   - Answerer: mark until the ODP, then the ADP "EC" at least ten times and
- *     on until the originator's flags or first frame arrive. Flags or a
- *     frame without any ODP also start the protocol phase. If T400 passes
- *     with neither, the endpoint goes to V42EC_ASYNC (or disconnects with
+ *     on until the originator's flags or first frame arrive. Without any
+ *     ODP, a frame or flags in a row also start the protocol phase: three,
+ *     or 32 on a fast line (v42ec_set_rates gave a receive rate of 14400 or
+ *     more; not HST). Fewer flags do not, and mark goes on: a USR Courier
+ *     V.92 caller's data starts with a stuck transmit buffer that repeats up
+ *     to five of them and an abort, then comes mark, then the ODP. An ODP
+ *     that follows the flags before any frame is still answered with the
+ *     ADP, once: the endpoint is back in V42EC_DETECT until the flags come
+ *     again.
+ *     If T400 passes with neither ODP nor flags nor a frame, an alternating
+ *     DC1 pair in progress can get up to 5 ms more once (default timer,
+ *     known receive rate >= 14400).
+ *     Otherwise the endpoint goes to V42EC_ASYNC (or disconnects with
  *     V42EC_R_NO_EC when cfg.fallback is 0). Characters that arrived during
  *     the detection phase are then delivered to v42ec_read().
  *   - Originator: ODP until two ADPs or the answerer's flags (an answerer
@@ -44,8 +54,9 @@
  *   - MNP (cfg.mnp.enable, answerer): in the detection phase a complete
  *     LR with a good FCS, in start-stop (framing mode 2) or HDLC (mode 3),
  *     starts the MNP link of mnp.h in LAPM's place (v42ec_status_t.protocol);
- *     so does one in HDLC after flags, before LAPM has taken anything. An ODP
- *     first means LAPM. Replies go in the framing the LR came in. T400 is
+ *     so does one in HDLC after flags, before LAPM has taken anything.
+ *     After an ODP only a valid start-stop LR during detection can
+ *     replace LAPM. Replies go in the framing the LR came in. T400 is
  *     held, once and at most V42EC_T400_LR_HOLD_MS, while a start-stop
  *     frame that begins as an LR is under way when it runs out (an LR at
  *     300 bit/s). Breaks are
@@ -93,6 +104,7 @@
 #include "v42_comp.h"
 #include "v44_comp.h"
 #include "mnp.h"
+#include "mnp5.h"
 #include "hst_link.h"
 
 /* user data buffers, octets (compile-time) */
@@ -122,6 +134,14 @@ enum {
  * T400 is held until that frame ends, and at most this long; then
  * start-stop. Any other frame, typed text included, is not waited for. A mode 2 LR at 300 bit/s takes about
  * 1 s (the Courier's, 31 characters), longer than T400. [OURS] */
+
+/* The answering T400 of the public API (v90m_ec_cfg: its default, and what
+ * 0 means there): the wait for the caller's ODP. V.42's 750 ms stays the
+ * engine's default and the caller's. A caller with V.42 may send only
+ * marks for a while after CONNECT (an old V.22bis modem on Netstalgia:
+ * over 750 ms), and hardware answerers wait longer for it. A caller with
+ * no error control gets start-stop this much later. [OURS] */
+#define V42EC_T400_ANS_MS 3000
 #define V42EC_T400_LR_HOLD_MS 2000
 
 /* HST link (hst_link.h), state HST_LINK_ON: with no LR, the endpoint ends
@@ -161,7 +181,7 @@ typedef struct {
 enum { V42EC_PROTO_NONE = 0, V42EC_PROTO_LAPM, V42EC_PROTO_MNP, V42EC_PROTO_ASYNC };
 
 /* the compression procedure in use on the connection */
-enum { V42EC_COMP_NONE = 0, V42EC_COMP_V42BIS, V42EC_COMP_V44 };
+enum { V42EC_COMP_NONE = 0, V42EC_COMP_V42BIS, V42EC_COMP_V44, V42EC_COMP_MNP5 };
 
 typedef struct {
     int state, reason;
@@ -204,6 +224,17 @@ typedef struct {
 enum { V42EC_HST_VIA_NONE = 0, V42EC_HST_VIA_LR, V42EC_HST_VIA_XID };
 typedef struct { int via, t_flags, t_rates, t_f1, o_flags, o_rates, o_f1, by; } v42ec_hst_info_t;
 
+/* Link supervisor. The LR hunter is finished before the first connected
+ * frame, so its storage can serve both LAPM and MNP in data mode. */
+enum { V42WATCH_NORMAL, V42WATCH_RETRY, V42WATCH_POLL, V42WATCH_RECOVER };
+typedef struct {
+    uint32_t now, last_progress, first_retry, first_poll, changed, clean;
+    uint32_t recoveries, timeouts, stalls, polls, cuts, raises;
+    uint16_t limit, normal;
+    uint8_t seen, ack, next_rx, rr, traffic, blocked;
+    uint8_t retry_seen, poll_seen, state, backoff, acks, have_cut;
+} v42watch_t;
+
 typedef struct v42ec {
     v42ec_cfg_t cfg;
     int state, reason;
@@ -226,8 +257,8 @@ typedef struct v42ec {
     /* the link: LAPM until detection picks MNP (protocol), which then
      * starts the MNP one in its place */
     union { v42lapm_t lapm; mnp_t mnp; } l;
-    union { v42comp_enc_t bis; v44comp_enc_t v44; } enc;    /* the one of comp_alg */
-    union { v42comp_dec_t bis; v44comp_dec_t v44; } dec;
+    union { v42comp_enc_t bis; v44comp_enc_t v44; mnp5_t m5; } enc;    /* the one of comp_alg */
+    union { v42comp_dec_t bis; v44comp_dec_t v44; mnp5_t m5; } dec;
     int comp_alg;            /* V42EC_COMP_* */
     int comp_tx, comp_rx;    /* our encoder / decoder is in use */
     unsigned long seen_established, seen_resets;
@@ -241,16 +272,32 @@ typedef struct v42ec {
     /* the line stopped (v42ec_line_stopped) and is not yet back: no new
      * frame is begun; stop_cut: a frame was in flight at the stop, number
      * stop_frames of the transmitter's (htx.frames) */
-    int stopped, stop_cut;
+    int stopped;
+    uint8_t  stop_cut;
+    /* LAPM: the retrains asked for as the far end left our polls unanswered
+     * (v42ec_want_retrain), and the ms of data still to go before they are
+     * forgotten (in what stop_cut took as an int: no size change) */
+    uint8_t  silent_asks;
+    uint16_t silent_ms;
     unsigned long stop_frames;
 
     int protocol;            /* V42EC_PROTO_* */
-    int mnp_brk;             /* MNP: our destructive break waits for its LNA; that
+    uint8_t mnp_brk;         /* MNP: our destructive break waits for its LNA; that
                                 LNA's reset flushes nothing (mnp.h, Breaks) */
-    mnp2_rx_t hunt2;         /* MNP on, detection: the start-stop LR hunter */
+    /* (with mnp_brk in what that took as an int: no size change) the link
+     * ended with data it had acknowledged still outside rxr: v42ec_read
+     * goes on with it */
+    uint8_t rx_left;
+    union { mnp2_rx_t hunt2; v42watch_t watch; } phase;
     int tx_bps, rx_bps;      /* v42ec_set_rates; 0 = not given */
-    int t400_held;           /* MNP on: T400 ran out inside a start-stop frame and
-                                was held (V42EC_T400_LR_HOLD_MS) */
+    uint8_t watch_live;       /* phase.watch initialized, kept through disconnect */
+    uint8_t mnp5_enabled;        /* ordinary MNP answer, off after reset */
+    uint8_t t400_held;           /* One hold for an incomplete LR or ODP, never both. */
+    /* (in the octet after t400_held: no size change) answerer
+     * establishing on flags alone, before LAPM's first frame: 1, an ODP
+     * still gets the ADP; 2, it came, the ADP from the next flag boundary
+     * (ODP_LATE_* in v42.c) */
+    uint8_t odp_late;
     /* the HST link (v42ec_set_link). Per call: hst_call, the modem has
      * said ON (latched: the call is HST to its end); link_none, it has
      * said NONE before any ON (latched: get is not asked again until the
@@ -267,6 +314,12 @@ typedef struct v42ec {
     unsigned link_r;
     int lr_cap_len, lr_cap_fr, agreed_due;
     uint8_t lr_cap[V42EC_LR_CAP];
+    /* (0.9.0, #66; in the octet after lr_cap: no size change) an
+     * originator configured with cfg.mnp.enable: it may be linked for HST
+     * through the XID from the calling side. Its cfg.mnp.enable reads 0
+     * all the same (v42ec_init): it never hunts for an LR, its detection
+     * is the plain originator's */
+    uint8_t hst_orig;
     /* HST through the XID (HST_LINK_XID): xid_call, V42EC_XID_* (v42.c);
      * xid_ms, ms since our set's response went (-1 not yet); hinfo, what
      * was agreed (v42ec_get_hst_info) */
@@ -285,7 +338,7 @@ void   v42ec_cfg_default(v42ec_cfg_t *cfg, int originator);
  * start: no HST link. */
 void   v42ec_init(v42ec_t *e, const v42ec_cfg_t *cfg);
 /* Start again with cfg (e from v42ec_init), keeping the HST link. With
- * cfg->mnp.enable 0 (or an originator), or without a link, it is
+ * cfg->mnp.enable 0 (an originator: hst_orig 0), or without a link, it is
  * v42ec_init: unlinked. The ring's unread bits are the pump's and stay.
  * The HST call in progress (an LR already taken, which is answered again,
  * and the window, which keeps counting from our training's end) is kept
@@ -299,9 +352,10 @@ void   v42ec_init(v42ec_t *e, const v42ec_cfg_t *cfg);
 void   v42ec_reset(v42ec_t *e, const v42ec_cfg_t *cfg);
 /* Link to an HST pump (hst_link.h): get(ctx, &state) is called from
  * v42ec_tx_bit, v42ec_rx_bit, v42ec_tick and v42ec_reset. NULL get
- * unlinks and changes nothing else; so does MNP off (cfg.mnp.enable 0, or
- * an originator): nothing is linked. Linking starts the endpoint again,
- * as v42ec_init with its configuration (the link is for a call the modem
+ * unlinks and changes nothing else; so does MNP off (cfg.mnp.enable 0; an
+ * originator configured without it, hst_orig 0): nothing is linked.
+ * Linking starts the endpoint again, as v42ec_init with its
+ * configuration (the link is for a call the modem
  * has not decided yet): nothing of an earlier call is kept. Linked, the
  * endpoint holds T400 while the state is HST_LINK_UNDECIDED; from
  * HST_LINK_NONE on it is the unlinked one (T400 counted from there, get
@@ -326,7 +380,10 @@ void   v42ec_rx_octets(v42ec_t *e, const uint8_t *buf, size_t n);
 void   v42ec_tick(v42ec_t *e, unsigned ms);
 /* The modem has stopped carrying data (a retrain, a rate renegotiation;
  * V90M_EV_DATA_STOPPED): the frame in flight, if any, is noted, and no new
- * frame is begun until the line is back. Optional: without it
+ * frame is begun until the line is back. Every timer but a release's is held
+ * meanwhile (T400, the establishment's, the HST window for an LR, LAPM's and
+ * MNP's; not the window of a switch to HST through the XID, itself a stop):
+ * nothing can come. Optional: without it the stop counts against them and
  * v42ec_line_restored() only polls. */
 void   v42ec_line_stopped(v42ec_t *e);
 /* The modem carries data again (V90M_EV_DATA_MOVING). After
@@ -337,6 +394,23 @@ void   v42ec_line_stopped(v42ec_t *e);
  * with our last flag cut); frames begun later are not touched. In any case
  * LAPM polls if frames are unacknowledged (v42lapm_line_restored()). */
 void   v42ec_line_restored(v42ec_t *e);
+/* The far end has gone deaf, or we have, with the line still up: a
+ * connected LAPM link whose last V42EC_SILENT_POLLS polls (8.4.8) got no
+ * answer at all, some 4 s after the first frame left unacknowledged. A
+ * retrain may bring the two ends back together where waiting ends the link
+ * at N400 (V42LAPM_R_N400). 1: ask the modem for one now, and say with
+ * v42ec_retrain_asked() whether it began. At most V42EC_SILENT_ASKS,
+ * then N400 decides; forgotten after V42EC_SILENT_CLEAR_MS of data with
+ * the polls answered. Never with N400 at V42EC_SILENT_POLLS or less, while
+ * the line is stopped, or for MNP. */
+#define V42EC_SILENT_POLLS    3
+#define V42EC_SILENT_ASKS     2
+#define V42EC_SILENT_CLEAR_MS 60000
+int    v42ec_want_retrain(const v42ec_t *e);
+/* begun 1: the modem retrains, and the polls start their count again once
+ * data moves. 0: it would not, and is not asked again until the count is
+ * forgotten. */
+void   v42ec_retrain_asked(v42ec_t *e, int begun);
 
 /* The line's rates in bit/s, ours and the far end's (each > 0): MNP's
  * T401 and T404 are computed from them (A.7.5.1, Table A.10); until they
@@ -347,7 +421,12 @@ int    v42ec_set_rates(v42ec_t *e, int tx_bps, int rx_bps);
 
 /* User side. v42ec_write() returns how many octets were taken (0..len);
  * data written before the connection is up is held. v42ec_read() returns
- * how many octets were delivered (0..max). */
+ * how many octets were delivered (0..max). What the far end was told had
+ * arrived stays readable after V42EC_DISCONNECTED, whichever way the link
+ * ended but two: after v42ec_release() only what v42ec_read_avail() gave
+ * then is, and what follows a decompression error is dropped. It can be
+ * more than v42ec_read_avail() says: read until that is 0. (An error met
+ * only then: the reason becomes V42EC_R_COMPRESSION.) */
 size_t v42ec_write(v42ec_t *e, const uint8_t *data, size_t len);
 size_t v42ec_write_space(const v42ec_t *e);
 size_t v42ec_read(v42ec_t *e, uint8_t *data, size_t max);

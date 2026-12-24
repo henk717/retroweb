@@ -1,6 +1,4 @@
 /* V.90 Phase 2, digital modem. See p2d.h and V.90 9.2.1. */
-#include <stdio.h>
-#include <stdlib.h>
 #include "p2d.h"
 #include "p2common.h"
 
@@ -12,7 +10,7 @@ int p2_level(int dbm0)
     return (int)(v >> 4);
 }
 
-static void go(p2d_t *p, p2d_state s) {  p->state = s; p->t = 0; }
+static void go(p2d_t *p, p2d_state s) { p->state = s; p->t = 0; }
 /* after our retrain within Phase 2, a time-out reports what began it */
 static void fail(p2d_t *p, int why)
 {
@@ -344,6 +342,15 @@ int16_t p2d_tick(p2d_t *p, int16_t x)
      * on every return to INFO0 or WAIT_REV1 */
     if (p->state != P2D_DONE && p->state != P2D_FAILED && p->t_x >= MS(P2D_EXCHANGE_MS)) fail(p, P2D_ERR_TIME);
 
+    /* The caller may start over while either side is probing. Answer
+     * a valid INFO0a now instead of waiting for INFO1a or a timeout.
+     * info0a_again stops the probe and enforces the same restart limit. */
+    if ((ev & DPSK_EV_FRAME) && p->rx.flen == INFO_PAYLOAD(INFO0A_BITS) &&
+        (p->state == P2D_PROBE_RX || p->state == P2D_WAIT_REV3 ||
+         p->state == P2D_REPLY3 || p->state == P2D_L1 || p->state == P2D_L2)) {
+        info0a_again(p);
+        ev = 0;
+    }
     switch (p->state) {
     case P2D_INFO0:
         if (ev & DPSK_EV_FRAME) {
@@ -490,7 +497,7 @@ int16_t p2d_tick(p2d_t *p, int16_t x)
             /* 9.2.1.2.6: no INFO1a; Tone A (more than 50 ms, 9.5.1.2) or
              * INFOMARKSa (binary ones, 8.2.3.3: a frame hunter's last 60 bits,
              * 100 ms, all ones) is a retrain, INFO1a is still taken; neither
-             * within 2 s more, the error */
+             * within P2D_INFO1A_LISTEN_MS more, the error */
             if (p->rx.steady > MS(50) || dpskrx_ones(&p->rx, 60)) retrain_p2(p, P2D_ERR_INFO1A);
             else if (p->t > MS(700) + p->rtd + MS(300) + MS(P2D_INFO1A_LISTEN_MS) + p->rtd) fail(p, P2D_ERR_INFO1A);
         }

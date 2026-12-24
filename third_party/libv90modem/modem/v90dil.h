@@ -82,8 +82,12 @@ typedef struct {
 
 void v90dil_acc_init(v90dil_acc_t *a);
 /* one DIL symbol: interval, Ucode and sign sent, the equaliser output y
- * (Table 1 units, V90ARX_YF fraction bits) */
-void v90dil_acc_add(v90dil_acc_t *a, int slot, int ucode, int pos, int32_t y);
+ * (Table 1 units, V90ARX_YF fraction bits); 1 when counted (0: out of range, or
+ * that interval and Ucode full) */
+int  v90dil_acc_add(v90dil_acc_t *a, int slot, int ucode, int pos, int32_t y);
+/* one counted by v90dil_acc_add taken out again, the same arguments (0.9.0,
+ * #61: a symbol the receiver found it had numbered wrong) */
+void v90dil_acc_sub(v90dil_acc_t *a, int slot, int ucode, int pos, int32_t y);
 /* the smallest count over interval and the Ucodes the DIL has (0 .. V90DIL_NU - 1) */
 int  v90dil_acc_min(const v90dil_acc_t *a);
 /* the current mean of (slot, ucode), or 0 when none; Q YF */

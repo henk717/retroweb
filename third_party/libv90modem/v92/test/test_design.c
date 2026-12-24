@@ -58,6 +58,10 @@ static void put(void *u, int b) { (void)u; if (nrx < ntx && txb[nrx] != b) nbad+
 
 /* the codec's A/D: G.711, or 16-bit linear (rx_lin) */
 static int rx_lin;
+/* (0.8.12, #88) v92_dsn_cfg.lc_cap for the next run; what it designed: M0 and LC */
+static int lc_cap, last_m0, last_lc;
+/* v92_dsn_cfg.max_rate for the next run; the final trials it had refused, its steps */
+static int max_rate, last_cuts, last_steps;
 static int16_t codec(int alaw, double y)
 {
     int16_t v = (int16_t)floor(y + 0.5);
@@ -106,6 +110,7 @@ static int run(const char *name, const double *c, int nc, int del, double amp, d
     (void)sum2;
     cfg.ltot = 192; cfg.lmax = 128;
     cfg.rates = rates;
+    cfg.lc_cap = lc_cap; cfg.max_rate = max_rate;
     v92_dsn_start(&d, &cfg);
     while ((r = v92_dsn_step(&d)) == 0) ;
     if (r != 1) { printf("  %s: design failed %d\n", name, r); CHECK(min_bps == 0); return r; }
@@ -115,11 +120,13 @@ static int run(const char *name, const double *c, int nc, int del, double amp, d
     CHECK(d.cpd.drn >= 1 && d.cpd.drn <= 19 && (rates & (1u << (d.cpd.drn - 1))));
     CHECK_EQ_I(d.cpd.map.K, V92_UP_K(d.cpd.drn));
     bps = V92_UP_BPS(d.cpd.drn);
+    last_m0 = d.cpd.map.M[0]; last_lc = d.ncand; last_cuts = d.cut; last_steps = d.steps;
 
     /* the call: transmitter, channel, codec, decoder */
     ntx = nrx = nbad = 0;
     CHECK_EQ_I(v92_enc_init(&enc, &d.cpd.map, &d.cpd.filt, get, 0), 0);
     CHECK_EQ_I(v92_dec_init(&dec, &d.cpd.map, put, 0), 0);
+    CHECK_EQ_I(tu_labels_without_pair(dec.pairlab, dec.nlab), 0);
     memset(s, 0, sizeof s);
     for (m = 0; m < NSYM; m++) {
         s[m + 256] = (double)v92_enc_symbol(&enc, 0) / 16384.0;
@@ -183,6 +190,26 @@ int main(void)
     r = run("the same, A-law tables", C4, 72, 2, 1400, 3, 1400, 1, all, 36000, 48000);
     CHECK_EQ_I(r, hi);                      /* the law no longer matters */
     rx_lin = 0;
+
+    /* The upstream rate capped, as v90d has it (33600): many moduli carry
+     * the last rate. From a large one the Mi come out uneven, and the final
+     * trial was refused time and again, 0.75 s each, until CPd left later
+     * than a U.S. Robotics 56K waited for it: a refused design goes to the
+     * least modulus of its rate at once. */
+    {
+        static const struct { const double *c; int nc; } ln[] = { { C1, 10 }, { C2, 11 }, { C4, 72 }, { C5, 72 } };
+        int i, k, cuts = 0, most = 0;
+        max_rate = 33600;
+        for (i = 0; i < 4; i++)
+            for (k = 0; k < 6; k++) {
+                r = run("capped", ln[i].c, ln[i].nc, 2, 1600 + 500 * k, 3 + 6 * k, 100 * k, k & 1, all, 28000, 33333);
+                cuts += last_cuts; if (last_steps > most) most = last_steps;
+            }
+        max_rate = 0;
+        printf("  capped at 33600: %d final trials refused in 24 designs, at most %d steps\n", cuts, most);
+        CHECK(cuts <= 2);
+        CHECK(most <= 11000);
+    }
 
     /* failures */
     memset(&cfg, 0, sizeof cfg);
@@ -253,5 +280,26 @@ int main(void)
         printf("  peak in the last tap: end %d after %d steps\n", r, d.steps);
         CHECK(r != 0);
     }
+    /* (0.8.12, #88) Ja enables no rate that moduli of LC carry: up to 2 LC
+     * (6.4.2), the estimate's error 9 deviations from the points. A quiet
+     * line: 42666 on LC with every rate; 44000 and 46666 each alone above
+     * it, error free; 48000 alone, past the power limit there, fails (the
+     * answerer then gives PCM upstream up). With lc_cap, LC's ceiling: none */
+    r = run("C2 every rate", C2, 11, 3, 4000, 1, 0, 0, all, 36000, 48000);
+    CHECK(last_m0 <= last_lc);
+    hi = run("C2 Ja 44000 only", C2, 11, 3, 4000, 1, 0, 0, 1u << 15, 44000, 44000);
+    CHECK(hi > r);
+    CHECK(last_m0 > last_lc);
+    printf("    (moduli %d over LC %d)\n", last_m0, last_lc);
+    hi = run("C2 Ja 46666 only", C2, 11, 3, 4000, 1, 0, 0, 1u << 17, 46666, 46666);
+    CHECK(last_m0 > last_lc);
+    r = run("C2 Ja 48000 only", C2, 11, 3, 4000, 1, 0, 0, 1u << 18, 0, 0);
+    CHECK_EQ_I(r, V92_DSN_ERR_RATE);
+    lc_cap = 1;
+    r = run("C2 Ja 44000 only, LC's ceiling", C2, 11, 3, 4000, 1, 0, 0, 1u << 15, 0, 0);
+    CHECK_EQ_I(r, V92_DSN_ERR_RATE);
+    r = run("C2 every rate, LC's ceiling", C2, 11, 3, 4000, 1, 0, 0, all, 36000, 48000);
+    CHECK(last_m0 <= last_lc);
+    lc_cap = 0;
     T_REPORT("design");
 }

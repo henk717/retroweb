@@ -29,9 +29,11 @@
 #define QRX_SURE    64          /* with QRX_CARRIER: a point whose error passes sure_e2 does not
                                    steer the carrier: after a small phase hit the outer points
                                    fall in the wrong cells and would turn it further */
-#define QRX_COAST   128         /* not QRX_TIMING: the symbol clock goes on at the rate it has
-                                   (t_integ each symbol): a receiver put back (qamrx_put_back)
-                                   that adapts nothing until its carrier's phase is found */
+#define QRX_TWIDE   128         /* (0.9.0) with QRX_TIMING: the timing loop's integrator held
+                                   within 1/128 of a sample a symbol, not 1/256 (3348 ppm at
+                                   3429 baud, not 1674): V.FC, whose Rockwell callers' clock is
+                                   1852 ppm off ours (vfc/README.md, "A Rockwell caller's
+                                   clock"). In timing_on (2), so that qamrx_t keeps its size */
 
 typedef struct {
     /* configuration */
@@ -51,7 +53,7 @@ typedef struct {
     int32_t  ymr, ymi;          /* output one T/3 early */
     int32_t  er, ei;            /* base-band error of the last symbol, for timing */
     int32_t  dnorm;             /* |d|^2 of the last update */
-    int      timing_on, timing_fast;
+    int      timing_on, timing_fast;     /* timing_on 2: QRX_TWIDE's bound */
     /* carrier */
     uint32_t theta; int32_t freq;
     /* results */
@@ -122,6 +124,12 @@ typedef struct {
 uint32_t qamrx_clock(const qamrx_t *r, uint32_t samples);
 void qamrx_keep(const qamrx_t *r, int64_t favg, uint32_t clock, qamrx_keep_t *k);
 void qamrx_put_back(qamrx_t *r, const qamrx_keep_t *k, int64_t rate, uint32_t clock);
+/* After a symbol's qamrx_update without QRX_TIMING: the symbol clock goes on
+ * at the rate it has (t_integ). For a receiver put back that adapts nothing
+ * until its carrier's phase is found (v34up_data_coast). (Until 0.9.0's #32
+ * a flag of qamrx_update's, QRX_COAST, whose test every receiver paid on
+ * every symbol) */
+static inline void qamrx_coast(qamrx_t *r) { r->tnext += r->t_integ; }
 /* For data mode: x, or 0 when it is an impulse: more than 18 dB above the
  * input's RMS (64 times its power, bpw), and above QRX_BLANK_MAX however loud
  * the line, up to a line whose RMS is more than QRX_BLANK_MAX / 4.5 (-7.8

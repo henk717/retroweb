@@ -151,14 +151,14 @@ int mnp_hdr_parse(const uint8_t *f, int len, int agreed_layout, int expect_ns, m
  * `01 06 01 00 00 00 00 FF` and taken as any value. */
 typedef struct {
     int const1, framing, k, n401, have_opt, opt, have_c0;
-    uint8_t c0_flags, c0_rates;
+    uint8_t c0_flags, c0_rates, mnp5;   /* parameter 9 bit 0 */
 } mnp_lr_t;
 
 /* mnp_lr_parse: constant parameter 1 is not 2 (LD reason 2); the other
  * fields are read all the same */
 #define MNP_LR_BAD_CONST1 (-2)
 
-/* Build an LR: parameters 1, 2, 3, 4, then 8 and 0xC0 if present. Returns
+/* Build an LR: parameters 1, 2, 3, 4, then 8, 9 and 0xC0 if present. Returns
  * its length, or -1 (max too small, a value out of range). */
 int mnp_lr_build(uint8_t *out, int max, const mnp_lr_t *lr);
 /* Read an LR body. Returns 0, MNP_LR_BAD_CONST1, or -1 (not an LR, an LI
@@ -168,7 +168,8 @@ int mnp_lr_build(uint8_t *out, int max, const mnp_lr_t *lr);
  * little-endian; one octet is taken as N401 too [OURS]. Unknown
  * parameters are skipped, so are a parameter 8 or 0xC0 of the wrong
  * length; with no parameter 4, n401 is 64 [OURS]; the reserved bits of
- * parameter 8 (3 to 8) are dropped. */
+ * parameter 8 (3 to 8) are dropped. A single one-byte parameter 9
+ * offers class 5 in bit 0. */
 int mnp_lr_parse(const uint8_t *f, int len, mnp_lr_t *lr);
 /* USR's 0xC0 (`LR and 0xC0`): flags bit 0 HST, bit 3 the 300 bit/s back
  * channel; rates bit n for 2400n bit/s, n = 2..7. We never agree 16800

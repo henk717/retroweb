@@ -9,6 +9,7 @@ int16_t v34dx_trace_tx(int16_t y);
 #include "sup34.h"
 #include "clock.h"
 #include "probe.h"
+#include "compiler.h"
 #include "pcmenc.h"
 #include "../v90/v90_pcm.h"
 
@@ -66,6 +67,26 @@ static void retrain(v34dx_t *p, int ours) { note_stop(p); stop(p); p->retrain_ou
 static int far_poly(const v34dx_t *p) { return p->cfg.answer ? V34_GPC : V34_GPA; }
 static int own_poly(const v34dx_t *p) { return p->cfg.answer ? V34_GPA : V34_GPC; }
 
+/* #133: at 3429 baud the far modem's MP asks us to precode (type 1, a
+ * coefficient set). A Trust Communicator 28K8 that asks it at 31200 or
+ * 33600 decodes nothing of ours, though 28800 with precoding and 31200
+ * without it both work. With such a caller our MP offers at most 28800 for
+ * the rest of the call, renegotiations included: a later MP of type 0 does
+ * not lift it, since the Trust then renegotiates by itself every few
+ * seconds, 31200 and 28800 in turn. At 3200 a precoding Conexant takes our
+ * 31200 (fixture v34a), so other symbol rates are left alone. */
+#define PRECODE_MAX_AC 12
+static int far_mp_precodes(const v34dx_t *p);
+static int far_precodes(const v34dx_t *p) { return p->far_precoded || far_mp_precodes(p); }
+static int far_mp_precodes(const v34dx_t *p)
+{
+    int k, i;
+    if (!p->cfg.answer || p->cfg.sym_rate != 3429 || !p->far_mp.type) return 0;
+    for (k = 0; k < 3; k++) for (i = 0; i < 2; i++)
+        if (p->far_mp.h[k][i]) return 1;
+    return 0;
+}
+
 static void neg_reset(v34dx_t *p)
 {
     p->got_far_mp = p->got_far_mpa = p->got_e = p->far_clear = 0;
@@ -76,6 +97,8 @@ static void neg_reset(v34dx_t *p)
 int v34dx_init(v34dx_t *p, const v34dx_cfg *cfg)
 {
     int k, i, samples, best = 0, grace = V34DX_UP_GRACE_MS / 1000;
+    int16_t best_db10 = 0;
+    uint8_t noisy_fl = 0, far_precoded = 0;
     /* a retrain of a call that has been in data mode (this engine, ended
      * DX_RETRAIN, is the call's last): the best of its receive rate and
      * the rate a drop of ours came from. A Phase 4 below it is booked as a
@@ -91,11 +114,16 @@ int v34dx_init(v34dx_t *p, const v34dx_cfg *cfg)
          * (0.8.0 re-review of 0cee445) */
         if (p->up_grace > grace) grace = p->up_grace;
         if (p->in_reneg && (p->up_flags & DX_UP_LAST)) grace = grace >= 30 ? 60 : 2 * grace;
+        /* (0.9.0, #30) and the training watch's memory: the call's best
+         * measure, its best rate, the watch's retrains (suptrn.h) */
+        best_db10 = p->best_db10; noisy_fl = sup_noisy_carry(p->noisy_fl, best);
+        far_precoded = p->far_precoded;         /* #133: "for the rest of the call" */
     }
     memset(p, 0, sizeof *p);
     p->cfg = *cfg;
     if (cfg->srch) sup34_search_init(p);
     p->up_grace = (uint8_t)grace;
+    p->best_db10 = best_db10; p->noisy_fl = noisy_fl; p->far_precoded = far_precoded;
     if (best > 0) p->up_flags = (uint8_t)(((best > 15 ? 15 : best) << 4) | DX_UP_DROPPED);  /* (up_watch: nothing while the rate is up there) */
     if (v34mod_init(&p->mod, cfg->sym_rate, cfg->tx_car_num, cfg->tx_car_den, cfg->tx_preemph,
                     cfg->level, cfg->tx_pwr_red) != 0 || cfg->rx_car_den <= 0) {
@@ -173,6 +201,7 @@ static void set_mp_limits(v34dx_t *p, int measure)
     if (nrx > top) nrx = top;
     if (nrx < low) nrx = low;
     if (ntx > top) ntx = top;
+    if (ntx > PRECODE_MAX_AC && far_precodes(p)) ntx = PRECODE_MAX_AC;    /* #133 */
     if (ntx < low) ntx = low;
     if (p->cfg.answer) { p->mp.max_ca = (uint8_t)nrx; p->mp.max_ac = (uint8_t)ntx; }
     else               { p->mp.max_ac = (uint8_t)nrx; p->mp.max_ca = (uint8_t)ntx; }
@@ -321,6 +350,7 @@ static void on_mp(v34dx_t *p, const v34_mp_t *m)
     p->cand = *m;
     p->far_mp = *m;
     if (m->type) memcpy(p->far_h, m->h, sizeof p->far_h);
+    if (far_mp_precodes(p)) p->far_precoded = 1;    /* #133: for the rest of the call */
     p->got_far_mp = 1;
     if (m->ack) p->got_far_mpa = 1;
     if (v34_mp_is_cleardown(m)) p->far_clear = 1;
@@ -411,7 +441,7 @@ static void reneg_begin(v34dx_t *p)
  * from the end of the mapping frame being sent */
 static void start_reneg_tx(v34dx_t *p)
 {
-    if (!p->in_reneg) p->stop_note = (int16_t)(p->stop_note & ~DX_NOTE_FAR);     /* ours */
+    if (!p->in_reneg) p->stop_note = (int16_t)(p->stop_note & ~(DX_NOTE_FAR | DX_NOTE_EARLY));    /* ours */
     reneg_begin(p);
     p->tx_ready = 0;
     p->phase4 = 1; p->tx_pts = 4; p->tx_g = 16384;
@@ -432,7 +462,7 @@ static void s_heard(v34dx_t *p)
 {
     if (!v34up_s_flush(&p->up, &p->sdet)) return;
     if (p->cfg.srch) sup34_search_far_s(p);      /* (in data mode: the search begins) */
-    if (!p->in_reneg) p->stop_note = (int16_t)(p->stop_note | DX_NOTE_FAR);
+    if (!p->in_reneg) p->stop_note = (int16_t)((p->stop_note & ~DX_NOTE_EARLY) | DX_NOTE_FAR);
     reneg_begin(p);
     sres_resume(&p->sres);
     p->rxmode = RX_SRES;
@@ -513,6 +543,23 @@ static void ec_schedule(v34dx_t *p, int16_t rxs, int16_t x)
 
 /* ---- receiver ---- */
 
+/* (0.9.0, #68) a repair of the slip watch's, for the supervisor's records */
+static void slip_noted(v34dx_t *p, v34slip_t *sl)
+{
+    sl->fixed = 0;
+    supnote(&p->note, SUPR_V34_SLIP, SUPA_REPAIR, CEV_FRAMES, 0);
+}
+
+/* (0.9.0, #68) the mode the slip watch watches this sample in, 0 none: data
+ * mode with B1 passed and no renegotiation, not while the echo search has
+ * the receiver; the 4-point sequences */
+static int slip_mode(const v34dx_t *p)
+{
+    const v34srch_t *s = p->cfg.srch;
+    if (p->rxmode == RX_DATA) return p->up.rx_ready && !p->in_reneg && !(s && (s->coast || s->resume)) ? V34UP_SL_DATA : 0;
+    return p->rxmode == RX_SEQ && !p->rx16 ? V34UP_SL_SEQ : 0;
+}
+
 /* silent or sending J: 1 when the S-to-S-bar transition before PP has come */
 static int wait_s(v34dx_t *p, int16_t x)
 {
@@ -529,7 +576,7 @@ static int wait_s(v34dx_t *p, int16_t x)
     return 1;
 }
 
-static void rx_symbol(v34dx_t *p)
+static V90M_INLINE_ALWAYS void rx_symbol(v34dx_t *p, v34slip_t *sl)
 {
     qamrx_t *r = &p->up.rx;
 
@@ -545,7 +592,9 @@ static void rx_symbol(v34dx_t *p)
     case RX_SEQ: {
         /* decisions on 4 or 16 points; TRN, J, J', MP and E all look like this */
         int k, nb = p->rx16 ? 4 : 2;
-        unsigned bits = p->rx16 ? v34up_dec16(&p->up, 0) : v34up_dec4(&p->up, QRX_EQ | QRX_CARRIER | QRX_TIMING);
+        unsigned bits = p->rx16 ? v34up_dec16(&p->up, 0)
+                      : sl ? v34slip_dec4(sl, &p->up, QRX_EQ | QRX_CARRIER | QRX_TIMING)
+                      : v34up_dec4(&p->up, QRX_EQ | QRX_CARRIER | QRX_TIMING);
         for (k = 0; k < nb && p->rxmode == RX_SEQ; k++) seq_bit(p, (int)((bits >> k) & 1));
         break;
     }
@@ -563,13 +612,24 @@ static void rx_symbol(v34dx_t *p)
         break;
     case RX_DATA: {
         int was_ready = p->up.rx_ready;
+        /* The same E-to-B1 level step can recur when an asymmetric
+         * 33600 caller renegotiates. Correct the first mapping frame
+         * before the B1 verdict, also on the one retry in b1_rule. */
+        if (!was_ready && p->up.vrx.nsteps == 4 && p->up.vrx.xd_w == 8 &&
+            (!p->in_reneg || (p->cfg.answer && p->rx_rate == 33600 && p->tx_rate < p->rx_rate &&
+             ((p->stop_note & DX_NOTE_FAR) || (p->up_flags2 & DX_B1_RETRY)))))
+            v34up_b1_gain(&p->up);
         /* the error watch's symbols over the limit in a row, as they stood
          * before this one (an alarm clears them) */
         int32_t inrow = p->up.q_bad;
         /* the watches are off during a renegotiation; a receiver the echo
          * search put back coasts until its carrier's phase is found */
         int ev = p->cfg.srch && sup34_coast(p) ? v34up_data_coast(&p->up, !p->in_reneg, !p->in_reneg)
-                                               : v34up_data(&p->up, !p->in_reneg, !p->in_reneg);
+               : !sl ? v34up_data(&p->up, !p->in_reneg, !p->in_reneg)
+               : v34slip_data(sl, &p->up, 1, 1);
+        /* (0.9.0, #68) the slip watch's repair a note, which a rule of the
+         * supervisor's on the same symbol replaces */
+        if (sl && sl->fixed) slip_noted(p, sl);
 #ifdef P34D_TRACE
         if (!was_ready && p->up.rx_ready)
             printf("          V.34 B1 good: %d errors in %d bits, mse %d\n", (int)p->up.vrx.b1_errors, (int)p->up.vrx.b1_bits, (int)r->mse);
@@ -586,10 +646,14 @@ static void rx_symbol(v34dx_t *p)
 
 /* ---- the procedure ---- */
 
-int16_t v34dx_tick(v34dx_t *p, int16_t rxs)
+/* v34dx_tick and v34dx_tick_slip: one body, each a copy of its own, so
+ * that without the slip watch (sl NULL) its tests fold away and the path is
+ * as before it (0.9.0, #68: ARMv5's count of V.34 data mode) */
+static V90M_INLINE_ALWAYS int16_t tick(v34dx_t *p, int16_t rxs, v34slip_t *sl)
 {
     int16_t y, x, x1;
     int32_t lim;
+    int mode;
 
     p->now++; p->t++;
     if (p->state == DX_FAILED || p->state == DX_RETRAIN) return 0;
@@ -617,24 +681,38 @@ int16_t v34dx_tick(v34dx_t *p, int16_t rxs)
         x = x1 = ec_tick(&p->ec, ecdly_ref(&p->ecd, 0), rxs, p->ec_mu);
     }
     ecdly_next(&p->ecd);
+    if (linegone(&p->gone, rxs, p->rxmode == RX_DATA)) x = 0;
     p->pw_in += ((int32_t)rxs * rxs - p->pw_in) >> 8;
     p->pw_res += ((int32_t)x * x - p->pw_res) >> 8;
 
     /* receiver */
     if (p->rxmode == RX_WAIT_S) {
-        if (wait_s(p, x)) enter(p, DX_P3_RX);
+        if (wait_s(p, x)) {
+            /* the watch of DX_P3_WAIT_S over; Phase 4's starts afresh */
+            tonedet_init(&p->tone, p->cfg.answer ? TONEDET_1200 : TONEDET_2400);
+            enter(p, DX_P3_RX);
+        }
     } else if (p->rxmode != RX_OFF) {
-        if (v34up_tick(&p->up, x, p->rxmode == RX_DATA)) rx_symbol(p);
+        /* (0.9.0, #68) the slip watch (v34dx_tick_slip). One call of
+         * rx_symbol, so that it stays inline */
+        int sym;
+        mode = sl ? slip_mode(p) : 0;
+        if (mode) {
+            if (p->slip_ok != mode) { v34slip_init(sl, mode); p->slip_ok = (uint8_t)mode; }
+            sym = v34slip_tick(sl, &p->up, x);
+            if (!sym && sl->fixed) slip_noted(p, sl);
+        } else {
+            p->slip_ok = 0; sl = NULL;
+            sym = v34up_tick(&p->up, x, p->rxmode == RX_DATA);
+        }
+        if (sym) rx_symbol(p, sl);
         if (p->state == DX_FAILED || p->state == DX_RETRAIN) return y;
         if (p->rxmode == RX_DATA) {
             (void)sdet_tick(&p->sdet, x);
             if (p->sdet.present >= SDET_PRESENT) s_heard(p);
         }
     }
-    if (p->cfg.srch) {
-        sup34_search_sample(p, rxs, x1, x);
-        if (p->state == DX_FAILED || p->state == DX_RETRAIN) return y;
-    }
+    if (p->cfg.srch && sup34_search_sample(p, rxs, x1, x)) return y;
     /* the far modem's retrain tone; not during our cleardown, which goes on
      * to its own end (DX_ERR_HANGUP) */
     if (p->state >= DX_P4_TRN && !p->clearing && tonedet_tick(&p->tone, x)) { retrain(p, 0); return y; }
@@ -645,7 +723,11 @@ int16_t v34dx_tick(v34dx_t *p, int16_t rxs)
         if ((int64_t)p->t >= p->cfg.lead) { tx_go(p, DXS_S); enter(p, DX_P3_TX); }
         break;
     case DX_P3_WAIT_S:
-        if ((int64_t)p->t > MS(T_FIRST_S_MS) + MS(p->cfg.md_len * 35)) fail(p, DX_ERR_NO_S);
+        /* 11.3.2.1: "the call modem may initiate a retrain during Phase 3",
+         * and answers the answer modem's Tone A there; its guard tone asked
+         * for, as V.90's Phase 3 does (p34d.c) */
+        if (tonedet_tick_guarded(&p->tone, x)) retrain(p, 0);
+        else if ((int64_t)p->t > MS(T_FIRST_S_MS) + MS(p->cfg.md_len * 35)) retrain(p, 1);
         break;
     case DX_P3_TX:
         if (p->txsig == DXS_TRN) ec_schedule(p, rxs, x);
@@ -711,7 +793,8 @@ int16_t v34dx_tick(v34dx_t *p, int16_t rxs)
         }
         if (p->state == DX_P4_TRN) {
             if (p->txsig == DXS_TRN4 && p->txn >= p->trn4_syms && !p->tx_next) {
-                if (p->in_reneg) sup34_reneg_limits(p); else set_mp_limits(p, 1);
+                if (p->in_reneg) sup34_reneg_limits(p);
+                else { set_mp_limits(p, 1); if (p->cfg.noisy_rt) sup34_trained(p); }
                 p->tx_next = 1;
                 enter(p, DX_P4_MP);
             }
@@ -722,9 +805,18 @@ int16_t v34dx_tick(v34dx_t *p, int16_t rxs)
             p->in_reneg = 0;
             p->up_flags = (uint8_t)(p->up_flags & ~DX_RN_FRAMES);
             /* (after a resync: when, for the error watch's next alarm) */
-            p->up_flags2 = (uint8_t)((p->up_flags2 & DX_RESYNC) ? (DX_RS_ENTRY | (p->up_flags2 & 0x3Cu)) : 0u);
+            p->up_flags2 = resync_back(p->up_flags2);
             if (p->cfg.srch) sup34_search_data(p);
             enter(p, DX_DATA);
+            /* #133: the caller's MP came after our MPs, so ours could not
+             * carry the ceiling: a renegotiation of ours at once moves a
+             * precoding caller to 28800 (it cannot repeat: we are then at
+             * or under the ceiling) */
+            if (p->tx_rate > PRECODE_MAX_AC * 2400 && far_precodes(p) && !p->clearing && !p->far_clear) {
+                set_mp_limits(p, 0);
+                start_reneg_tx(p);
+                p->stop_note = (int16_t)(p->stop_note | DX_NOTE_EARLY);
+            }
         }
         break;
     case DX_RN_S:
@@ -737,6 +829,9 @@ int16_t v34dx_tick(v34dx_t *p, int16_t rxs)
     }
     return y;
 }
+
+int16_t v34dx_tick(v34dx_t *p, int16_t rxs) { return tick(p, rxs, NULL); }
+int16_t v34dx_tick_slip(v34dx_t *p, int16_t rxs, v34slip_t *sl) { return tick(p, rxs, sl); }
 
 int v34dx_renegotiate(v34dx_t *p, int max_rx_rate)
 {

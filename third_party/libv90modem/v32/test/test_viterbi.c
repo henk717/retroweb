@@ -40,9 +40,73 @@ static int run(int rate, double sigma, int rot, int nsym, int *hard_err, int ski
     return errs;
 }
 
+/* the slicer's tables (v32_slice_tabs.c) against the search of every
+ * point, at 14400, 16800 and 19200: each subset's nearest point and its
+ * distance, with the decoder's metric, on a lattice of inputs over the
+ * whole held square (every 7th value of zr >> 2, so each cell's edges and
+ * inside; tools/gen_slice.c checked every input when it made them) */
+static int slice_full(int rate, int32_t zr, int32_t zi, int k, int32_t *dist)
+{
+    const int8_t (*c)[2] = v32_constel(rate);
+    const int16_t (*cq)[2] = v32_constel_q(rate);
+    int per = 1 << rate, j, best = 0;
+    int32_t bd = 0x7fffffff;
+    for (j = 0; j < per; j++) {
+        int i = k * per + j;
+        int32_t dx = c ? zr - c[i][0] * V32_UNIT : zr - cq[i][0] * (V32_UNIT / V32_PQ);
+        int32_t dy = c ? zi - c[i][1] * V32_UNIT : zi - cq[i][1] * (V32_UNIT / V32_PQ);
+        int32_t d = (dx >> 2) * (dx >> 2) + (dy >> 2) * (dy >> 2);
+        if (d < bd) { bd = d; best = i; }
+    }
+    *dist = bd;
+    return best;
+}
+static int slice_table(int rate, int32_t zr, int32_t zi, int k, int32_t *dist)
+{
+    const int8_t (*c)[2] = v32_constel(rate);
+    const int16_t (*cq)[2] = v32_constel_q(rate);
+    const uint16_t *off = rate == 4 ? v32_slice_off14400 : rate == 5 ? v32_slice_off16800 : v32_slice_off19200;
+    const uint8_t *idx = rate == 4 ? v32_slice_idx14400 : rate == 5 ? v32_slice_idx16800 : v32_slice_idx19200;
+    int per = 1 << rate, cx = ((zr >> 2) + 2048) / 256, cy = ((zi >> 2) + 2048) / 256, j, best = 0;
+    int32_t bd = 0x7fffffff;
+    if (cx > V32_SLICE_N - 1) cx = V32_SLICE_N - 1;
+    if (cy > V32_SLICE_N - 1) cy = V32_SLICE_N - 1;
+    off += (cx * V32_SLICE_N + cy) * 8;
+    for (j = off[k]; j < off[k + 1]; j++) {
+        int i = k * per + idx[j];
+        int32_t dx = c ? zr - c[i][0] * V32_UNIT : zr - cq[i][0] * (V32_UNIT / V32_PQ);
+        int32_t dy = c ? zi - c[i][1] * V32_UNIT : zi - cq[i][1] * (V32_UNIT / V32_PQ);
+        int32_t d = (dx >> 2) * (dx >> 2) + (dy >> 2) * (dy >> 2);
+        if (d < bd) { bd = d; best = i; }
+    }
+    *dist = bd;
+    return best;
+}
+static void test_slice_tables(void)
+{
+    int rate;
+    for (rate = 4; rate < V32_NRATES; rate++) {
+        long n = 0, bad = 0;
+        int32_t zr, zi, lim = 16 * V32_UNIT;
+        for (zr = -lim; zr <= lim; zr += 28)
+            for (zi = -lim; zi <= lim; zi += 28) {
+                int k;
+                for (k = 0; k < 8; k++) {
+                    int32_t df, dt;
+                    int lf = slice_full(rate, zr, zi, k, &df), lt = slice_table(rate, zr, zi, k, &dt);
+                    n++;
+                    if (lf != lt || df != dt) bad++;
+                }
+            }
+        printf("  %5d bit/s, the slicer's tables: %ld differences in %ld\n", V32_BITRATE(rate), bad, n);
+        CHECK_EQ_I((int)bad, 0);
+    }
+}
+
 int main(void)
 {
     int rate, rot;
+    test_slice_tables();
     /* no noise: exact, every rate, every rotation of the constellation (the
      * first symbol's quadrant bits have no reference) */
     for (rate = 1; rate < V32_NRATES; rate++)

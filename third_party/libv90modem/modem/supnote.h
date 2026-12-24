@@ -66,6 +66,36 @@ enum {
     SUPR_ECHO_RENEG,        /* moved, the data not good again: the same rates */
     /* (0.9.0, #58) V.32bis's and V.32terbo's slip watch (v32_set_slip_repair), when it runs */
     SUPR_V32_SLIP,          /* a sample dropped or repeated: the receiver moved back in step (repair) */
+    /* (0.9.0, #30) the training watch (suptrn.h), V.34's and V.90's upstream, when it runs */
+    SUPR_NOISY_TRAINING,    /* a start-up trained in noise, the noise gone, the rate short of the best: retrain */
+    /* (0.9.0, #31) the V.92 digital modem's drops of its PCM upstream (0.8.0's watches, the
+     * supervisor's rules since #71: sup92d.c; at the lowest rate a retrain); its rate-up's raise is
+     * SUPR_UP_STEP, one its own design turned down SUPR_UP_REFUSED; its signal gone SUPR_LOST */
+    SUPR_V92_OFF,           /* the decisions off the points (no caller, or a collapse): a step down */
+    SUPR_V92_MILD,          /* fewer near their points than the rate was designed for: a step down */
+    SUPR_V92_FRAMES,        /* the decoder's frames flagged two seconds running: a step down */
+    /* (0.9.0, #61) V.90's and V.92's analogue receiver's slip watch (v90arx_slip_watch), when it runs */
+    SUPR_V90A_SLIP,         /* a sample dropped or repeated: the symbols numbered again (repair) */
+    /* (0.9.0, #51) HST's forward ceiling and level (V90M_OPT_HST_ADAPT; suphst.c suphst_fwd, suphst_lvl) */
+    SUPR_HST_CAP,           /* holding forward: the ceiling lifted to 14400 or put back at 9600 */
+    SUPR_HST_QUIETER,       /* our level a step quieter (V90M_OPT_HST_ADAPT; suphst.c suphst_lvl) */
+    SUPR_HST_LOUDER,        /* ... a step louder */
+    /* (0.9.0, #52) V.FC's engine, either role */
+    SUPR_VFC_LOST,          /* the far carrier gone 1 s in data mode: the call ends (give up) */
+    /* (0.9.0, #68) the V.34 upstream's slip watch (v34up.h v34slip_*), V.90's answerer, when it runs */
+    SUPR_V90D_SLIP,         /* a sample dropped or repeated: a receiver a sample away took the place (repair) */
+    /* (0.9.0, #68) the PCM upstream's slip watch (v92_p34d.h v92slip_t), V.92's answerer, when it runs */
+    SUPR_V92D_SLIP,         /* a sample dropped or repeated: the decoder moved back in step (repair) */
+    /* (0.9.0, #68) the same watch as SUPR_V90D_SLIP's, V.34's own (v34dx_tick_slip), either role */
+    SUPR_V34_SLIP,          /* a sample dropped or repeated: a receiver a sample away took the place (repair) */
+    /* (0.9.0, #69) V.34's echo search (sup34.c) */
+    SUPR_ECHO_ARMED,        /* a start-up reached data mode with it on: it runs from here (none) */
+    /* (0.8.12, #88) V.92's answerer: its design carries no upstream rate Ja enables (api/v90modem.c
+     * norate_check, from answer_t.v92_norate) */
+    SUPR_V92_NO_RATE,       /* PCM upstream given up for the call: a retrain to V.90 (retrain) */
+    SUPR_VFC_TX_TRIAL, SUPR_VFC_TX_RESTORE,
+    /* (#150) V.92's answerer: the PCM upstream's bits watch (v92_p34d.h v92hd_t; sup92d.c) */
+    SUPR_V92_GARBLED,       /* the bits, HDLC until then, garbled 4 s running: retrain */
     SUPR_COUNT
 };
 

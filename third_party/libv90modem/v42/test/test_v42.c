@@ -597,6 +597,47 @@ static void test_fallback_answerer(void)
     CHECK_EQ_I(ta.first_zero, -1);
 }
 
+/* v90d issue 113: a deleted stop bit in a continuous Dreamcast burst
+ * used to lose the next start and shift the rest of the DNS label. */
+static void test_async_deleted_stop(void)
+{
+    static const uint8_t label[] = "openmenu\020dreamcastforever\003com";
+    uint8_t wire[96], got[sizeof wire] = {0};
+    int i, j, pos;
+    peer_t p;
+    setup();
+    v42ec_init(&B, &cb);
+    peer_init(&p, V42DET_PAT_ODP, 0, "", 0);
+    solo(&B, &p, 760);
+    CHECK_EQ_I(v42ec_state(&B), V42EC_ASYNC);
+    memset(wire, 0x7d, sizeof wire);
+    memcpy(wire + 42, label, sizeof label);
+    wire[77] = wire[78] = 0x7e;
+    wire[79] = 0xff;
+    /* Sweep every position with a following character, including the
+     * DNS terminator and the PPP flag pair. Repeat 20 bytes later if
+     * there is room for another character after the second deletion. */
+    for (pos = 0; pos < (int)sizeof wire - 1; pos++) {
+        for (i = 0; i < (int)sizeof wire; i++) {
+            v42ec_rx_bit(&B, 0);
+            for (j = 0; j < 8; j++) v42ec_rx_bit(&B, (wire[i] >> j) & 1);
+            if (i != pos && (i != pos + 20 || i == (int)sizeof wire - 1))
+                v42ec_rx_bit(&B, 1);
+        }
+        CHECK_EQ_I(v42ec_read(&B, got, sizeof got), (int)sizeof wire);
+        CHECK(memcmp(got, wire, sizeof wire) == 0);
+        CHECK_EQ_I(B.async_framing, 0);
+        for (i = 0; i < 16; i++) v42ec_rx_bit(&B, 1);
+    }
+    /* A long space is still a single break. Recover on mark. */
+    for (i = 0; i < 200; i++) v42ec_rx_bit(&B, 0);
+    v42ec_rx_bit(&B, 1);
+    for (i = 0; i < 10; i++) v42ec_rx_bit(&B, (0x2fc >> i) & 1);
+    CHECK_EQ_I(B.async_framing, 1);
+    CHECK_EQ_I(v42ec_read(&B, got, sizeof got), 1);
+    CHECK_EQ_I(got[0], 0x7e);
+}
+
 static void test_fallback_originator(void)
 {
     peer_t p; uint8_t buf[64]; v42ec_status_t s;
@@ -1009,6 +1050,150 @@ static void test_detection_mirror(void)
     check_flow(&ab); check_flow(&ba);
 }
 
+/* Answerer at rx_bps (0: not given), a caller that sends flags for flags_ms, then mark for mark_ms,
+ * then (odp) the ODP until it sees two ADPs; then LAPM: our originator
+ * without the detection phase (flags, XID, SABME). With ring, its nring
+ * octets over and over stand for the flags: a transmit buffer nobody
+ * refills, as a USR Courier V.92 caller's data starts; that starts nothing
+ * here, and mark goes out until the ODP or the first frame. Returns ms from
+ * the ODP's start to the second ADP, or -1 if none came; checks that LAPM
+ * comes up and carries data. */
+static int opening_then(const uint8_t *ring, int nring, int rx_bps, int flags_ms, int mark_ms, int odp)
+{
+    v42hdlc_tx_t fl; v42det_tx_t odpt; v42det_rx_t adp;
+    int t, i, n = 0, seen = -1, end = flags_ms + mark_ms + (odp ? 1000 : 0);
+    setup(); ca.detect = 0;
+    v42ec_init(&B, &cb);
+    if (rx_bps) CHECK_EQ_I(v42ec_set_rates(&B, 50666, rx_bps), 0);
+    v42hdlc_tx_init(&fl);
+    v42det_tx_init(&odpt, V42DET_PAT_ODP, 10);
+    v42det_rx_init(&adp, 1);
+    for (t = 0; t < end && seen < 0; t++) {
+        for (i = 0; i < BITS_PER_MS; i++) {
+            int b = v42ec_tx_bit(&B), c;
+            tap_bit(&tb, b);
+            if (v42det_rx_bit(&adp, b) == V42DET_ADP_V42) seen = t - flags_ms - mark_ms;
+            if (t >= flags_ms) c = t < flags_ms + mark_ms ? 1 : v42det_tx_bit(&odpt);
+            else if (!ring) c = v42hdlc_tx_bit(&fl);
+            else { c = (ring[n / 8 % nring] >> (n % 8)) & 1; n++; }
+            v42ec_rx_bit(&B, c);
+        }
+        v42ec_tick(&B, 1);
+        now_ms++;
+        if (t == flags_ms + mark_ms - 1) {
+            /* the flags started the protocol phase, 32 in a row on a fast
+             * line, else three: flags back, no ADP yet; the ring did not:
+             * mark alone so far */
+            CHECK_EQ_I(v42ec_state(&B), ring ? V42EC_DETECT : V42EC_ESTABLISH);
+            if (ring) CHECK_EQ_I(tb.first_zero, -1);
+            else CHECK_NEAR(tb.first_zero, (rx_bps >= 14400 ? 32 : 3) * 8, 8);
+            CHECK_EQ_I(B.det_tx.patterns, 0);
+            CHECK_EQ_I(seen, -1);
+        }
+    }
+    v42ec_init(&A, &ca);
+    CHECK(run_until_both(V42EC_CONNECTED, 3000) >= 0);
+    flow_fill(&ab, 3000, F_TEXT); flow_fill(&ba, 3000, F_TEXT);
+    CHECK(run_until_done(5000) >= 0);
+    check_flow(&ab); check_flow(&ba);
+    CHECK_EQ_I(A.l.lapm.violations, 0); CHECK_EQ_I(B.l.lapm.violations, 0);
+    return seen;
+}
+
+static int flags_then(int rx_bps, int flags_ms, int mark_ms, int odp)
+{
+    return opening_then(NULL, 0, rx_bps, flags_ms, mark_ms, odp);
+}
+
+/* How many flags in a row start the protocol phase before any ODP: 32 from
+ * 14400 bit/s up, where that is 18 ms at most; three on a slow line (at 300
+ * bit/s 32 are 0.85 s), on one whose rate is not given and on an HST call. */
+static void test_detection_flag_count(void)
+{
+    static const struct { int rx_bps, hst, flags; } c[] = {
+        { 0, 0, 3 }, { 300, 0, 3 }, { 450, 0, 3 }, { 2400, 0, 3 }, { 12000, 0, 3 },
+        { 14400, 0, 32 }, { 28800, 0, 32 }, { 34667, 0, 32 }, { 14400, 1, 3 } };
+    unsigned k; int n;
+    for (k = 0; k < sizeof c / sizeof c[0]; k++) {
+        v42hdlc_tx_t fl;
+        setup();
+        v42ec_init(&B, &cb);
+        if (c[k].rx_bps) CHECK_EQ_I(v42ec_set_rates(&B, 14400, c[k].rx_bps), 0);
+        B.hst_call = c[k].hst;
+        v42hdlc_tx_init(&fl);
+        for (n = 0; n < 1000 && v42ec_state(&B) == V42EC_DETECT; n++) v42ec_rx_bit(&B, v42hdlc_tx_bit(&fl));
+        CHECK_EQ_I(n, c[k].flags * 8);
+    }
+}
+
+/* A USR Courier V.92 caller's opening: six octets of a stuck transmit buffer
+ * (an abort, then flags, the last two flags or a piece of the ODP), mark,
+ * the ODP. It gets mark until the ODP, as a caller sending mark alone, then
+ * the ADP. The same for a buffer of 16 octets, and with LAPM's flags and
+ * frames in the ODP's place. At 34667 bit/s, a rate of V.92's PCM upstream. */
+static void test_detection_stuck_buffer(void)
+{
+    static const uint8_t rings[3][16] = {
+        { 0xFE, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E },
+        { 0xFE, 0x7E, 0x7E, 0x7E, 0xFF, 0x22 },
+        { 0xFE, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E,
+          0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E } };
+    int k, t;
+    for (k = 0; k < 3; k++) {
+        int n = k < 2 ? 6 : 16;
+        t = opening_then(rings[k], n, 34667, 175, 420, 1);
+        CHECK(t >= 0 && t <= 20);
+        CHECK(B.det_tx.patterns >= 10);
+        CHECK(tb.first_zero >= (175 + 420) * BITS_PER_MS);
+        CHECK_EQ_I(opening_then(rings[k], n, 34667, 175, 420, 0), -1);
+        CHECK_EQ_I(B.det_tx.patterns, 0);
+    }
+}
+
+/* A caller that skips the detection phase: a frame needs no 32 flags before
+ * it. Four flags and the SABME, answered with the UA; no ADP. */
+static void test_detection_flags_sabme(void)
+{
+    static const uint8_t sabme[2] = { 0x03, 0x7F };
+    v42hdlc_tx_t h;
+    int i;
+    setup();
+    v42ec_init(&B, &cb);
+    CHECK_EQ_I(v42ec_set_rates(&B, 50666, 34667), 0);
+    v42hdlc_tx_init(&h);
+    v42hdlc_tx_flags(&h, 4);
+    v42hdlc_tx_frame(&h, sabme, 2, 0);
+    for (i = 0; i < 400; i++) {
+        tap_bit(&tb, v42ec_tx_bit(&B));
+        v42ec_rx_bit(&B, v42hdlc_tx_bit(&h));
+    }
+    CHECK_EQ_I(v42ec_state(&B), V42EC_CONNECTED);
+    CHECK(tap_count(&tb, 0x03, 0x73) == 1);             /* the UA, F set */
+    CHECK(tb.first_zero < 32 * 8);
+    CHECK_EQ_I(B.det_tx.patterns, 0);
+}
+
+/* An ODP after the caller's flags still gets the ADP (V.42 7.2.1.3), once;
+ * flags with no ODP still need none */
+static void test_detection_flags_then_odp(void)
+{
+    static const int rate[2] = { 0, 34667 };
+    int k;
+    for (k = 0; k < 2; k++) {
+        int t = flags_then(rate[k], 175, 420, 1);
+        CHECK(t >= 0 && t <= 20);                       /* the ADP at once */
+        CHECK(B.det_tx.patterns >= 10);                 /* at least ten times */
+        CHECK_EQ_I(B.sub, 1);
+
+        /* flags, mark, then LAPM's frames with no ODP: no ADP, as before */
+        CHECK_EQ_I(flags_then(rate[k], 175, 420, 0), -1);
+        CHECK_EQ_I(B.det_tx.patterns, 0);
+        /* flags straight into LAPM */
+        CHECK_EQ_I(flags_then(rate[k], 175, 0, 0), -1);
+        CHECK_EQ_I(B.det_tx.patterns, 0);
+    }
+}
+
 /* v42ec_abort: in every state the endpoint stops at once and says nothing */
 static void test_abort_states(void)
 {
@@ -1392,6 +1577,20 @@ static void test_break(void)
     CHECK(run_until_done(10000) >= 0);
     check_flow(&ab);
 
+    /* a second one before the program has asked for the first: both come */
+    CHECK_EQ_I(v42ec_send_break(&A, V42_BRK_NONDESTRUCTIVE_EXPEDITED, 5), 0);
+    run(300);
+    CHECK_EQ_I(v42ec_send_break(&A, V42_BRK_NONDESTRUCTIVE_EXPEDITED, 6), 0);
+    run(300);
+    CHECK_EQ_I(v42ec_send_break(&A, V42_BRK_NONDESTRUCTIVE_EXPEDITED, 7), -1);  /* (6 is not acknowledged) */
+    CHECK_EQ_I(v42ec_get_break(&B, &opt, &len), 1); CHECK_EQ_I(len, 5);
+    run(3000);
+    CHECK_EQ_I(v42ec_send_break(&A, V42_BRK_NONDESTRUCTIVE_EXPEDITED, 7), 0);
+    CHECK_EQ_I(v42ec_get_break(&B, &opt, &len), 1); CHECK_EQ_I(len, 6);
+    run(3000);
+    CHECK_EQ_I(v42ec_get_break(&B, &opt, &len), 1); CHECK_EQ_I(len, 7);
+    CHECK(both(V42EC_CONNECTED));
+
     /* destructive: data in transit both ways is thrown away, the link and
      * the compressors carry on in step afterwards (V.42 bis 5.6) */
     flow_fill(&ab, 6000, F_TEXT); flow_fill(&ba, 6000, F_TEXT);
@@ -1453,6 +1652,126 @@ static void test_coarse_timing(void)
     check_flow(&ab); check_flow(&ba);
 }
 
+static void det_char(v42ec_t *e, int c, int gap)
+{
+    int k;
+    while (gap-- > 0) v42ec_rx_bit(e, 1);
+    v42ec_rx_bit(e, 0);
+    for (k = 0; k < 8; k++) v42ec_rx_bit(e, (c >> k) & 1);
+    v42ec_rx_bit(e, 1);
+}
+
+static void odp_at_timeout(int rate, int timeout, unsigned elapsed, int gap)
+{
+    v42ec_cfg_t cfg;
+    v42ec_cfg_default(&cfg, 0);
+    cfg.t400_ms = timeout;
+    v42ec_init(&B, &cfg);
+    if (rate) v42ec_set_rates(&B, rate, rate);
+    det_char(&B, 0x11, 0);
+    det_char(&B, 0x91, gap);
+    v42ec_tick(&B, elapsed);
+}
+
+static void test_partial_odp(void)
+{
+    uint8_t buf[8];
+    int i;
+    /* A pair only buys time. A second pair is still required. */
+    odp_at_timeout(14400, 750, 750, 8);
+    CHECK_EQ_I(B.state, V42EC_DETECT);
+    CHECK_EQ_I(B.protocol, V42EC_PROTO_NONE);
+    det_char(&B, 0x11, 22);
+    v42ec_tick(&B, 4);
+    det_char(&B, 0x91, 22);
+    CHECK_EQ_I(B.protocol, V42EC_PROTO_LAPM);
+    CHECK_EQ_I(B.t400, -1);
+    CHECK_EQ_I(B.rxr.len, 0);
+
+    /* A missing stop bit breaks the pattern, even without another byte. */
+    odp_at_timeout(14400, 0, 750, 8);
+    CHECK_EQ_I(B.state, V42EC_DETECT);
+    for (i = 0; i < 10; i++) v42ec_rx_bit(&B, 0);
+    CHECK_EQ_I(B.state, V42EC_ASYNC);
+    /* A single DC1 or equal parity does not earn a hold. */
+    setup();
+    v42ec_init(&B, &cb);
+    v42ec_set_rates(&B, 14400, 14400);
+    det_char(&B, 0x11, 0);
+    det_char(&B, 0x11, 8);
+    v42ec_tick(&B, 750);
+    CHECK_EQ_I(B.state, V42EC_ASYNC);
+    v42ec_init(&B, &cb);
+    v42ec_set_rates(&B, 14400, 14400);
+    det_char(&B, 0x11, 0);
+    v42ec_tick(&B, 750);
+    CHECK_EQ_I(B.state, V42EC_ASYNC);
+
+    /* No fourth character, no fresh hold. Include tick overshoot. */
+    odp_at_timeout(33600, 750, 753, 8);
+    CHECK_EQ_I(B.state, V42EC_DETECT);
+    v42ec_tick(&B, 2);
+    CHECK_EQ_I(B.state, V42EC_ASYNC);
+    CHECK_EQ_I(v42ec_read(&B, buf, sizeof buf), 2);
+    CHECK_EQ_I(buf[0], 0x11); CHECK_EQ_I(buf[1], 0x91);
+    odp_at_timeout(14400, 750, UINT_MAX, 8);
+    CHECK_EQ_I(B.state, V42EC_ASYNC);
+
+    /* With fallback disabled a timeout still disconnects. */
+    setup();
+    cb.fallback = 0;
+    v42ec_init(&B, &cb);
+    v42ec_set_rates(&B, 14400, 14400);
+    det_char(&B, 0x91, 0);
+    det_char(&B, 0x11, 8);
+    v42ec_tick(&B, 750);
+    CHECK_EQ_I(B.state, V42EC_DETECT);
+    v42ec_tick(&B, 5);
+    CHECK_EQ_I(B.state, V42EC_DISCONNECTED);
+    CHECK_EQ_I(B.reason, V42EC_R_NO_EC);
+
+    /* A mismatch ends the hold immediately, keeping the original bytes. */
+    odp_at_timeout(14400, 750, 750, 8);
+    det_char(&B, 'X', 8);
+    CHECK_EQ_I(B.state, V42EC_ASYNC);
+    CHECK_EQ_I(v42ec_read(&B, buf, sizeof buf), 3);
+    CHECK_EQ_I(buf[0], 0x11); CHECK_EQ_I(buf[1], 0x91); CHECK_EQ_I(buf[2], 'X');
+    odp_at_timeout(14400, 750, 750, 8);
+    for (i = 0; i < 23; i++) v42ec_rx_bit(&B, 1);
+    CHECK_EQ_I(B.state, V42EC_ASYNC);
+
+    /* Old pairs, slow/unknown rates and custom timers do not qualify. */
+    odp_at_timeout(14400, 750, 749, 8);
+    for (i = 0; i < 23; i++) v42ec_rx_bit(&B, 1);
+    v42ec_tick(&B, 1);
+    CHECK_EQ_I(B.state, V42EC_ASYNC);
+    odp_at_timeout(14400, 750, 750, 23); CHECK_EQ_I(B.state, V42EC_ASYNC);
+    odp_at_timeout(9600, 750, 750, 8); CHECK_EQ_I(B.state, V42EC_ASYNC);
+    odp_at_timeout(0, 750, 750, 8); CHECK_EQ_I(B.state, V42EC_ASYNC);
+    odp_at_timeout(14400, 1, 1, 8); CHECK_EQ_I(B.state, V42EC_ASYNC);
+    odp_at_timeout(14400, 900, 900, 8); CHECK_EQ_I(B.state, V42EC_ASYNC);
+}
+
+/* Originator: an ADP with no mark between E and C (test_detect,
+ * test_detect_adp_usr56k) ends the detection phase, and flags follow */
+static void test_adp_no_gap(void)
+{
+    static v42ec_t E;
+    v42ec_cfg_t c;
+    int i, flags = 0;
+    unsigned sr = 0;
+    v42ec_cfg_default(&c, 1);
+    v42ec_init(&E, &c);
+    v42ec_set_rates(&E, 14400, 14400);
+    for (i = 0; i < 20; i++) det_char(&E, (i & 1) ? 'C' : 'E', 0);
+    for (i = 0; i < 200; i++) {
+        sr = (sr << 1 | (unsigned)v42ec_tx_bit(&E)) & 0xff;
+        flags += sr == 0x7e;
+    }
+    CHECK_EQ_I(v42ec_state(&E), V42EC_ESTABLISH);
+    CHECK(flags >= 8);
+}
+
 /* v42ec_tick with any ms: past INT_MAX it expires the timers, not
  * extends them */
 static void test_tick_huge(void)
@@ -1482,6 +1801,7 @@ int main(void)
     test_flow_control(0);
     test_flow_control(1);
     test_fallback_answerer();
+    test_async_deleted_stop();
     test_fallback_originator();
     test_no_answer();
     test_line_cut();
@@ -1494,6 +1814,10 @@ int main(void)
     test_release_busy();
     test_detection_off();
     test_detection_mirror();
+    test_detection_flags_then_odp();
+    test_detection_flag_count();
+    test_detection_stuck_buffer();
+    test_detection_flags_sabme();
     test_abort_states();
     test_comp_negotiation();
     test_comp_error();
@@ -1503,6 +1827,8 @@ int main(void)
     test_octet_pump();
     test_coarse_timing();
     test_tick_huge();
+    test_partial_odp();
+    test_adp_no_gap();
 
     /* V.44: its own cases, then the data tests above once more with V.44
      * doing the compression */

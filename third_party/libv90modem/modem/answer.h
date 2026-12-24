@@ -104,6 +104,7 @@
 #include "k56d.h"
 #include "v8bis.h"
 #include "../v32/v32.h"
+#include "../vfc/vfc_ans.h"
 #include "../v92/v92_p34d.h"
 #include "../v42/hst_link.h"
 #include "hst.h"
@@ -138,6 +139,8 @@ typedef enum {
     ANS_V23,             /* V.23 (u.v23, modem/v23): by default the 1200 bit/s forward channel
                             (1300/2100 Hz) out, the 75 bit/s backward channel (390/450 Hz)
                             in; or the other way round, or half duplex */
+    ANS_VFC,             /* V.FC (Rockwell V.Fast Class) at 14400 (u.vfc, vfc/vfc_ans): the caller's
+                            800 Hz heard under our answer tone (ANS_V8_OPT_VFC), to data mode */
     ANS_NPHASES          /* the number of phases (not a phase): a new one goes above */
 } ans_phase;
 
@@ -199,6 +202,8 @@ typedef enum {
 #define ANS_K56_OPT_58_60       0x08u   /* rate codes 14 and 15 served (our own tables, 0.8.0
                                            calling plan C7): V90M_OPT_K56_58_60 */
 /* answer_cfg.v8_opts (0.9.0): */
+#define ANS_V8_OPT_LEGACY 0x2000u
+#define ANS_V8_OPT_V32_NR 0x4000u
 #define ANS_V8_OPT_NO_V8 0x01u  /* no V.8 at all: plain ANS, no CI/CM listened for, no JM,
                                    then the start-up of a caller without V.8
                                    (V90M_OPT_NO_V8). x2, K56flex (V.8bis) and V.92 Quick
@@ -215,12 +220,44 @@ typedef enum {
  * offered (V90M_MOD_V32TERBO, issue #42), with V8_MOD_V32: the V.32bis
  * engine is given 16800 and 19200 under the ceiling (ans_start_v32) */
 #define ANS_V8_OPT_V32TERBO 0x08u
-/* ... and (0.9.0, #26) V.34's echo search (V90M_OPT_ECHO_SEARCH; u.srch,
+/* ... and (0.9.0, #26) V.34's echo search (unless V90M_OPT_NO_ECHO_SEARCH; u.v34w.srch,
  * modem/sup34.c), when V.8 chose V.34 */
 #define ANS_V8_OPT_V34_ECHO_SEARCH 0x10u
 /* ... and (0.9.0, #58) V.32bis's and V.32terbo's slip watch (V90M_OPT_V32_SLIP_REPAIR;
  * ans_start_v32) */
 #define ANS_V8_OPT_V32_SLIP 0x20u
+/* ... and (0.9.0, #30) the training watch (V90M_OPT_RETRAIN_CLEAN; modem/suptrn.h):
+ * V.34's when V.8 chose it, and the V.90 / V.92 start-up's V.34 upstream (p34d) */
+#define ANS_V8_OPT_RETRAIN_CLEAN 0x40u
+/* ... and V.FC (issue #43; V90M_MOD_VFC, experimental): the caller's 800 Hz
+ * listened for under our answer tone (V.8's ANSam, the caller not yet
+ * answering it with CM), with V.FC's ID added to the tone that asks for
+ * it (vfc_ans_id); heard, ANS_VFC takes over (vfc/vfc_ans.h). Any other
+ * call goes as without the option, the ID under its tone aside */
+#define ANS_V8_OPT_VFC 0x80u
+/* ... and (0.9.0, #31) V.92's PCM upstream raised again after a drop of ours
+ * (V90M_OPT_V92_RATE_UP; v92d_cfg.rate_up, modem/sup92d.c). The first bit
+ * past the octet v8_opts was (V.FC's 0x80 its last): v8_opts takes 16 bits
+ * in the half of the int level was, answer_cfg keeping its size */
+#define ANS_V8_OPT_V92_RATE_UP 0x100u
+/* ... and (0.9.0, #51) HST, holding forward: our ceiling from the share of
+ * our LTs sent again (V90M_OPT_HST_ADAPT; suphst.c suphst_fwd), unless
+ * ANS_OPT_HST_FWD_FULL */
+#define ANS_OPT_HST_ADAPT 0x200u
+/* ... and (0.9.0, #68) the V.90 digital modem's upstream slip watch
+ * (V90M_OPT_UP_SLIP_REPAIR; u.slip, modem/v34up.h v34slip_*): data mode and
+ * Phases 3 and 4; V.92's PCM upstream, data mode (v92d_cfg.up_slip,
+ * v92_p34d.h v92slip_t); V.34's receiver, the same as V.90's (u.v34w.slip,
+ * v34dx_tick_slip) */
+#define ANS_V8_OPT_UP_SLIP 0x400u
+/* ... and (0.8.11) V.FC's start-up as a Courier's for every caller (our training
+ * 1's switch; 0.8.12, the waits for its training 1 and E), a
+ * WebTV's mark heard or not (V90M_OPT_NO_VFC_WEBTV_T1; vfc_ans_webtv) */
+#define ANS_V8_OPT_NO_VFC_WEBTV_T1 0x800u
+/* ... and (0.8.12, #88) V.92's PCM upstream design: no modulus above LC, even
+ * where the caller's Ja allows no rate on LC (V90M_OPT_V92_UP_LC; v92d_cfg.up_lc_cap,
+ * v92_dsn_cfg.lc_cap) */
+#define ANS_V8_OPT_V92_UP_LC 0x1000u
 /* with ANS_MODE_HST and ANS_MODE_HST_LINKED: HST started through the V.42
  * XID on a V.22bis call (V90M_OPT_HST_XID; ans_hst.c ans_start_hst_xid) */
 #define ANS_MODE_HST_XID 0x10000000u
@@ -239,6 +276,11 @@ typedef enum {
 #define ANS_V23_OPT_HALF 0x01u
 #define ANS_V23_OPT_REV  0x02u
 #define ANS_V23_OPT_600  0x04u
+/* (0.9.0) a caller without V.8: V.23 tried early (V90M_OPT_V23_EARLY,
+ * modem/ans_legacy.c "V.23 early"); answering only, never in orig_cfg */
+#define ANS_V23_OPT_EARLY 0x08u
+/* answer_t.ans_ms before our answer tone began */
+#define ANS_MS_NONE 0xFFFFu
 
 #define ANS_MOD_NONE   0
 #define ANS_MOD_V21    1
@@ -254,6 +296,7 @@ typedef enum {
 #define ANS_MOD_K56    11    /* K56flex: PCM downstream, V.34 upstream */
 #define ANS_MOD_HST    12    /* HST: a fast forward channel, a 450 / 300 bit/s back channel */
 #define ANS_MOD_V23    13    /* V.23: 1200 bit/s forward (tx), 75 bit/s backward (rx) */
+#define ANS_MOD_VFC    14    /* V.FC: 14400 bit/s both ways (ANS_VFC) */
 
 /* why a call ended (answer_t.end, answer_end): set where it fails */
 enum {
@@ -273,7 +316,11 @@ enum {
 };
 
 typedef struct {
-    int           level;     /* transmit RMS, 16-bit sample units */
+    int16_t       level;     /* transmit RMS, 16-bit sample units (at most V90M_TX_LEVEL_MAX,
+                                16384: an int until 0.9.0, #31, whose other half v8_opts
+                                took) */
+    uint16_t      v8_opts;   /* ANS_V8_OPT_*: V.8's way; ANS_OPT_HST_FWD_FULL ... (an octet
+                                until 0.9.0, #31, which needed a ninth bit) */
     unsigned      modes;     /* V8_MOD_V22 | V8_MOD_V21 ... what we offer */
     v22_getbit_fn getbit;
     v22_putbit_fn putbit;
@@ -291,8 +338,8 @@ typedef struct {
     uint8_t       max_tx_code; /* INFO0d bits 33:37, the most power the caller may ask our
                                 downstream to have: -0.5 dBm0 less 0.5 dB per step, 1..31;
                                 0 = the default, ANS_MAX_TX_CODE (-12 dBm0) (a byte since
-                                0.9.0: it was an int, and v8_opts takes the room) */
-    uint8_t       v8_opts;   /* ANS_V8_OPT_*: V.8's way; ANS_OPT_HST_FWD_FULL */
+                                0.9.0: it was an int, and v8_opts took the room) */
+    uint8_t       spare;     /* (the octet v8_opts was, before 0.9.0's #31; 0) */
     int16_t       qc_level_db10; /* Quick Connect's ANSpcm level asked for (qc_lm_at), 0.1 dBm0;
                                 0: -15 dBm0, or the nearest to tx_dbm0 when that is lower.
                                 (The last two octets of the int max_tx_code was: answer_t
@@ -334,17 +381,45 @@ typedef struct {
      * others; V.22 and V.21, which may follow it, keep their own storage).
      * u.qc: short Phase 1 of V.92's Quick Connect, during ANS_QC only
      * (after V.8, before Phase 2: none of the others is in use then).
-     * u.srch (0.9.0, #26): V.34's echo search (V90M_OPT_ECHO_SEARCH),
+     * u.v34w.srch (0.9.0, #26): V.34's echo search (unless V90M_OPT_NO_ECHO_SEARCH),
      * from ANS_V34's Phase 3 on when V.8 chose V.34 (ans_start_v34): x2
      * and K56flex leave V.34 at its Phase 2, never to come back, and the
      * others are not V.34. Not when V.90's Phase 2 chose V.34
-     * (v34.from_v90), whose retrains go back to V.90 and V.92. */
-    union { v32_t v32; v92d_t v92; x2d_t x2; v8bis_t v8b; k56d_t k56; hst_t hst; qcd_t qc; v23_t v23; v34srch_t srch; } u;
+     * (v34.from_v90), whose retrains go back to V.90 and V.92.
+     * u.v34w.slip (0.9.0, #68): V.34's slip watch (ANS_V8_OPT_UP_SLIP;
+     * v34dx_tick_slip), beside the search, which may run with it, in
+     * ANS_V34 from Phase 3 on (the watch begins there) while the
+     * modulation is none yet, V.34's or V.90's: when V.8 chose V.34, as
+     * the search; when V.90's Phase 2 did (from_v90), nothing else is then
+     * (V.90's own engine, p34, is not in u; u.slip is V.90's Phase 3 and
+     * data mode's). Not in the retrain of a call that connected as V.92
+     * (u.v92's figures are read until V.34 connects).
+     * u.vfc: V.FC's 800 Hz watch during ANS_V8 (with ANS_V8_OPT_VFC,
+     * initialised on V.8's first sample: u.v8b and u.qc are done with by
+     * then), and its engine from ANS_VFC on (no other engine follows).
+     * u.slip (0.9.0, #68): V.90's upstream slip watch (ANS_V8_OPT_UP_SLIP),
+     * in ANS_P3 and ANS_V90 (tick_v90) while the modulation is none yet or
+     * V.90's: no other engine is then (V.92's, if it ran, gave way to V.90
+     * at a retrain before it connected; x2 and K56flex never come to V.90;
+     * the echo search is V.34's from V.8; V.32bis, HST, V.23, V.FC and
+     * Quick Connect's Phase 1 are other calls or done with). Not in the
+     * retrain of a call that connected as V.92 or V.34 (from_v90): its
+     * figures between engines are still read from its engine (mod_scheme,
+     * u.v92's echo delay). */
+    union { v32_t v32; v92d_t v92; x2d_t x2; v8bis_t v8b; k56d_t k56; hst_t hst; qcd_t qc; v23_t v23; vfc_ans_t vfc;
+            tonedet_t backward;  /* V.23 backward mark in ANS_V22 / ANS_V21 */
+            struct { v34srch_t srch; v34slip_t slip; } v34w; v34slip_t slip; } u;
     v32_aadet_t aadet;       /* 1800 Hz from the caller while the answer tone runs */
     v21mod_t   fmod;
     int        bpos;         /* the place in bpf */
     v21demod_t fdem; arx_t uart;
-    int        fbit, fsk_mod, via_bell; int32_t cd_run; int64_t cd_thresh;
+    int        fbit, fsk_mod;
+    uint8_t    via_bell;     /* ANS_V22: begun on the Bell answer tone (Bell 212A). An octet
+                                (0.9.0), so that step and step_ms take the rest of its int */
+    uint8_t    step;         /* (0.9.0) ANS_MOD_* of the start-up last begun for a caller
+                                without V.8 (ans_step); ANS_MOD_NONE before one */
+    uint16_t   step_ms;      /* ... when: ms after our answer tone began (ans_ms), saturating */
+    int32_t    cd_run; int64_t cd_thresh;
     int16_t    bpf[128];     /* V.21 / Bell 103 receive band-pass history (bpos above) */
     tonedet_t  bell;                 /* the Bell 103 caller's mark while we wait in ANS_V22 */
     tonedet_t  v21mark;              /* the V.21 caller's mark (980 Hz) while we wait in ANS_V22 */
@@ -362,9 +437,11 @@ typedef struct {
     int        v92_both;     /* both INFO0 sequences indicated V.92 (9.3/V.92): the Phase 2 of
                                 every retrain is V.92's, and V.42 skips ODP / ADP (9.3.1/V.92) */
     int        pcm_up;       /* PCM upstream is on offer: bit 70 of the next INFO1d. Cleared
-                                for the rest of the call when a V.92 start-up failed or the
-                                line did not carry the lowest PCM upstream rate */
-    int16_t    v92_data;     /* this V.92 engine has reached data mode */
+                                for the rest of the call when a V.92 start-up failed (after
+                                V.92 data: the second time, v92_again) or the line did not
+                                carry the lowest PCM upstream rate */
+    int16_t    v92_data;     /* ANS_V92_*: this V.92 engine has reached data mode; the call's
+                                one more try with PCM upstream is spent */
     uint8_t    rd_gone;      /* ANS_RD_* (0.8.0): our renegotiation's Rd that no answer met (with
                                 v92_data and peer0a, the int that was v92_data: answer_t keeps
                                 its size) */
@@ -384,7 +461,15 @@ typedef struct {
                                 client's MS carried the K56flex block and we sent ACK(1)
                                 (x2 is then not offered in this call); the rest is read
                                 only for the report (v90m_get_k56) */
-    callev_t   ev;           /* who began the retrains and renegotiations (v90m_get_restarts);
+    uint8_t    v92_norate;   /* (0.8.12, #88) 1: a V.92 start-up or renegotiation ended because
+                                its design carries no PCM upstream rate the caller's Ja
+                                allows; the API makes the decision record (v92_no_rate) and
+                                clears it */
+    uint8_t    v23_try;      /* (0.9.0) ANS_V23 is ANS_V23_OPT_EARLY's trial: V.21 follows it */
+    uint16_t   ans_ms;       /* (0.9.0) the call's ms (ev.now / 8) where our answer tone began;
+                                ANS_MS_NONE before it. With v23_try, in the hole the octets
+                                above left before ev */
+    callev_t   ev;         /* who began the retrains and renegotiations (v90m_get_restarts);
                                 in the holes the order above took away (16 bytes) */
 } answer_t;
 
@@ -405,6 +490,12 @@ typedef struct {
  * where the Rd went unanswered); a second such Rd in the call ends it */
 #define ANS_RD_PENDING 0x01u    /* that retrain is under way, its Phase 2 not done */
 #define ANS_RD_SPENT   0x02u    /* this call has had it */
+
+/* answer_t.v92_data */
+#define ANS_V92_NOW    0x01     /* this V.92 engine has reached data mode */
+#define ANS_V92_HAD    0x02     /* this call has had V.92 data, with this engine or before */
+#define ANS_V92_SPENT  0x04     /* PCM upstream was kept on offer after a failure (modem/ans_v90.c
+                                   v92_again): not a second time, until a minute of V.92 data */
 
 /* answer_t.peer0a: the caller's INFO0a of the call's first V.90 Phase 2 */
 #define ANS_PEER0A_3429  0x01u  /* bits 14 and 19: 3429 supported and allowed */
@@ -429,6 +520,8 @@ typedef char x2d_size_check[sizeof(x2d_t) <= sizeof(v92d_t) ? 1 : -1];
 /* and K56flex's engine, which 0.8.0 grows (spec K1-K8): within the union,
  * answer_t does not grow */
 typedef char k56d_size_check[sizeof(k56d_t) <= sizeof(v92d_t) ? 1 : -1];
+/* and (0.9.0, #68) the upstream slip watch's (u.slip): answer_t does not grow */
+typedef char slip_size_check[sizeof(v34slip_t) <= sizeof(v92d_t) ? 1 : -1];
 
 void    answer_init(answer_t *a, const answer_cfg *cfg);
 /* x2 (0.8.0, V90M_OPT_X2_UP31200): on, our record lets the client send
@@ -519,6 +612,10 @@ int     answer_v21_mark(const answer_t *a);
 /* v90m_get_restarts: on the sample data stops for a rate renegotiation, who
  * began it and why (CEV_* of callev.h) */
 int     answer_reneg_cev(const answer_t *a);
+/* #133: as data moves, a renegotiation of ours that began with data mode,
+ * before any data moved (DX_NOTE_EARLY): its CEV_*, *ago samples since it
+ * began; else 0 */
+int     answer_early_reneg(const answer_t *a, uint32_t *ago);
 /* The modem's side of the HST mailbox (v42/hst_link.h), for the MNP
  * endpoint linked to it: *state HST_LINK_UNDECIDED until the modem is
  * either on an HST call (HST_LINK_ON in ANS_HST, the mailbox returned) or

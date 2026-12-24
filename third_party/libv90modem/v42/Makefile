@@ -15,9 +15,9 @@ INC     := -I. -I$(ROOT)/test
 ARM_CC  ?= $(wildcard $(ROOT)/toolchain/*/bin/arm-linux-gcc)
 QEMU    ?= qemu-arm-static
 
-SRC     := v42_hdlc.c v42_detect.c v42_comp.c v44_comp.c v42_lapm.c v42.c v42_mnp.c mnp_frame.c mnp.c
-HDR     := v42_hdlc.h v42_detect.h v42_comp.h v44_comp.h comp_out.h v42_lapm.h v42.h v42_priv.h v42_util.h mnp_frame.h mnp.h hst_link.h
-TESTS   := test_hdlc test_detect test_comp test_v44 test_lapm test_lapm_hst test_v42 test_v42_golden test_comp_out test_fcs test_mnp_frame test_mnppeer test_mnp test_mnp_xid test_ec_mnp test_ec_link test_ec_xid test_ec_hst test_ec_paths
+SRC     := v42_hdlc.c v42_detect.c v42_comp.c v44_comp.c v42_lapm.c v42.c v42_mnp.c mnp_frame.c mnp.c mnp5.c
+HDR     := v42_hdlc.h v42_detect.h v42_comp.h v44_comp.h comp_out.h v42_lapm.h v42.h v42_priv.h v42_util.h mnp_frame.h mnp.h mnp5.h hst_link.h
+TESTS   := test_hdlc test_detect test_comp test_v44 test_lapm test_lapm_hst test_v42 test_v42_golden test_comp_out test_fcs test_mnp_frame test_mnp5 test_mnppeer test_mnp test_mnp_xid test_ec_mnp test_ec_link test_ec_xid test_ec_hst test_ec_paths test_ec_silence test_ec_stop test_ec_end
 
 .PHONY: all test test-arm test-interop clean build-tests build-tests-arm print-tests print-tests-arm
 all: test

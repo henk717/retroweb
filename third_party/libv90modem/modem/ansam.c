@@ -20,7 +20,6 @@ void ansam_init(ansam_t *a, int fs, int16_t amp, int reversals)
 /* the 15 Hz modulation's step 0: its phase stays at 0, sin 0 = 0, and the
  * envelope is 1.0 exactly (ANS has no modulation, V.25) */
 void ansam_plain(ansam_t *a) { a->dam = 0; a->aph = 0; }
-int ansam_is_plain(const ansam_t *a) { return a->dam == 0; }
 
 int ansam_run(ansam_t *a, int16_t *out, int nsamp)
 {

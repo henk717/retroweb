@@ -2,11 +2,11 @@
  *
  * Every framed sequence has the layout of V.90's: 17 ones of frame sync,
  * then 16-bit words each preceded by a start bit 0, the last word being the
- * CRC, then fill. The writer and reader below walk that layout the way
- * ../v90/v90_seq.c does (its helpers are private to that file); the CRC
- * register itself is v90_crc_step(). */
+ * CRC, then fill: written and read by the helpers of ../v90/v90_frame.h
+ * (its error codes are ours, v92_seq.h). */
 #include <string.h>
 #include "v92_seq.h"
+#include "v90_frame.h"
 
 int v92_find_sync(const uint8_t *bits, int n, int from)
 {
@@ -30,100 +30,19 @@ int v92_e_match(const uint8_t *bits, int n, int len)
     return 1;
 }
 
-/* ---- bit writer --------------------------------------------------------- */
-
-typedef struct { uint8_t *b; int n; uint16_t crc; } wr_t;
-
-static void w_raw(wr_t *w, unsigned v, int nbits)
-{
-    int k;
-    for (k = 0; k < nbits; k++) w->b[w->n++] = (uint8_t)((v >> k) & 1);
-}
-
-static void w_info(wr_t *w, unsigned v, int nbits)
-{
-    int k;
-    for (k = 0; k < nbits; k++) {
-        int bit = (int)((v >> k) & 1);
-        w->b[w->n++] = (uint8_t)bit;
-        w->crc = v90_crc_step(w->crc, bit);
-    }
-}
-
-static void w_head(wr_t *w, uint8_t *bits)
-{
-    w->b = bits; w->n = 0; w->crc = 0xFFFF;
-    w_raw(w, 0x1FFFF, 17);
-}
-
-static void w_start(wr_t *w) { w_raw(w, 0, 1); }
-
-static void w_word(wr_t *w, unsigned v) { w_start(w); w_info(w, v, 16); }
-
 /* start bit, CRC, the mandatory fill bit, then zeros up to a multiple of
  * `unit` bits; returns the total length */
-static int w_tail(wr_t *w, int unit)
+static int w_tail(v90_wr_t *w, int unit)
 {
-    uint16_t c = w->crc;
-    w_start(w);
-    w_raw(w, c, 16);
-    w_raw(w, 0, 1);
-    while (w->n % unit) w_raw(w, 0, 1);
+    v90_w_crc(w);
+    v90_w_raw(w, 0, 1);
+    while (w->n % unit) v90_w_raw(w, 0, 1);
     return w->n;
-}
-
-/* ---- bit reader --------------------------------------------------------- */
-
-typedef struct { const uint8_t *b; int n, pos; uint16_t crc; int err; } rd_t;
-
-static unsigned r_info(rd_t *r, int nbits)
-{
-    unsigned v = 0;
-    int k;
-    if (r->err) return 0;
-    if (r->pos + nbits > r->n) { r->err = V92_ERR_SHORT; return 0; }
-    for (k = 0; k < nbits; k++) {
-        int bit = r->b[r->pos++] & 1;
-        v |= (unsigned)bit << k;
-        r->crc = v90_crc_step(r->crc, bit);
-    }
-    return v;
-}
-
-/* expect `nbits` bits all equal to `val` (start bits, frame sync) */
-static void r_fixed(rd_t *r, int val, int nbits)
-{
-    int k;
-    if (r->err) return;
-    if (r->pos + nbits > r->n) { r->err = V92_ERR_SHORT; return; }
-    for (k = 0; k < nbits; k++)
-        if ((r->b[r->pos++] & 1) != val) { r->err = V92_ERR_SYNC; return; }
-}
-
-static void r_head(rd_t *r, const uint8_t *bits, int n)
-{
-    r->b = bits; r->n = n; r->pos = 0; r->crc = 0xFFFF; r->err = 0;
-    r_fixed(r, 1, 17);
-}
-
-static void r_start(rd_t *r) { r_fixed(r, 0, 1); }
-
-static unsigned r_word(rd_t *r) { r_start(r); return r_info(r, 16); }
-
-/* start bit and CRC. Returns 0 or the error. */
-static int r_crc(rd_t *r)
-{
-    uint16_t want = r->crc;
-    unsigned got;
-    r_start(r);
-    got = r_info(r, 16);
-    if (!r->err && got != want) r->err = V92_ERR_CRC;
-    return r->err;
 }
 
 /* After a good CRC: take the zero fill that is there, up to the fill bit and
  * the next multiple of `unit`. Returns the length. */
-static int r_fill(rd_t *r, int unit)
+static int r_fill(v90_rd_t *r, int unit)
 {
     int end = r->pos + 1;
     if (unit > 1) end += (unit - end % unit) % unit;
@@ -157,7 +76,7 @@ static void pat_store(uint8_t *p, int at, unsigned v, int len)
 int v92_ja_build(const v92_ja_t *ja, uint8_t *bits)
 {
     const v90_dil_t *d = &ja->dil;
-    wr_t w;
+    v90_wr_t w;
     int i;
     if (ja->rates >> V92_UP_NUM_RATES) return V92_ERR_RANGE;
     if (d->lsp < 1 || d->lsp > 128 || d->ltp < 1 || d->ltp > 128) return V92_ERR_RANGE;
@@ -166,55 +85,55 @@ int v92_ja_build(const v92_ja_t *ja, uint8_t *bits)
     for (i = 0; i < d->n; i++)
         if (d->train[i] > 127) return V92_ERR_RANGE;
     /* 0 : 186 + beta + ceil(N/2) * 17 as in Table 12/V.90 */
-    w_head(&w, bits);
-    w_word(&w, d->n);                                    /* 18:25 N, 26:33 reserved */
-    w_word(&w, (unsigned)(d->lsp - 1) | ((unsigned)(d->ltp - 1) << 8));   /* 35:50 */
-    for (i = 0; i < d->lsp; i += 16) w_word(&w, pat_word(d->sp, i, d->lsp));
-    for (i = 0; i < d->ltp; i += 16) w_word(&w, pat_word(d->tp, i, d->ltp));
-    for (i = 0; i < 8; i += 2) w_word(&w, (unsigned)d->h[i] | ((unsigned)d->h[i + 1] << 8));
-    for (i = 0; i < 8; i += 2) w_word(&w, (unsigned)d->ref[i] | ((unsigned)d->ref[i + 1] << 8));
+    v90_w_head(&w, bits);
+    v90_w_word(&w, d->n);                                    /* 18:25 N, 26:33 reserved */
+    v90_w_word(&w, (unsigned)(d->lsp - 1) | ((unsigned)(d->ltp - 1) << 8));   /* 35:50 */
+    for (i = 0; i < d->lsp; i += 16) v90_w_word(&w, pat_word(d->sp, i, d->lsp));
+    for (i = 0; i < d->ltp; i += 16) v90_w_word(&w, pat_word(d->tp, i, d->ltp));
+    for (i = 0; i < 8; i += 2) v90_w_word(&w, (unsigned)d->h[i] | ((unsigned)d->h[i + 1] << 8));
+    for (i = 0; i < 8; i += 2) v90_w_word(&w, (unsigned)d->ref[i] | ((unsigned)d->ref[i + 1] << 8));
     for (i = 0; i < d->n; i += 2)
-        w_word(&w, (unsigned)d->train[i] | (i + 1 < d->n ? (unsigned)d->train[i + 1] << 8 : 0));
+        v90_w_word(&w, (unsigned)d->train[i] | (i + 1 < d->n ? (unsigned)d->train[i + 1] << 8 : 0));
     /* Table 20/V.92: the rate mask takes the place of V.90's CRC */
-    w_word(&w, ja->rates & 0xFFFF);                      /* 24000 .. 44000 */
-    w_word(&w, (ja->rates >> 16) & 7);                   /* 45333 .. 48000, reserved */
+    v90_w_word(&w, ja->rates & 0xFFFF);                      /* 24000 .. 44000 */
+    v90_w_word(&w, (ja->rates >> 16) & 7);                   /* 45333 .. 48000, reserved */
     return w_tail(&w, 12);
 }
 
 int v92_ja_parse(const uint8_t *bits, int n, v92_ja_t *ja)
 {
     v90_dil_t *d = &ja->dil;
-    rd_t r;
+    v90_rd_t r;
     unsigned v;
     int i, nseg, lsp, ltp;
 
     /* ja is filled in place and cleared again on any error */
     memset(ja, 0, sizeof *ja);
-    r_head(&r, bits, n);
-    nseg = (int)(r_word(&r) & 0xFF);
-    v = r_word(&r);
+    v90_r_head(&r, bits, n);
+    nseg = (int)(v90_r_word(&r) & 0xFF);
+    v = v90_r_word(&r);
     lsp = (int)(v & 0x7F) + 1;
     ltp = (int)((v >> 8) & 0x7F) + 1;
     if (r.err) return r.err;
     d->n = (uint8_t)nseg; d->lsp = (uint8_t)lsp; d->ltp = (uint8_t)ltp;
-    for (i = 0; i < lsp; i += 16) pat_store(d->sp, i, r_word(&r), lsp);
-    for (i = 0; i < ltp; i += 16) pat_store(d->tp, i, r_word(&r), ltp);
+    for (i = 0; i < lsp; i += 16) pat_store(d->sp, i, v90_r_word(&r), lsp);
+    for (i = 0; i < ltp; i += 16) pat_store(d->tp, i, v90_r_word(&r), ltp);
     for (i = 0; i < 8; i += 2) {
-        v = r_word(&r);
+        v = v90_r_word(&r);
         d->h[i] = (uint8_t)(v & 0x7F); d->h[i + 1] = (uint8_t)((v >> 8) & 0x7F);
     }
     for (i = 0; i < 8; i += 2) {
-        v = r_word(&r);
+        v = v90_r_word(&r);
         d->ref[i] = (uint8_t)(v & 0x7F); d->ref[i + 1] = (uint8_t)((v >> 8) & 0x7F);
     }
     for (i = 0; i < nseg; i += 2) {
-        v = r_word(&r);
+        v = v90_r_word(&r);
         d->train[i] = (uint8_t)(v & 0x7F);
         if (i + 1 < nseg) d->train[i + 1] = (uint8_t)((v >> 8) & 0x7F);
     }
-    ja->rates = r_word(&r);
-    ja->rates |= (uint32_t)(r_word(&r) & 7) << 16;
-    if (r_crc(&r)) {
+    ja->rates = v90_r_word(&r);
+    ja->rates |= (uint32_t)(v90_r_word(&r) & 7) << 16;
+    if (v90_r_crc(&r)) {
         memset(ja, 0, sizeof *ja);
         return r.err;
     }
@@ -232,26 +151,26 @@ int v92_j_kind(const uint8_t *bits, int n)
 /* the common frame of Tables 21 and 22: word 18:33, then 35:50 as `lo` */
 static int j_build(unsigned w1, unsigned w2, uint8_t *bits)
 {
-    wr_t w;
-    w_head(&w, bits);
-    w_word(&w, w1);                                      /* 17, 18:33 */
-    w_word(&w, w2);                                      /* 34, 35:50 */
-    w_start(&w);                                         /* 51 */
-    w_raw(&w, w.crc, 16);                                /* 52:67 */
-    w_raw(&w, 0, 4);                                     /* 68:71 */
+    v90_wr_t w;
+    v90_w_head(&w, bits);
+    v90_w_word(&w, w1);                                      /* 17, 18:33 */
+    v90_w_word(&w, w2);                                      /* 34, 35:50 */
+    v90_w_start(&w);                                         /* 51 */
+    v90_w_raw(&w, w.crc, 16);                                /* 52:67 */
+    v90_w_raw(&w, 0, 4);                                     /* 68:71 */
     return w.n;
 }
 
 static int j_parse(const uint8_t *bits, int n, unsigned kind, unsigned *w1, unsigned *w2)
 {
-    rd_t r;
-    r_head(&r, bits, n);
-    *w1 = r_word(&r);
-    *w2 = r_word(&r);
+    v90_rd_t r;
+    v90_r_head(&r, bits, n);
+    *w1 = v90_r_word(&r);
+    *w2 = v90_r_word(&r);
     if (r.err) return r.err;
     if (((*w2 >> 12) & 1) != kind) return V92_ERR_KIND;  /* bit 47 */
-    if (r_crc(&r)) return r.err;
-    r_fixed(&r, 0, 4);
+    if (v90_r_crc(&r)) return r.err;
+    v90_r_fixed(&r, 0, 4);
     return r.err ? r.err : r.pos;
 }
 
@@ -316,17 +235,17 @@ int v92_cpu_nconst(const v92_cpu_t *cp)
     return m + 1;
 }
 
-static void w_const(wr_t *w, const uint8_t *mask)
+static void w_const(v90_wr_t *w, const uint8_t *mask)
 {
     int k;
-    for (k = 0; k < 8; k++) w_word(w, (unsigned)mask[2 * k] | ((unsigned)mask[2 * k + 1] << 8));
+    for (k = 0; k < 8; k++) v90_w_word(w, (unsigned)mask[2 * k] | ((unsigned)mask[2 * k + 1] << 8));
 }
 
-static void r_const(rd_t *r, uint8_t *mask)
+static void r_const(v90_rd_t *r, uint8_t *mask)
 {
     int k;
     for (k = 0; k < 8; k++) {
-        unsigned v = r_word(r);
+        unsigned v = v90_r_word(r);
         mask[2 * k] = (uint8_t)(v & 0xFF);
         mask[2 * k + 1] = (uint8_t)(v >> 8);
     }
@@ -334,30 +253,30 @@ static void r_const(rd_t *r, uint8_t *mask)
 
 int v92_cpu_build(const v92_cpu_t *cp, int unit, uint8_t *bits)
 {
-    wr_t w;
+    v90_wr_t w;
     int i, nc;
     if (unit < 1) return V92_ERR_RANGE;
     if (cp->type > V92_UP_CPU || cp->drn > 31 || cp->sr > 3 || cp->ld > 3) return V92_ERR_RANGE;
     for (i = 0; i < 6; i++) if (cp->idx[i] > 5) return V92_ERR_RANGE;
     nc = v92_cpu_nconst(cp);
-    w_head(&w, bits);
-    w_start(&w);                                         /* 17 */
-    w_info(&w, 0, 1);                                    /* 18 CP */
-    w_info(&w, cp->type, 2);                             /* 19:20 */
-    w_info(&w, cp->drn, 5);                              /* 21:25 */
-    w_info(&w, 0, 5);                                    /* 26:30 reserved */
-    w_info(&w, cp->sr, 2);                               /* 31:32 */
-    w_info(&w, cp->ack ? 1 : 0, 1);                      /* 33 */
-    w_start(&w);                                         /* 34 */
-    w_info(&w, cp->alaw ? 1 : 0, 1);                     /* 35 */
-    w_info(&w, 0, 13);                                   /* 36:48 reserved */
-    w_info(&w, cp->ld, 2);                               /* 49:50 */
-    w_word(&w, cp->rms_ratio);                           /* 51, 52:67 */
-    w_word(&w, (unsigned)(uint8_t)cp->a1 | ((unsigned)(uint8_t)cp->a2 << 8));   /* 68, 69:84 */
-    w_word(&w, (unsigned)(uint8_t)cp->b1 | ((unsigned)(uint8_t)cp->b2 << 8));   /* 85, 86:101 */
-    w_word(&w, (unsigned)cp->idx[0] | ((unsigned)cp->idx[1] << 4) |
+    v90_w_head(&w, bits);
+    v90_w_start(&w);                                         /* 17 */
+    v90_w_info(&w, 0, 1);                                    /* 18 CP */
+    v90_w_info(&w, cp->type, 2);                             /* 19:20 */
+    v90_w_info(&w, cp->drn, 5);                              /* 21:25 */
+    v90_w_info(&w, 0, 5);                                    /* 26:30 reserved */
+    v90_w_info(&w, cp->sr, 2);                               /* 31:32 */
+    v90_w_info(&w, cp->ack ? 1 : 0, 1);                      /* 33 */
+    v90_w_start(&w);                                         /* 34 */
+    v90_w_info(&w, cp->alaw ? 1 : 0, 1);                     /* 35 */
+    v90_w_info(&w, 0, 13);                                   /* 36:48 reserved */
+    v90_w_info(&w, cp->ld, 2);                               /* 49:50 */
+    v90_w_word(&w, cp->rms_ratio);                           /* 51, 52:67 */
+    v90_w_word(&w, (unsigned)(uint8_t)cp->a1 | ((unsigned)(uint8_t)cp->a2 << 8));   /* 68, 69:84 */
+    v90_w_word(&w, (unsigned)(uint8_t)cp->b1 | ((unsigned)(uint8_t)cp->b2 << 8));   /* 85, 86:101 */
+    v90_w_word(&w, (unsigned)cp->idx[0] | ((unsigned)cp->idx[1] << 4) |
                ((unsigned)cp->idx[2] << 8) | ((unsigned)cp->idx[3] << 12));     /* 102, 103:118 */
-    w_word(&w, (unsigned)cp->idx[4] | ((unsigned)cp->idx[5] << 4) |
+    v90_w_word(&w, (unsigned)cp->idx[4] | ((unsigned)cp->idx[5] << 4) |
                (cp->codec_differs ? 0x100u : 0));        /* 119, 120:135 */
     for (i = 0; i < nc; i++) w_const(&w, cp->mask[i]);
     if (cp->codec_differs)
@@ -367,34 +286,34 @@ int v92_cpu_build(const v92_cpu_t *cp, int unit, uint8_t *bits)
 
 int v92_cpu_parse(const uint8_t *bits, int n, int unit, v92_cpu_t *cp)
 {
-    rd_t r;
+    v90_rd_t r;
     unsigned v;
     int i, nc, err;
 
     /* cp is filled in place and cleared again on any error */
     memset(cp, 0, sizeof *cp);
-    r_head(&r, bits, n);
-    r_start(&r);
-    v = r_info(&r, 3);                                   /* 18, 19:20 */
+    v90_r_head(&r, bits, n);
+    v90_r_start(&r);
+    v = v90_r_info(&r, 3);                                   /* 18, 19:20 */
     if (r.err) return r.err;
     if ((v & 1) || (v >> 1) > V92_UP_CPU) return V92_ERR_KIND;
     cp->type = (uint8_t)(v >> 1);
-    cp->drn = (uint8_t)r_info(&r, 5);
-    (void)r_info(&r, 5);
-    cp->sr = (uint8_t)r_info(&r, 2);
-    cp->ack = (uint8_t)r_info(&r, 1);
-    r_start(&r);
-    cp->alaw = (uint8_t)r_info(&r, 1);
-    (void)r_info(&r, 13);
-    cp->ld = (uint8_t)r_info(&r, 2);
-    cp->rms_ratio = (uint16_t)r_word(&r);
-    v = r_word(&r);
+    cp->drn = (uint8_t)v90_r_info(&r, 5);
+    (void)v90_r_info(&r, 5);
+    cp->sr = (uint8_t)v90_r_info(&r, 2);
+    cp->ack = (uint8_t)v90_r_info(&r, 1);
+    v90_r_start(&r);
+    cp->alaw = (uint8_t)v90_r_info(&r, 1);
+    (void)v90_r_info(&r, 13);
+    cp->ld = (uint8_t)v90_r_info(&r, 2);
+    cp->rms_ratio = (uint16_t)v90_r_word(&r);
+    v = v90_r_word(&r);
     cp->a1 = (int8_t)(uint8_t)(v & 0xFF); cp->a2 = (int8_t)(uint8_t)(v >> 8);
-    v = r_word(&r);
+    v = v90_r_word(&r);
     cp->b1 = (int8_t)(uint8_t)(v & 0xFF); cp->b2 = (int8_t)(uint8_t)(v >> 8);
-    v = r_word(&r);
+    v = v90_r_word(&r);
     for (i = 0; i < 4; i++) cp->idx[i] = (uint8_t)((v >> (4 * i)) & 0xF);
-    v = r_word(&r);
+    v = v90_r_word(&r);
     cp->idx[4] = (uint8_t)(v & 0xF); cp->idx[5] = (uint8_t)((v >> 4) & 0xF);
     cp->codec_differs = (uint8_t)((v >> 8) & 1);
     err = r.err;
@@ -405,7 +324,7 @@ int v92_cpu_parse(const uint8_t *bits, int n, int unit, v92_cpu_t *cp)
         for (i = 0; i < nc; i++) r_const(&r, cp->mask[i]);
         if (cp->codec_differs)
             for (i = 0; i < nc; i++) r_const(&r, cp->codec_mask[i]);
-        err = r_crc(&r);
+        err = v90_r_crc(&r);
     }
     if (err) {
         memset(cp, 0, sizeof *cp);
@@ -436,10 +355,10 @@ void v92_cpu_to_v90(const v92_cpu_t *cp, v90_cp_t *out)
 /* 17 ones, start bit, word 18:33, start bit, CRC, fill */
 static int short_build(unsigned word, int unit, uint8_t *bits)
 {
-    wr_t w;
+    v90_wr_t w;
     if (unit < 1) return V92_ERR_RANGE;
-    w_head(&w, bits);
-    w_word(&w, word);
+    v90_w_head(&w, bits);
+    v90_w_word(&w, word);
     return w_tail(&w, unit);
 }
 
@@ -447,12 +366,12 @@ static int short_build(unsigned word, int unit, uint8_t *bits)
 static int short_parse(const uint8_t *bits, int n, int unit, unsigned mask,
                        unsigned kind, unsigned *word)
 {
-    rd_t r;
-    r_head(&r, bits, n);
-    *word = r_word(&r);
+    v90_rd_t r;
+    v90_r_head(&r, bits, n);
+    *word = v90_r_word(&r);
     if (r.err) return r.err;
     if ((*word & mask) != kind) return V92_ERR_KIND;
-    if (r_crc(&r)) return r.err;
+    if (v90_r_crc(&r)) return r.err;
     return r_fill(&r, unit);
 }
 
@@ -529,7 +448,7 @@ int v92_cpd_build(const v92_cpd_t *c, int unit, uint8_t *bits)
 {
     const v92_map_t *m = &c->map;
     const v92_filt_t *f = &c->filt;
-    wr_t w;
+    v90_wr_t w;
     int i, s, ncoef = 0;
 
     if (unit < 1) return V92_ERR_RANGE;
@@ -549,36 +468,36 @@ int v92_cpd_build(const v92_cpd_t *c, int unit, uint8_t *bits)
         }
     }
 
-    w_head(&w, bits);
-    w_start(&w);                                         /* 17 */
-    w_info(&w, 0, 1);                                    /* 18 CPd */
-    w_info(&w, c->has_mod ? 1 : 0, 1);                   /* 19 */
-    w_info(&w, c->has_filt ? 1 : 0, 1);                  /* 20 */
-    w_info(&w, c->has_const ? 1 : 0, 1);                 /* 21 */
-    w_info(&w, c->drn, 5);                               /* 22:26 */
-    w_info(&w, m->trellis, 2);                           /* 27:28 */
-    w_info(&w, c->e2u_extend ? 1 : 0, 1);                /* 29 */
-    w_info(&w, 0, 3);                                    /* 30:32 reserved */
-    w_info(&w, c->ack ? 1 : 0, 1);                       /* 33 */
-    w_word(&w, f->gain4);                                /* 34, 35:50 */
+    v90_w_head(&w, bits);
+    v90_w_start(&w);                                         /* 17 */
+    v90_w_info(&w, 0, 1);                                    /* 18 CPd */
+    v90_w_info(&w, c->has_mod ? 1 : 0, 1);                   /* 19 */
+    v90_w_info(&w, c->has_filt ? 1 : 0, 1);                  /* 20 */
+    v90_w_info(&w, c->has_const ? 1 : 0, 1);                 /* 21 */
+    v90_w_info(&w, c->drn, 5);                               /* 22:26 */
+    v90_w_info(&w, m->trellis, 2);                           /* 27:28 */
+    v90_w_info(&w, c->e2u_extend ? 1 : 0, 1);                /* 29 */
+    v90_w_info(&w, 0, 3);                                    /* 30:32 reserved */
+    v90_w_info(&w, c->ack ? 1 : 0, 1);                       /* 33 */
+    v90_w_word(&w, f->gain4);                                /* 34, 35:50 */
     if (c->has_mod)                                      /* 51:152 */
         for (i = 0; i < V92_DFRAME; i += 2)
-            w_word(&w, (unsigned)m->M[i] | ((unsigned)m->M[i + 1] << 8));
+            v90_w_word(&w, (unsigned)m->M[i] | ((unsigned)m->M[i + 1] << 8));
     if (c->has_filt) {
-        w_word(&w, f->lz1);                              /* 153, 154:162, reserved */
-        w_word(&w, f->lp1);                              /* 170 */
-        w_word(&w, f->lz2);                              /* 187 */
-        w_word(&w, f->lp2);                              /* 204 */
-        for (i = 0; i < ncoef; i++) w_word(&w, (uint16_t)f->coef[i]);
+        v90_w_word(&w, f->lz1);                              /* 153, 154:162, reserved */
+        v90_w_word(&w, f->lp1);                              /* 170 */
+        v90_w_word(&w, f->lz2);                              /* 187 */
+        v90_w_word(&w, f->lp2);                              /* 204 */
+        for (i = 0; i < ncoef; i++) v90_w_word(&w, (uint16_t)f->coef[i]);
     }
     if (c->has_const) {
-        w_word(&w, (unsigned)m->cidx[0] | ((unsigned)m->cidx[1] << 4) |
+        v90_w_word(&w, (unsigned)m->cidx[0] | ((unsigned)m->cidx[1] << 4) |
                    ((unsigned)m->cidx[2] << 8) | ((unsigned)m->cidx[3] << 12));
-        w_word(&w, (unsigned)m->cidx[4] | ((unsigned)m->cidx[5] << 4));
+        v90_w_word(&w, (unsigned)m->cidx[4] | ((unsigned)m->cidx[5] << 4));
         for (s = 0; s < V92_NCONST; s += 2)
-            w_word(&w, (unsigned)m->lc[s] | ((unsigned)m->lc[s + 1] << 8));
+            v90_w_word(&w, (unsigned)m->lc[s] | ((unsigned)m->lc[s + 1] << 8));
         for (s = 0; s < V92_NCONST; s++)
-            for (i = 0; i < m->lc[s]; i++) w_word(&w, m->pt[s][i]);
+            for (i = 0; i < m->lc[s]; i++) v90_w_word(&w, m->pt[s][i]);
     }
     return w_tail(&w, unit);
 }
@@ -587,36 +506,36 @@ int v92_cpd_parse(const uint8_t *bits, int n, int unit, v92_cpd_t *c)
 {
     v92_map_t *m = &c->map;
     v92_filt_t *f = &c->filt;
-    rd_t r;
+    v90_rd_t r;
     unsigned v;
     int i, s, err;
 
     /* c is filled in place (it is too large to copy through the stack) and
      * cleared again on any error */
     memset(c, 0, sizeof *c);
-    r_head(&r, bits, n);
-    r_start(&r);
-    v = r_info(&r, 1);
+    v90_r_head(&r, bits, n);
+    v90_r_start(&r);
+    v = v90_r_info(&r, 1);
     if (r.err) return r.err;
     if (v) return V92_ERR_KIND;
-    c->has_mod = (uint8_t)r_info(&r, 1);
-    c->has_filt = (uint8_t)r_info(&r, 1);
-    c->has_const = (uint8_t)r_info(&r, 1);
-    c->drn = (uint8_t)r_info(&r, 5);
-    m->trellis = (uint8_t)r_info(&r, 2);
-    c->e2u_extend = (uint8_t)r_info(&r, 1);
-    (void)r_info(&r, 3);
-    c->ack = (uint8_t)r_info(&r, 1);
-    f->gain4 = (uint16_t)r_word(&r);
+    c->has_mod = (uint8_t)v90_r_info(&r, 1);
+    c->has_filt = (uint8_t)v90_r_info(&r, 1);
+    c->has_const = (uint8_t)v90_r_info(&r, 1);
+    c->drn = (uint8_t)v90_r_info(&r, 5);
+    m->trellis = (uint8_t)v90_r_info(&r, 2);
+    c->e2u_extend = (uint8_t)v90_r_info(&r, 1);
+    (void)v90_r_info(&r, 3);
+    c->ack = (uint8_t)v90_r_info(&r, 1);
+    f->gain4 = (uint16_t)v90_r_word(&r);
     if (c->has_mod)
         for (i = 0; i < V92_DFRAME; i += 2) {
-            v = r_word(&r);
+            v = v90_r_word(&r);
             m->M[i] = (uint8_t)(v & 0xFF); m->M[i + 1] = (uint8_t)(v >> 8);
         }
     err = r.err;
     if (!err && c->has_filt) {
         unsigned l[4];
-        for (i = 0; i < 4; i++) l[i] = r_word(&r) & 0x1FF;
+        for (i = 0; i < 4; i++) l[i] = v90_r_word(&r) & 0x1FF;
         err = r.err;
         /* the lengths decide the layout, so they are checked before the CRC */
         if (!err && !filt_len_ok(l[0], l[1], l[2], l[3])) err = V92_ERR_RANGE;
@@ -624,26 +543,26 @@ int v92_cpd_parse(const uint8_t *bits, int n, int unit, v92_cpd_t *c)
             int ncoef = (int)(l[0] + l[1] + l[2] + l[3]);
             f->lz1 = (uint16_t)l[0]; f->lp1 = (uint16_t)l[1];
             f->lz2 = (uint16_t)l[2]; f->lp2 = (uint16_t)l[3];
-            for (i = 0; i < ncoef; i++) f->coef[i] = (int16_t)(uint16_t)r_word(&r);
+            for (i = 0; i < ncoef; i++) f->coef[i] = (int16_t)(uint16_t)v90_r_word(&r);
             err = r.err;
         }
     }
     if (!err && c->has_const) {
-        v = r_word(&r);
+        v = v90_r_word(&r);
         for (i = 0; i < 4; i++) m->cidx[i] = (uint8_t)((v >> (4 * i)) & 0xF);
-        v = r_word(&r);
+        v = v90_r_word(&r);
         m->cidx[4] = (uint8_t)(v & 0xF); m->cidx[5] = (uint8_t)((v >> 4) & 0xF);
         for (s = 0; s < V92_NCONST; s += 2) {
-            v = r_word(&r);
+            v = v90_r_word(&r);
             m->lc[s] = (uint8_t)(v & 0xFF); m->lc[s + 1] = (uint8_t)(v >> 8);
         }
         err = r.err;
         for (s = 0; s < V92_NCONST && !err; s++)
             if (m->lc[s] > V92_MAX_LC) err = V92_ERR_RANGE;
         for (s = 0; s < V92_NCONST && !err; s++)
-            for (i = 0; i < m->lc[s]; i++) m->pt[s][i] = (uint16_t)r_word(&r);
+            for (i = 0; i < m->lc[s]; i++) m->pt[s][i] = (uint16_t)v90_r_word(&r);
     }
-    if (!err) err = r_crc(&r);
+    if (!err) err = v90_r_crc(&r);
     if (err) {
         memset(c, 0, sizeof *c);
         return err;

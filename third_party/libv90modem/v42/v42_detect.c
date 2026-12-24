@@ -3,14 +3,14 @@
 #include "v42_detect.h"
 
 /* ------------------------------------------------ start-stop characters */
-enum { AS_IDLE = 0, AS_DATA, AS_STOP, AS_WAIT_MARK };
+enum { AS_IDLE = 0, AS_DATA, AS_STOP, AS_WAIT_MARK, AS_AFTER_ZERO };
 
 void v42async_rx_init(v42async_rx_t *r)
 {
     memset(r, 0, sizeof *r);
 }
 
-int v42async_rx_bit(v42async_rx_t *r, int bit)
+static int rx_bit(v42async_rx_t *r, int bit, int allow_deleted_stop)
 {
     bit &= 1;
     switch (r->state) {
@@ -18,6 +18,20 @@ int v42async_rx_bit(v42async_rx_t *r, int bit)
         if (bit) { if (r->ones < 30000) r->ones++; }
         else { r->state = AS_DATA; r->nbits = 0; r->ch = 0; }
         break;
+    case AS_AFTER_ZERO:
+        /* A NUL without a stop and a sustained break both begin with
+         * ten zeros. Hold the NUL until the following stop confirms
+         * the pair. Two consecutive deleted stops are not expected. */
+        if (r->nbits < 8) {
+            r->ch = (uint8_t)(r->ch | (bit << r->nbits++));
+            break;
+        }
+        if (bit) {
+            r->state = AS_IDLE;
+            return V42ASYNC_NUL_PREFIX | r->ch;
+        }
+        r->state = AS_WAIT_MARK;
+        return V42ASYNC_FRAMING;
     case AS_DATA:
         r->ch = (uint8_t)(r->ch | (bit << r->nbits));
         if (++r->nbits == 8) r->state = AS_STOP;
@@ -26,6 +40,15 @@ int v42async_rx_bit(v42async_rx_t *r, int bit)
         if (bit) {
             r->gap = r->ones; r->ones = 0; r->state = AS_IDLE;
             return r->ch;
+        }
+        /* V.14 overspeed: the next start occupies the stop position.
+         * Delay delivery only for the ambiguous all-space prefix. */
+        if (allow_deleted_stop) {
+            int c = r->ch;
+            r->gap = r->ones; r->ones = 0;
+            r->state = c ? AS_DATA : AS_AFTER_ZERO;
+            r->nbits = 0; r->ch = 0;
+            return c ? c : V42ASYNC_NONE;
         }
         /* no stop bit: drop it and wait for the line to return to mark so
          * a long space is reported once, not as a run of characters */
@@ -36,6 +59,16 @@ int v42async_rx_bit(v42async_rx_t *r, int bit)
         break;
     }
     return V42ASYNC_NONE;
+}
+
+int v42async_rx_bit(v42async_rx_t *r, int bit)
+{
+    return rx_bit(r, bit, 0);
+}
+
+int v42async_rx_data_bit(v42async_rx_t *r, int bit)
+{
+    return rx_bit(r, bit, 1);
 }
 
 void v42async_tx_init(v42async_tx_t *t)
@@ -111,11 +144,23 @@ void v42det_rx_init(v42det_rx_t *d, int look_for_adp)
     d->last_char = -1;
 }
 
+static int odp_pair(const uint8_t *h)
+{
+    return (h[0] == DC1_EVEN && h[1] == DC1_ODD) ||
+           (h[0] == DC1_ODD && h[1] == DC1_EVEN);
+}
+
+int v42det_odp_pending(const v42det_rx_t *d)
+{
+    return !d->look_for_adp && d->result == V42DET_NONE && d->run >= 2 &&
+           d->rx.gap <= 22 && d->rx.ones <= 22 && odp_pair(d->hist);
+}
+
 int v42det_rx_bit(v42det_rx_t *d, int bit)
 {
     int c = v42async_rx_bit(&d->rx, bit);
     const uint8_t *h = d->hist;
-    int adp22;
+    int adp_ec;
 
     d->last_char = c >= 0 ? c : -1;
     if (c == V42ASYNC_FRAMING) { d->run = 0; return V42DET_NONE; }
@@ -124,11 +169,11 @@ int v42det_rx_bit(v42det_rx_t *d, int bit)
     /* V.42 (2002) 7.2.1.2 and Table 3 specify 8 to 16 mark bits. For the
      * ODP any gap is accepted: a Conexant CX93001 leaves 14, 22 or none
      * between its DC1s. An answering Oli'Net V92 Ready also leaves 22
-     * between E and C in its LAPM ADP. Accept that gap only between these
-     * two characters. */
-    adp22 = d->rx.gap == 22 &&
+     * between E and C in its LAPM ADP, and a U.S. Robotics 56K FAX EXT
+     * none (0.9.9). Accept those gaps only between these two characters. */
+    adp_ec = (d->rx.gap == 22 || d->rx.gap == 0) &&
             ((c == 'E' && h[0] == 'C') || (c == 'C' && h[0] == 'E'));
-    if (d->run > 0 && (!d->look_for_adp || adp22 ||
+    if (d->run > 0 && (!d->look_for_adp || adp_ec ||
                        (d->rx.gap >= 8 && d->rx.gap <= 16))) {
         if (d->run < 4) d->run++;
     } else {
@@ -142,8 +187,7 @@ int v42det_rx_bit(v42det_rx_t *d, int bit)
 
     if (!d->look_for_adp) {
         /* 7.2.1.3: at least four DC1s of alternating parity */
-        if ((h[0] == DC1_EVEN && h[1] == DC1_ODD) ||
-            (h[0] == DC1_ODD && h[1] == DC1_EVEN))
+        if (odp_pair(h))
             d->result = V42DET_ODP;
     } else {
         /* 7.2.1.2: the characters of at least two adjacent ADPs. Only the

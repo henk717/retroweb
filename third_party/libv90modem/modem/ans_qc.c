@@ -71,4 +71,4 @@ static int16_t tick_qc(answer_t *a, int16_t rx)
     return (int16_t)v90_octet_linear(a->p2cfg.alaw, a->pcm);
 }
 
-const ans_scheme_t ans_qc = { tick_qc, NULL, NULL, NULL, NULL, NULL, NULL, 1 };
+const ans_scheme_t ans_qc = { tick_qc, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1 };

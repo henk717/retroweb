@@ -54,7 +54,17 @@ void sup90a_frame(v90a_t *a, uint64_t e, uint64_t d)
         int rule = a->col_frames ? SUPR_V90A_COLLAPSE : moved ? SUPR_V90A_LEVEL : SUPR_V90A_REGRACE;
         a->deg_frames = 0;
         a->auto_down = 1;
-        if (moved || a->col_frames || a->since_auto < AUTO_GRACE) {
+        if (a->col_frames && !moved && a->since_auto >= AUTO_GRACE && a->cfg.click_reneg) {
+            /* (0.9.0, #29) lost, the level as it was and no renegotiation
+             * for the line lately: a click whose wrong decisions keep
+             * feeding back. A renegotiation at the same rates, the receiver
+             * hunting the digital modem's Rd to fill its feedback with it
+             * (v90arx_hunt); none found, the retrain (sup90a_click_lost) */
+            supnote(&a->note, rule, SUPA_RENEG_SAME, CEV_OF(WHY_RX_ERRORS), 0);
+            (void)v90a__renegotiate(a, 4);
+            a->col_frames = 0;              /* (counted again once the hunt is over: sup90a_click_frame) */
+            v90arx_hunt(&a->rx, 1, (int)(a->m_b1d % 6), &a->rx_hunt);
+        } else if (moved || a->col_frames || a->since_auto < AUTO_GRACE) {
             if (a->rt_recent < V90A_MAX_RETRAINS) { supnote(&a->note, rule, SUPA_RETRAIN, CEV_OF(WHY_RX_ERRORS), 0); a->rt_due = 1; }
             else {
                 supnote(&a->note, SUPR_V90A_SPENT, SUPA_GIVE_UP, CEV_OF(WHY_RX_ERRORS), 0);
@@ -68,5 +78,26 @@ void sup90a_frame(v90a_t *a, uint64_t e, uint64_t d)
                && (a->cfg.max_rx_bps <= 0 || a->down_rate < a->cfg.max_rx_bps)) {
         /* what brought the rate down has gone again: once more, up */
         if (v90a__renegotiate(a, 3) == 0) { a->auto_down = 0; supnote(&a->note, SUPR_V90A_UP, SUPA_RATE_UP, CEV_RATE_UP, 0); }
+    }
+}
+
+void sup90a_click_lost(v90a_t *a)
+{
+    v90arx_hunt(&a->rx, 0, 0, NULL);
+    if (a->rt_recent < V90A_MAX_RETRAINS) { supnote(&a->note, SUPR_V90A_COLLAPSE, SUPA_RETRAIN, CEV_OF(WHY_RX_ERRORS), 0); a->rt_due = 1; }
+    else {
+        supnote(&a->note, SUPR_V90A_SPENT, SUPA_GIVE_UP, CEV_OF(WHY_RX_ERRORS), 0);
+        a->clear_err = V90A_ERR_RETRAINS; (void)v90a_cleardown(a);
+    }
+}
+
+void sup90a_click_frame(v90a_t *a, uint64_t e, uint64_t d)
+{
+    if (COLLAPSED(e, d)) {
+        if (a->col_frames++ == 0 && a->pcm) { v90arx_timing_hold(&a->rx, 1); a->col_hold = 1; }
+        if (a->col_frames == COL_FRAMES) sup90a_click_lost(a);       /* (once: the retrain begins at the tick's end) */
+    } else {
+        a->col_frames = 0;
+        if (a->col_hold && RECOVERED(e, d)) { a->col_hold = 0; v90arx_timing_hold(&a->rx, 0); }
     }
 }

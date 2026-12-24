@@ -21,6 +21,18 @@ extern const int8_t  v34_subset_rep[8][2];
 unsigned v34_conv_next(int trellis, unsigned state, unsigned y4321);
 unsigned v34_conv_y0(int trellis, unsigned state);
 
+/* Add-compare-select of one trellis step, for every one of the ns states
+ * (V.34's decoder and V.92's upstream one, which has the same codes). pm: the
+ * path metrics; bm: the branch metrics by label; pp: a row of 32 octets for
+ * each state, of which nk (4, 8 or 16) pairs of predecessor and label are
+ * used. No sum may pass 2^32 - 1. Of equal metrics the first predecessor
+ * wins; a state without a sum below none gets none for its metric and the
+ * first predecessor. Into npm the new metrics, not normalised, prev the predecessors, lab
+ * the labels of their branches. Returns the least new metric, its state (the
+ * first of equal ones) in *bsp. */
+uint32_t v34_acs(const uint32_t *pm, const uint32_t *bm, const uint8_t *pp, unsigned ns, unsigned nk,
+                 uint32_t none, uint32_t *npm, uint8_t *prev, uint8_t *lab, unsigned *bsp);
+
 /* Bit inversion V0 (Table 12) for half data frame number half (0 is the
  * first of a superframe). */
 unsigned v34_v0(unsigned J, unsigned half);

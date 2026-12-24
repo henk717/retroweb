@@ -24,8 +24,9 @@
  * time limits below (all well under 10 s).
  *
  * The client's retrain (spec X1, x2-facts.md "Retrain"): its Tone A (2400
- * Hz, with its 1800 Hz guard tone) for more than 50 ms in data mode or in
- * its rate change (X2D_RT): the exchange of modem/x2rt (our 70 ms of
+ * Hz, with its 1800 Hz guard tone) for more than 50 ms in data mode, in its
+ * rate change or in a retrain's own training (X2D_RT; the start-up's training
+ * has no such way back): the exchange of modem/x2rt (our 70 ms of
  * silence, Tone B, the reversals, our L1, its marker 0x69 on 2400 Hz), then
  * Phase 3 and 4 afresh as at the start-up (from X2D_WAIT_J: index 1, the
  * start-up's records and levels, a new receiver; the pad from its new MP).
@@ -55,6 +56,7 @@
 #ifndef V90D_MODEM_X2D_H
 #define V90D_MODEM_X2D_H
 #include <stdint.h>
+#include "linegone.h"
 #include "seqhunt.h"
 #include "ec.h"
 #include "ecdly.h"
@@ -152,6 +154,7 @@ typedef struct {
     ec_t       ec;
     int        ec_mu;
     ecdly_t    ecd;                 /* what we sent; ecd.delay the echo delay in use */
+    linegone_t gone;                    /* data mode: the line silent, whatever the canceller leaves */
     sdet_t     sdet;
     v34up_t    up;                  /* the client's V.34: its Phase 3 and 4, its data */
     int        rxmode;
@@ -161,10 +164,11 @@ typedef struct {
     uint8_t    fbuf[X2D_FBUF]; int fn; seqhunt_t sh;
     uint16_t   mp[4], cand[4]; int cand_ok;
     int        got_mp, got_e, e_sent;
+    uint8_t    e_left, e_bad;       /* after a matching MP': two pad bits and E */
     int        index, pad_mode;     /* from the MP */
     int        tx_ready;
     int        down_rate, up_rate;  /* bit/s */
-    tonedet_t  tone_a;              /* the client's Tone A (a retrain) in data mode and its rate change */
+    tonedet_t  tone_a;              /* the client's Tone A (a retrain) in data mode, its rate change and a retrain's training */
     /* retrains (spec X1; growth of 0.8.0 inside answer_t.u: the exchange's
      * DPSK, probe and state, the counts and the report) */
     x2rt_t     rt;

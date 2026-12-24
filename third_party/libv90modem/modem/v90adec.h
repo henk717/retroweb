@@ -41,8 +41,6 @@ typedef struct {
 /* The mapping parameters (from CPt or CP: v90_map_from_cp), state to zero.
  * Returns 0, or V90_ERR_RANGE when the map is not usable (v90_map_check). */
 int v90adec_init(v90adec_t *d, const v90_map_t *m);
-/* State to zero, the map kept (TRN2d, B1d). */
-void v90adec_reset(v90adec_t *d);
 
 /* One data frame: u[i], pos[i] (1 = positive) of intervals 0..5 -> bits[0..D-1].
  * Returns D, or -D when the frame was not one the encoder could have sent:

@@ -27,7 +27,7 @@
 static int far_pre(const v32_t *m) { return m->call ? m->rx.ac_rev != 0 : m->rx.rev_count != 0; }
 static void far_pre_clear(v32_t *m) { if (m->call) m->rx.ac_rev = 0; else m->rx.rev_count = 0; }
 /* 7.1 / 7.2: the far end's AC or AA for more than 128 T asks for a retrain */
-static int far_retrain(const v32_t *m) { return (m->call ? m->rx.ac_pure : m->rx.pure_run) > 2 * 128 + 16; }
+static int far_retrain(const v32_t *m) { return (m->call ? m->rx.ac_pure : m->rx.pure_run) > V32_RT_TONE; }
 
 /* round trip, samples, as the start-up measured it (less the far end's 64 T) */
 static uint32_t rtd(const v32_t *m)
@@ -90,27 +90,27 @@ static int32_t margin_db10(int32_t mse, int32_t thr)
  * rates as enabled; answering, the caller's R2, which also left out what
  * its receiver did not take then: R2 is a subset of what it has). For a
  * raise: ours, calling within R1 (an answerer cannot know what its caller
- * has above R2; the far R5 says). With a V.32 peer 4800 alone; the rate in
- * use always. */
+ * has above R2; the far R5 says). With a V.32 peer 4800 and 9600 at most
+ * (v32_word_rates_far); the rate in use always. */
 static unsigned rates_both(const v32_t *m)
 {
     unsigned a = m->cfg.rates;
-    if (m->call) { if (m->r1_word) a &= v32_word_rates(m->r1_word); }
+    if (m->call) { if (m->r1_word) a &= v32_word_rates_far(m->r1_word); }
     else if (m->r2_rates) a &= m->r2_rates;
-    if (m->v32_only) a &= V32_R4800;
+    if (m->v32_only) a &= V32_R4800 | V32_R9600;
     return a | (m->rate >= 0 ? 1u << m->rate : 0u);
 }
 
 static unsigned rates_try(const v32_t *m)
 {
     unsigned a = m->cfg.rates;
-    if (m->call && m->r1_word) a &= v32_word_rates(m->r1_word);
+    if (m->call && m->r1_word) a &= v32_word_rates_far(m->r1_word);
     /* V.32terbo: a caller whose R2 had neither B13 nor B14 has neither
      * (V.32bis sends them 0); a raise to one would only be held at 14400 by
      * its R5, again at every hold-off. A terbo caller that left them out for
      * its receiver's sake raises by its own policy (it knows our R1) */
     if (!m->call && m->r2_rates && !(m->r2_rates & V32_RTERBO)) a &= ~V32_RTERBO;
-    if (m->v32_only) a &= V32_R4800;
+    if (m->v32_only) a &= V32_R4800 | V32_R9600;
     return a | (m->rate >= 0 ? 1u << m->rate : 0u);
 }
 
@@ -240,6 +240,10 @@ void v32rn_watch(v32_t *m)
     if (--m->pol_div > 0) return;
     m->pol_div = (int)MS(10);
     m->data_ms += 10;
+    /* no signal: nothing the receiver says is of the line, and nobody would
+     * answer a renegotiation or a retrain. Rides on until the signal is back
+     * or CD_LOSS ends the call */
+    if (!m->carrier) return;
     if (m->mse_avg == 0) m->mse_avg = r->mse > 0 ? r->mse : 1;
     else m->mse_avg += (r->mse - m->mse_avg) >> 4;
     /* the slip watch's repairs (v32_set_slip_repair): one note each 10 ms at
@@ -403,6 +407,7 @@ void v32rn_tail(v32_t *m)
             m->pol_ev_far = m->rn ? !m->rn_init : !m->rn_failed && m->rt_why == V32_WHY_FAR;
         }
         m->connected = 1; m->retraining = 0; m->rn = 0; m->rn_failed = 0;
+        m->rt_again = m->rt_asked = m->rt_late = 0;
         m->bitrate = V32_BITRATE(m->rate);
         m->pw_data = r->pw_raw;
         m->mse_avg = 0;

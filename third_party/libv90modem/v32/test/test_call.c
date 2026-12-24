@@ -168,7 +168,7 @@ static void carrier_loss(void)
     CHECK_EQ_I(k.m.state, V32S_FAILED);
     CHECK_EQ_I(k.m.error, V32_ERR_CARRIER);
     CHECK_EQ_I(k.m.connected, 0);
-    CHECK(n - t0 > 8 * 400 && n - t0 < 8 * 700);
+    CHECK(n - t0 > 8 * 2400 && n - t0 < 8 * 2800);
     printf("  answerer: error %d (carrier lost) %.0f ms after the caller went silent\n", k.m.error, (n - t0) / 8.0);
 }
 

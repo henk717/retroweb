@@ -83,6 +83,7 @@ int  sdet_tick(sdet_t *d, int16_t x);
  * symbol of S-bar: the next symbol is the first of what follows. */
 typedef struct {
     int     state, cnt, neg;
+    int32_t en;             /* the energy SRES_PHASE measured, 1/256 of half S's; 0 out of data mode */
     int64_t sr, si;
 } sres_t;
 

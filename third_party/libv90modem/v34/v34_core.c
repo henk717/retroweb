@@ -1,8 +1,9 @@
 /* v90d/v34 - small shared pieces: the tables of 9.6.3 as printed in the
- * Recommendation, the three convolutional encoders, the precoder arithmetic
- * and the mapper's point <-> label conversion. The scrambler (clause 7) is
- * in v34.h. */
+ * Recommendation, the three convolutional encoders, the precoder arithmetic,
+ * the mapper's point <-> label conversion and the decoders' add-compare-
+ * select. The scrambler (clause 7) is in v34.h. */
 #include "v34_priv.h"
+#include "../modem/compiler.h"
 
 /* ---- Figure 9 and Table 13 ------------------------------------------ */
 
@@ -178,4 +179,33 @@ int v34_unmap_point(int re, int im, unsigned *label, unsigned *rot)
         return -1;
     *label = l;
     return 0;
+}
+
+/* ---- the decoders' add-compare-select ------------------------------------ */
+
+/* (v34_priv.h) Out of line so that its few pointers stay in registers: four
+ * predecessors a pass, and only the winner's place is carried through the
+ * loop, its state and label stored at the end. */
+V90M_NOINLINE uint32_t v34_acs(const uint32_t *pm, const uint32_t *bm, const uint8_t *pp, unsigned ns, unsigned nk,
+                               uint32_t none, uint32_t *npm, uint8_t *prev, uint8_t *lab, unsigned *bsp)
+{
+    uint32_t best = none;
+    unsigned t, bs = 0;
+    for (t = 0; t < ns; t++, pp += 32) {
+        const uint8_t *q = pp, *end = pp + 2 * nk, *pb = pp;
+        uint32_t cb = none, c;
+        do {
+            c = pm[q[0]] + bm[q[1]]; if (c < cb) { cb = c; pb = q; }
+            c = pm[q[2]] + bm[q[3]]; if (c < cb) { cb = c; pb = q + 2; }
+            c = pm[q[4]] + bm[q[5]]; if (c < cb) { cb = c; pb = q + 4; }
+            c = pm[q[6]] + bm[q[7]]; if (c < cb) { cb = c; pb = q + 6; }
+            q += 8;
+        } while (q != end);
+        npm[t] = cb;
+        prev[t] = pb[0];
+        lab[t] = pb[1];
+        if (cb < best) { best = cb; bs = t; }
+    }
+    *bsp = bs;
+    return best;
 }

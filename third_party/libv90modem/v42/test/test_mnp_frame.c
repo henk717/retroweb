@@ -348,10 +348,10 @@ static void courier_lr(void)
     f[2] = 3;
     CHECK_EQ_I(mnp_lr_parse(f, (int)sizeof courier, &lr), MNP_LR_BAD_CONST1);
 
-    /* an unknown parameter 09 01 55 is skipped; parameter 8 and 0xC0 read */
+    /* an unknown parameter 7E 01 55 is skipped; parameter 8 and 0xC0 read */
     memcpy(f, courier, sizeof courier);
     n = (int)sizeof courier;
-    f[n++] = 0x09; f[n++] = 0x01; f[n++] = 0x55;
+    f[n++] = 0x7e; f[n++] = 0x01; f[n++] = 0x55;
     f[n++] = 0x08; f[n++] = 0x01; f[n++] = 0x03;
     f[n++] = 0xC0; f[n++] = 0x02; f[n++] = 0x09; f[n++] = 0xFC;
     f[0] = (uint8_t)(n - 1);
@@ -365,6 +365,29 @@ static void courier_lr(void)
         int m = mnp_lr_build(g, (int)sizeof g, &lr);
         CHECK_EQ_I(m, n - 3);
         CHECK(m == n - 3 && g[0] == m - 1 && same(g + 1, f + 1, 20) && same(g + 21, f + 24, 7));
+    }
+
+    /* Parameter 9: recognise only bit 0. Write a single-bit reply,
+     * decline malformed and ambiguous offers, and leave HST alone. */
+    {
+        mnp_lr_t reply;
+        uint8_t g[40];
+        f[21] = 9;
+        CHECK_EQ_I(mnp_lr_parse(f, n, &lr), 0);
+        CHECK_EQ_I(lr.mnp5, 1);
+        CHECK_EQ_I(mnp_lr_merge(&lr, &lr, 0, &reply), 0);
+        CHECK_EQ_I(reply.mnp5, 1);
+        CHECK_EQ_I(mnp_lr_build(g, sizeof g, &reply), 27);
+        CHECK(g[24] == 9 && g[25] == 1 && g[26] == 1);
+        CHECK_EQ_I(mnp_lr_merge(&lr, &lr, 1, &reply), 0);
+        CHECK_EQ_I(reply.mnp5, 0);
+        f[n++] = 9; f[n++] = 1; f[n++] = 1;
+        f[0] = (uint8_t)(n - 1);
+        CHECK_EQ_I(mnp_lr_parse(f, n, &lr), 0);
+        CHECK_EQ_I(lr.mnp5, 0);
+        f[0] = 24; f[22] = 2;
+        CHECK_EQ_I(mnp_lr_parse(f, 25, &lr), 0);
+        CHECK_EQ_I(lr.mnp5, 0);
     }
 
     /* malformed: not an LR, an LI past the end, a parameter past the LI,

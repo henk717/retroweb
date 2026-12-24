@@ -65,6 +65,12 @@ void hst_btx_init(hst_btx_t *t, int bps, int level, v32_getbit_fn getbit, void *
     t->getbit = getbit; t->user = user;
 }
 
+void hst_btx_set_level(hst_btx_t *t, int level)
+{
+    int l;
+    for (l = 0; l < 2; l++) t->lane[l].gain = (int32_t)((int64_t)(level > 0 ? level : 0) * 4096 / rms_q12[l]);
+}
+
 /* from the next symbol of the active lane, the speed asked for */
 static void take_speed(hst_btx_t *t)
 {

@@ -38,21 +38,12 @@ int v21mod_run(v21mod_t *m, const uint8_t *bits, int nbits, int16_t *out, int ma
     return k;
 }
 
-/* cos/sin from the Q15 table (cos = sin shifted a quarter period). */
-static int32_t tab_sin(uint32_t ph) { return sintab[(ph >> 22) & SIN_MASK]; }
-static int32_t tab_cos(uint32_t ph) { return sintab[((ph >> 22) + SIN_N / 4) & SIN_MASK]; }
-
-static uint32_t phase_inc_d(int f, int fs)
-{
-    return (uint32_t)(((uint64_t)(uint32_t)f << 32) / (uint32_t)fs);
-}
-
 void v21demod_init(v21demod_t *d, int f_mark, int f_space, int fs, int baud)
 {
     int i;
     d->pmark = d->pspace = 0;
-    d->dmark = phase_inc_d(f_mark, fs);
-    d->dspace = phase_inc_d(f_space, fs);
+    d->dmark = phase_inc(f_mark, fs);
+    d->dspace = phase_inc(f_space, fs);
     d->win = fs / baud;
     if (d->win > V21_MAXWIN) d->win = V21_MAXWIN;
     for (i = 0; i < V21_MAXWIN; i++) { d->mi[i] = d->mq[i] = d->si[i] = d->sq[i] = 0; }

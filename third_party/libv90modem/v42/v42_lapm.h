@@ -94,6 +94,11 @@ typedef struct {
 typedef struct { int have, c0; uint8_t flags, rates; int f1; } v42lapm_hst_t;
 /* rate code 4 (9600, the opening rate): must be in the agreed mask */
 #define V42LAPM_HST_OPEN 0x10u
+/* originator: our set's 0xC0 flags and 0xF1, the recorded Courier caller's
+ * (`C0 02 07 FC`, `F1 01 06`; hst-facts `Call start` [REC]); bits 1 and 2
+ * and 0xF1's meaning are unknown, and echoed by a Courier answering */
+#define V42LAPM_HST_CALL_FLAGS 0x07u
+#define V42LAPM_HST_CALL_F1    0x06
 
 typedef struct {
     v42lapm_cfg_t cfg;
@@ -114,6 +119,7 @@ typedef struct {
     /* 8.2.3.2 state variables; vq is one past the newest I frame built */
     uint8_t vs, va, vr, vq;
     uint8_t vh;              /* one past the highest N(S) ever sent */
+    uint8_t rr_polls;        /* valid incoming RR commands with P set, modulo 256 */
     int data_seen;           /* an I frame was accepted or acknowledged */
     int slot_head;           /* slot of frame V(A) */
     v42lapm_slot_t win[V42_MAX_K];
@@ -136,13 +142,23 @@ typedef struct {
      * response to an XID command taken in IDLE. hst_ours.have 0: we sent
      * none; hst_sent: v42lapm_tx_frame has handed out a response carrying
      * ours; hst_dm: then a DM response came in IDLE; hst_sabme: then a
-     * SABME (the caller stays in LAPM) */
+     * SABME (the caller stays in LAPM).
+     * Originator (0.9.0, #66), the same fields: hst_ours, the set our XID
+     * command carries (have 0: none); hst_theirs, the response's;
+     * hst_dm, the response took HST: our DM is owed in the SABME's place;
+     * hst_sent, v42lapm_tx_frame has handed that DM out; hst_sabme, the
+     * response did not take HST (or carried no set): our SABME went */
     uint8_t hst_allow, hst_offer_rates;
     /* originator (0.8.0, spec X6 [FW]): our next XID command carries its
      * optional functions in 4 octets, not 3: an unanswered XID alternates
      * the two forms, from the 3-octet one (an I-modem answers only that
      * form, an Agere only that, a peer may want 4) */
     uint8_t xid_long;
+    /* (0.9.0, #66) answerer, tests only: a response that takes HST keeps
+     * the V.42 bis set it agreed (V.44 left out), as a USR Courier
+     * answering does (hst-facts, [REC] 2026-12-09); 0, ours: none (in the
+     * padding after xid_long: no size change) */
+    uint8_t hst_comp;
     v42lapm_hst_t hst_theirs, hst_ours;
     int hst_sent, hst_dm, hst_sabme;
 
@@ -212,7 +228,19 @@ void v42lapm_tick(v42lapm_t *l, unsigned ms);
  * rates in common hold V42LAPM_HST_OPEN: flags theirs & 0x0F, rates the
  * common ones, 0xF1 theirs (left out when they sent none); and then the
  * response has no compression set (V.42 bis or V.44), whatever was
- * offered: none is agreed. Otherwise the response is the one without. */
+ * offered: none is agreed. Otherwise the response is the one without.
+ * Originator (0.9.0, #66): our XID commands from now on carry our set
+ * when offer_rates holds V42LAPM_HST_OPEN: flags V42LAPM_HST_CALL_FLAGS,
+ * rates offer_rates & 0x7C, 0xF1 V42LAPM_HST_CALL_F1 (the recorded
+ * Courier caller's [REC]), last in the command, the compression sets as
+ * without it (that caller offered V.42 bis beside its set). A response carrying
+ * the set with flags bit 0 and the rates in common holding
+ * V42LAPM_HST_OPEN gets our DM (01 0F: a response, F 0) in the SABME's
+ * place (hst_dm, then hst_sent once it is handed out); any other response
+ * gets the SABME (hst_sabme when ours went). The response's compression
+ * is taken with the DM as with the SABME (a Courier answering agrees
+ * V.42 bis beside its set, [REC] 2026-12-09): the endpoint runs it over
+ * MNP-HST. hst_comp (tests): our answerer keeps it too. */
 void v42lapm_hst_allow(v42lapm_t *l, uint8_t offer_rates);
 /* The line carries data again after a pause of the modem's own (retrain,
  * rate renegotiation): with frames unacknowledged or a recovery under way,

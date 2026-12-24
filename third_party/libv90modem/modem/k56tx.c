@@ -115,6 +115,7 @@ void k56tx_init_prof(k56tx_t *t, const k56tx_prof *p)
  * B1: Task 10d), R2 follows that frame, or our data's first */
 void k56tx_reneg(k56tx_t *t)
 {
+    t->repeat_at = -1;
     t->mp_in = 0;
     if ((t->seg == K56TX_DATA && t->fpos != K56ENC_N) || (t->seg >= K56TX_MP && t->seg < K56TX_DATA)) {
         t->reneg_due = 1;
@@ -235,7 +236,13 @@ static int p4_in(k56tx_t *t)
     switch (t->seg) {
     case K56TX_TRN2B: return !(k & 1);
     case K56TX_E:     return 1;
-    default:          return t->mpbits[t->seg == K56TX_MPA][k % V34_MP0_BITS];
+    default: {
+        /* An MP has 44 symbols at startup. The repeat occupies whole
+         * frames in the open MP' segment, retaining its scrambler and grid. */
+        int ack = t->seg == K56TX_MPA && !(t->repeat_at > 0 &&
+                  t->n >= t->repeat_at && t->n < t->repeat_at + K56TX_MP_N);
+        return t->mpbits[ack][k % V34_MP0_BITS];
+    }
     }
 }
 

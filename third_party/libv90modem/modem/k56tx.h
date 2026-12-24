@@ -101,6 +101,7 @@ typedef struct {
     uint8_t    d_rate, d_pad, d_rbs;      /* k56tx_data's */
     uint8_t    fpos;         /* next octet of frame, K56ENC_N: none */
     uint8_t    b1;           /* B1 frames still to send */
+    int32_t    repeat_at;    /* MP' symbol to repeat MP once, 0 pending, -1 disabled */
     uint8_t    mpa_hold;     /* MP' open until k56tx_release_mpa (spec K1) */
     uint8_t    shift;        /* k56tx_set_shift (spec K2) */
     uint8_t    js_end;       /* k56tx_js_end given: Js's length is set */

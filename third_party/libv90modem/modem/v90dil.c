@@ -54,14 +54,24 @@ int v90dil_next(const v90_dil_t *d, v90dil_cur_t *c, int *ucode, int *pos)
 
 void v90dil_acc_init(v90dil_acc_t *a) { memset(a, 0, sizeof *a); }
 
-void v90dil_acc_add(v90dil_acc_t *a, int slot, int ucode, int pos, int32_t y)
+int v90dil_acc_add(v90dil_acc_t *a, int slot, int ucode, int pos, int32_t y)
 {
-    if (slot < 0 || slot > 5 || ucode < 0 || ucode > 127) return;
+    if (slot < 0 || slot > 5 || ucode < 0 || ucode > 127) return 0;
     if (y > (1 << 21)) y = 1 << 21;
     if (y < -(1 << 21)) y = -(1 << 21);
-    if (a->cnt[slot][ucode] >= ACC_MAX) return;
+    if (a->cnt[slot][ucode] >= ACC_MAX) return 0;
     a->sum[slot][ucode] += pos ? y : -y;
     a->cnt[slot][ucode]++;
+    return 1;
+}
+
+void v90dil_acc_sub(v90dil_acc_t *a, int slot, int ucode, int pos, int32_t y)
+{
+    if (slot < 0 || slot > 5 || ucode < 0 || ucode > 127 || a->cnt[slot][ucode] == 0) return;
+    if (y > (1 << 21)) y = 1 << 21;
+    if (y < -(1 << 21)) y = -(1 << 21);
+    a->sum[slot][ucode] -= pos ? y : -y;
+    a->cnt[slot][ucode]--;
 }
 
 int v90dil_acc_min(const v90dil_acc_t *a)

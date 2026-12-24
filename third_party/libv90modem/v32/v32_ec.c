@@ -64,10 +64,25 @@ void v32ec_set_bulk(v32ec_t *e, int samples)
     for (i = 0; i < V32_EC_NEAR; i++) e->energy += (int32_t)e->xn[e->npos + i] * e->xn[e->npos + i];
 }
 
+/* sum of h[i] x[i], n a multiple of 8: eight taps a pass, as modem/ec.c */
+typedef char v32ec_by_8[V32_EC_NEAR % 8 == 0 && V32_EC_FAR % 8 == 0 ? 1 : -1];
+static int64_t fir8(const int32_t *h, const int16_t *x, int n)
+{
+    const int32_t *end = h + n;
+    int64_t acc = 0;
+    for (; h != end; h += 8, x += 8) {
+        acc += (int64_t)h[0] * x[0]; acc += (int64_t)h[1] * x[1];
+        acc += (int64_t)h[2] * x[2]; acc += (int64_t)h[3] * x[3];
+        acc += (int64_t)h[4] * x[4]; acc += (int64_t)h[5] * x[5];
+        acc += (int64_t)h[6] * x[6]; acc += (int64_t)h[7] * x[7];
+    }
+    return acc;
+}
+
 int32_t v32ec_tick(v32ec_t *e, int16_t tx, int32_t rx, int mu_shift)
 {
     const int16_t *xn, *xf;
-    int64_t acc = 0;
+    int64_t acc;
     int32_t err, old, xfar, xnear;
     int i;
 
@@ -86,8 +101,7 @@ int32_t v32ec_tick(v32ec_t *e, int16_t tx, int32_t rx, int mu_shift)
     e->xf[e->fpos] = e->xf[e->fpos + V32_EC_FAR] = (int16_t)xfar;
     xn = &e->xn[e->npos]; xf = &e->xf[e->fpos];
 
-    for (i = 0; i < V32_EC_NEAR; i++) acc += (int64_t)e->hn[i] * xn[i];
-    for (i = 0; i < V32_EC_FAR; i++)  acc += (int64_t)e->hf[i] * xf[i];
+    acc = fir8(e->hn, xn, V32_EC_NEAR) + fir8(e->hf, xf, V32_EC_FAR);
     err = rx - (int32_t)((acc + (1 << 23)) >> 24);
 
     e->pw_in  += (((int64_t)rx * rx << 8) - e->pw_in) >> 9;

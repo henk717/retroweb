@@ -68,7 +68,7 @@ cell-by-cell model of Figure 14/V.34 kept in the test files.
 | `v92_enc.h/.c` | analogue modem data mode transmitter model: scrambler, modulus encoder, equivalence classes, precoder, prefilter, gain, inverse map, convolutional encoder; RM / RM' patterns | 6.3, 6.4, 8.7.1, 8.7.4 |
 | `v92_dec.h/.c` | digital modem decoder: per-class slicer, Viterbi over the V.34 codes, Ki recovery, modulus decoder, descrambler | (not specified by V.92; inverse of 6.4) |
 | `v92_seq.h/.c` | Ja, Jd, Jp, Jp', CPt, CPu, CPus, SUVu, SUVd, CPd, E helpers, frame sync search | 8.5 to 8.8, Tables 20 to 24, 27, 30, 31 |
-| `v92_info.h/.c` | INFO0d, INFO0a, INFO1d, INFO1a (three forms), MH sequences, QC1a / QCA1a / QC1d / QCA1d | 8.2, 8.3, 8.4.1, 8.9.2, Tables 2, 4, 11, 13, 15 to 19, 32, 33 |
+| `test/v92_info.h/.c` | (tests only; the library's INFO and QC codecs are `../modem/info.c` and `qc.c`) INFO0d, INFO0a, INFO1d, INFO1a (three forms), MH sequences, QC1a / QCA1a / QC1d / QCA1d | 8.2, 8.3, 8.4.1, 8.9.2, Tables 2, 4, 11, 13, 15 to 19, 32, 33 |
 | `v92_sig.h/.c` | symbol mappings of the training signals: TRN1u, Ja / CPt / E1u, SCR, Jd / Jp / Jp', Ru, Su, TRN2u and the sequences sent in its modulation | 8.5.1 to 8.5.7, 8.6.2 to 8.6.6, 8.7.2, 8.7.5, 8.7.6, Tables 28, 29 |
 | `v92_rx.h/.c` | Ru / Su detector with reversals; training receiver: channel estimator, decision feedback equaliser for the 2 and 4 level training signals | (not specified) |
 | `v92_design.h/.c` | design of CPd: prefilter, precoder, gain, constellation, moduli, rate | 6.4, 8.8.3 (method not specified) |
@@ -131,11 +131,12 @@ differential sign of 6.4.1 (tested for all three codes).
 Cost, ARM instruction counts from qemu (`make cost-arm`), 64- and 48-point
 constellations, 36000 bit/s, all four filter sections in the encoder:
 
-    trellis 0 (16 states): encoder model 820, decoder 1649 instructions per symbol
-    trellis 1 (32 states): encoder model 819, decoder 2494 instructions per symbol
-    trellis 2 (64 states): encoder model 823, decoder 5528 instructions per symbol
+    trellis 0 (16 states): encoder model 709, decoder 1413 instructions per symbol
+    trellis 1 (32 states): encoder model 708, decoder 2005 instructions per symbol
+    trellis 2 (64 states): encoder model 712, decoder 4029 instructions per symbol
 
-At 8000 symbols/s that is 13, 20 and 44 million instructions per second.
+At 8000 symbols/s the decoder takes 11, 16 and 32 million instructions per
+second. Our CPd asks for the 16 states.
 These are instruction counts, not cycle counts on the ARM926.
 
 Sizes on ARM: `v92_dec_t` 6420 bytes, `v92_enc_t` 3308, `v92_map_t` 1562,
@@ -185,7 +186,7 @@ the symbol level rule is in `v92_sig`, without any signal processing.
 | B1u | 8.7.1 | analogue | `v92_enc` fed with ones (`V92_B1U_FRAMES`) |
 | E2u | 8.7.2 | analogue | mapping (`v92_ml_*`), `V92_E2U_BITS`, `v92_e_match` |
 | CPu | 8.7.3, Table 23 | analogue | done (`v92_cpu_*`, type 1; `v92_cpu_to_v90`) |
-| CPus | 8.7.3, Table 24 | analogue | done |
+| CPus | 8.7.3, Table 24 | analogue | done; taken in a rate renegotiation only (`v92_p34d.c` on_cpus) |
 | RM, RM' | 8.7.4, Tables 25, 26 | analogue | `v92_rm_k` + `v92_enc_force_k` |
 | SUVu | 8.7.5, Table 27 | analogue | done |
 | TRN2u | 8.7.6, Tables 28, 29 | analogue | mapping (`v92_ml_*`, `v92_trn2u_level`, `v92_trn2u_slice`) |
@@ -365,7 +366,7 @@ The digest the next stage works from. Clause numbers are V.92 unless noted.
    (Table 16), both sides are V.92 and INFO1d takes the Table 17 form.
 2. In INFO1d set bit 70 = 1 if the channel supports PCM upstream, 0 to
    force V.34 upstream. The 3429 probing result shrinks to 8 bits (71:78).
-3. Receive INFO1a and look at bits 34:36 and 37:39 (`v92_info1a_parse`):
+3. Receive INFO1a and look at bits 34:36 and 37:39 (`info1a_parse`, `../modem/info.c`):
    * 6 / 6: PCM upstream. Keep `sections` (which of z1, p2 the analogue
      modem has), Ltot = 192 + 64 * code, Lmax = 128 + 64 * code, the MD
      length (in units of 276 symbols) and UINFO. Continue below.
@@ -503,8 +504,8 @@ The digest the next stage works from. Clause numbers are V.92 unless noted.
   steps of bounded cost (about 1500 multiply-accumulates), one per sample:
   6600 to 17400 steps in the tests, 0.8 to 2.2 s, while TRN2u / TRN2d run.
 * `v92_p34d`: the state machine. Start-up, data, rate renegotiation from
-  either side (9.8, without the silence option), cleardown from either side
-  (9.11), retrain on the caller's Tone A or on request (ends in
+  either side (9.8, with the silence the caller may ask for), cleardown from
+  either side (9.11), retrain on the caller's Tone A or on request (ends in
   V92D_RETRAIN).
 * `../sim/v92a.[ch]`: a simulated V.92 analogue modem for tests (Phase 3,
   Phase 4, data mode with `v92_enc`, renegotiation, cleardown; reads our
@@ -642,8 +643,10 @@ sample; both include the transmitter and the echo canceller).
 39. SUVu's "wait for CPu" hint is ignored: CPd is sent once after the first
     SUVu in any case (9.6.1.1.2).
 40. 9.8: Ru in data mode is recognised about 13 ms after it began; the
-    upstream data of that time is delivered and is garbage. Rate
-    renegotiation with the silence option is not implemented.
+    upstream data of that time is delivered and is garbage. The silence
+    option (9.8.1.1.3, 9.8.1.1.4, Figure 18) is followed when the caller's
+    SUVu asks for it (bit 32), as a USR Courier V.92 (3453C) does; we never
+    ask for it. At start-up the bit is ignored.
 41. The quantiser's operating point in data mode depends on the echo of
     our downstream signal, which is not there yet while the design runs
     (we send TRN2d). The echo is predicted from the canceller's taps for a
@@ -791,7 +794,10 @@ sample; both include the transmitter and the echo canceller).
     modems is V.92's (9.3). We offer PCM upstream in it again (INFO1d bit
     70) unless this start-up never reached data mode, or `v92_p34d` itself
     gave up in data mode; then bit 70 is 0 for the rest of the call and the
-    caller is left with V.34 upstream: the call goes on as V.90. A retrain
+    caller is left with V.34 upstream: the call goes on as V.90. A call that
+    has had V.92 data gets one more try first, unless the line did not hold
+    the lowest rate, a start-up's design found none, or our own rate drop's
+    renegotiation failed. A retrain
     the owner asked for (`answer_retrain`) or the caller began from data
     mode keeps the offer. `answer` ends the call at the fourth retrain in a
     row, as for V.90.
@@ -992,7 +998,10 @@ PCM upstream without being told to. What it needed, as readings:
     been received already (which reading 61 makes possible). A first CPd
     with the bit set was acknowledged and then answered with silence, 7
     calls of 7; without it the modem went on to B1u, 9 of 9. The bit
-    follows in SUVd' as before.
+    follows in SUVd' as before. The repeats of 9.6.1.1.3 are sent without
+    it too: the first CPd the modem takes may be a repeat (a U.S. Robotics
+    56K FAX EXT, two calls of two: it missed the first CPd, took the repeat
+    with the bit, and sent data frames of Ki = 0 where B1u was due).
 63. In data mode the receiver follows the baseline under the symbols: each
     decision's error moves it by an eighth. Without that, what the echo
     canceller and its tail estimate leave of our own low frequencies moved

@@ -75,12 +75,13 @@ void v32rx_init(v32rx_t *r, int answer, v32_putbit_fn putbit, void *user)
     r->ypos = 0;
     r->pw_raw = 0; r->tone_p = r->tone_q = 0; r->tone_run = 0; r->pure_run = 0;
     r->rev_count = 0; r->rev_t = 0; r->rev_hold = 0;
-    r->c4 = 0; r->sq = 0; r->s_run = 0;
+    r->c4 = 0; r->sq = 0; r->s_run = 0; r->ln_run = 0;
     r->zr = r->zi = 0;
     r->putbit = putbit; r->user = user;
-    r->e_rates = V32_RALL;
+    r->uncoded = 0; r->e_rates = V32_RALL;
     r->ac_p = r->ac_m = 0; r->ac_run = r->ac_pure = 0;
     r->ac_rev = 0; r->ac_rev_t = 0; r->ac_hold = 0;
+    r->ac_co = r->ac_neg = r->ac_since = 0;
     v32_vit_init(&r->vit, 1);
     reset_train(r);
     slip_rest(r);
@@ -91,11 +92,6 @@ void v32rx_set_mode(v32rx_t *r, v32_rxmode mode)
     if (mode == V32_RX_S) reset_train(r);
     r->mode = mode;
     r->nsym = 0;
-}
-
-int v32rx_level(const v32rx_t *r)
-{
-    return (int)(isqrt_u64((uint64_t)r->pw_raw / 2) >> 4);     /* envelope^2 / 2 = RMS^2 */
 }
 
 /* ---------------- bits ---------------- */
@@ -109,6 +105,7 @@ static void frame(v32rx_t *r, uint16_t w)
         for (k = 0; k < V32_NRATES; k++) if (rates & (1u << k)) rate = k;
         r->e_word = w;
         if (rate < 0) return;                           /* E with no rate: the caller is clearing */
+        if (rate == 2 && r->uncoded != !(w & V32_RW_B8)) return;
         r->rate = rate;
         v32_vit_init(&r->vit, rate ? rate : 1);
         r->mode = V32_RX_DATA;
@@ -175,7 +172,9 @@ void v32rx_cut(v32rx_t *r, uint32_t t)
 
 static void data_bits(v32rx_t *r, int label)
 {
-    int n = 2 + r->rate, q = v32_decode_bits(r->rate, label, &r->yprev), i, d = 0;
+    int n = 2 + r->rate, q, i, d = 0;
+    if (r->rate == 2 && r->uncoded) q = v32_nr_decode(label, &r->yprev);
+    else q = v32_decode_bits(r->rate, label, &r->yprev);
     for (i = n - 1; i >= 0; i--) d = (d << 1) | v32_descramble(&r->dscr, !r->answer, (q >> i) & 1);
     if (r->clamp) { r->clamp--; return; }
     if (r->hold) {
@@ -249,6 +248,8 @@ static void symbol(v32rx_t *r)
             st = slice4(pr, pi_);
             v32_state_point(st, &dx, &dy);
             out = v32_abcd_label[st];
+        } else if (r->rate == 2 && r->uncoded) {
+            out = v32_nr_slice(pr, pi_, U, &dx, &dy);
         } else {
             int hard;
             out = v32_vit_step(&r->vit, pr, pi_, &hard);
@@ -408,9 +409,47 @@ static void timing(v32rx_t *r, int p)
  * -|a|^2, with the pair two symbols back +|a|^2, and a reversal makes the
  * latter negative. A tone near 1800 Hz (V.21 at 1650, ANS at 2100) turns
  * little in a symbol, so its product a symbol back is positive; data gives
- * about none. S has these lines too, but never alone (ac_pure). */
+ * about none. S has these lines too, but never alone (ac_pure).
+ *
+ * On a line with group delay at the band's edges the lines at 600 and 3000 Hz
+ * turn over 2 symbols (0.83 ms) or more apart: when the second has, the pair
+ * two symbols back already has the first turned, and no product is negative.
+ * So a second rule, with the pair AC_LAG back: positive for AC_CO half
+ * symbols, then well negative for AC_NEG. It counts up to 20 samples (6 T)
+ * later, by how far apart the lines turn, which is not known here: CC then
+ * leaves later than 6.1's 64 +- 2 T, and NT and MT come out that much longer. */
 #define AC_MIN (CD_MIN / 4)       /* -43 dBm0: the lines are 6 dB down through the two shaping filters */
+#define AC_LAG 24                 /* half symbols: an even number of symbols */
+#define AC_CO  16
+#define AC_NEG 4
 #define DIF(v, k) (((v)[(r->ypos - (k)) & 7] - (v)[(r->ypos - (k) - 2) & 7]) >> 1)
+#define OLD(v, k) ((v)[(r->ac_dp - (k)) & 31])
+/* the second rule, every half symbol, from the newest pair: 1 when it finds a
+ * reversal */
+static int ac_turned(v32rx_t *r, int32_t a0r, int32_t a0i, int32_t a1r, int32_t a1i)
+{
+    int32_t d0r, d0i, d1r, d1i;
+    int64_t m, pw, pn;
+    r->ac_dp++;
+    r->ac_dr[r->ac_dp & 31] = a0r; r->ac_di[r->ac_dp & 31] = a0i;
+    if (r->ac_since < 1000) r->ac_since++;
+    /* (not across the last reversal, nor its transient) */
+    if (r->ac_hold > 0 || r->ac_since <= AC_LAG + 10) return 0;
+    d0r = OLD(r->ac_dr, AC_LAG); d0i = OLD(r->ac_di, AC_LAG); d1r = OLD(r->ac_dr, AC_LAG + 1); d1i = OLD(r->ac_di, AC_LAG + 1);
+    m = ((int64_t)a0r * d0r + (int64_t)a0i * d0i + (int64_t)a1r * d1r + (int64_t)a1i * d1i) >> 1;
+    pw = ((int64_t)d0r * d0r + (int64_t)d0i * d0i + (int64_t)d1r * d1r + (int64_t)d1i * d1i) >> 1;
+    /* the newest pair 12 dB down: AC is over (the answerer's 16 T of silence
+     * before S), and what is left of it is compared with itself: forget it */
+    pn = ((int64_t)a0r * a0r + (int64_t)a0i * a0i + (int64_t)a1r * a1r + (int64_t)a1i * a1i) >> 1;
+    if (pn * 16 < r->ac_p) r->ac_co = 0;
+    if (m > r->ac_p >> 2) { if (r->ac_co < 64) r->ac_co++; } else if (r->ac_co > 0) r->ac_co--;
+    /* (against the old pair's power too: a signal that has just ended, our
+     * own S's echo, is far above what is left) */
+    if (r->ac_run >= 32 && r->ac_co >= AC_CO && m * 2 < -r->ac_p && m * 2 < -pw) r->ac_neg++; else r->ac_neg = 0;
+    return r->ac_neg >= AC_NEG;
+}
+#undef OLD
+
 static void ac_detect(v32rx_t *r)
 {
     int32_t a0r = DIF(r->yr, 0), a0i = DIF(r->yi, 0), a1r = DIF(r->yr, 1), a1i = DIF(r->yi, 1);
@@ -419,11 +458,12 @@ static void ac_detect(v32rx_t *r)
     int64_t pw = ((int64_t)a0r * a0r + (int64_t)a0i * a0i + (int64_t)a1r * a1r + (int64_t)a1i * a1i) >> 1;
     int64_t m1 = ((int64_t)a0r * b0r + (int64_t)a0i * b0i + (int64_t)a1r * b1r + (int64_t)a1i * b1i) >> 1;
     int64_t m2 = ((int64_t)a0r * c0r + (int64_t)a0i * c0i + (int64_t)a1r * c1r + (int64_t)a1i * c1i) >> 1;
-    int ok;
+    int ok, late = ac_turned(r, a0r, a0i, a1r, a1i);
     if (r->ac_hold > 0) { r->ac_hold--; return; }
-    if (r->ac_run >= 32 && m2 < -(r->ac_p >> 2)) {
+    if (late || (r->ac_run >= 32 && m2 < -(r->ac_p >> 2))) {
         /* turned over: the newest pair is past the reversal */
-        r->ac_rev++; r->ac_rev_t = r->nsamp; r->ac_hold = 10;
+        r->ac_rev++; r->ac_rev_t = r->nsamp - (late ? AC_NEG * 5 / 3 : 0); r->ac_hold = 10;
+        r->ac_since = r->ac_neg = 0;
         return;
     }
     r->ac_p += (pw - r->ac_p) >> 3;
@@ -439,7 +479,7 @@ static void ac_detect(v32rx_t *r)
 /* ---------------- one T/2 sample (raw, 4 fractional bits) ---------------- */
 static void half_symbol(v32rx_t *r, int32_t yr, int32_t yi, int p)
 {
-    int64_t pw, inst, q4, cc;
+    int64_t pw, inst, q4, cc, ln;
     int32_t vr = 0, vi = 0, wr = 0, wi = 0, gr, gi, o4r, o4i;
     int k, lax;
 
@@ -476,10 +516,19 @@ static void half_symbol(v32rx_t *r, int32_t yr, int32_t yi, int p)
     r->c4 += (cc - r->c4) >> 4;
     r->sq += (q4 - r->sq) >> 4;
     /* (through both shaping filters the 600 and 3000 Hz lines of S are 6 dB
-     * down: 1800 Hz is 0.8 of what arrives, less with noise) */
-    if (r->pw_raw > CD_MIN && r->c4 * 5 > r->pw_raw * 3 && r->sq * 4 > r->pw_raw && r->sq * 10 < r->pw_raw * 9) {
-        if (r->s_run < 1000000) r->s_run++;
-    } else r->s_run = 0;
+     * down: 1800 Hz is 0.8 of what arrives, less with noise; 0.9 and more on
+     * a line that takes a few dB off both. The band-edge resonators, about
+     * 10 Hz wide, tell the two apart there: their power over pw_raw is 12 to
+     * 48 in S on a flat line, 2.7 and more on such a line, 7 Hz off and in
+     * noise too, and under 0.3 in AA, once 200 half symbols old (over 1 from
+     * the 100th in S, under 0.6 in AA). 64 over 1 in a row and it is S too.
+     * Not on every line: with both edges steep (high-pass 750 to 990 Hz,
+     * low-pass 2500 to 2830 Hz) S goes down to 0.5, and is then no S here) */
+    ln = (int64_t)r->lr * r->lr + (int64_t)r->li * r->li + (int64_t)r->ur * r->ur + (int64_t)r->ui * r->ui;
+    if (r->pw_raw > CD_MIN && r->c4 * 5 > r->pw_raw * 3 && r->sq * 4 > r->pw_raw) {
+        if (ln <= r->pw_raw) r->ln_run = 0; else if (r->ln_run < 1000000) r->ln_run++;
+        if (r->sq * 10 >= r->pw_raw * 9 && r->ln_run < 64) r->s_run = 0; else if (r->s_run < 1000000) r->s_run++;
+    } else r->s_run = r->ln_run = 0;
     if (!r->answer) ac_detect(r);
 
     if (r->mode == V32_RX_TONE) { r->half ^= 1; return; }
@@ -568,7 +617,9 @@ void v32rx_tick(v32rx_t *r, int32_t sample)
         }
         br = ar >> 10; bi = ai >> 10;                   /* Q14 taps: 4 fractional bits kept */
         /* to baseband, with the carrier phase of the output instant (p/48 sample back) */
-        ph = r->cph - (uint32_t)(((uint64_t)r->dph * (uint32_t)p) / V32_RXP);
+        /* (dph p / V32_RXP exactly, in 32 bits: a 64-bit division is a library
+         * call on ARMv5. p < V32_RXP keeps both products under 2^32) */
+        ph = r->cph - (r->dph / V32_RXP * (uint32_t)p + r->dph % V32_RXP * (uint32_t)p / V32_RXP);
         s = sintab[(ph >> 22) & SIN_MASK];
         c = sintab[((ph >> 22) + SIN_N / 4) & SIN_MASK];
         yr = (int32_t)((br * c + bi * s) >> 15);

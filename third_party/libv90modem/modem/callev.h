@@ -26,6 +26,8 @@
 #define CEV_FRAMES (CEV_HOST + 1)
 #define CEV_B1     (CEV_FRAMES + 1)     /* (0.9.0) decision records only: a B1 undecodable */
 #define CEV_RATE_UP (CEV_FRAMES + 2)    /* ... room for a higher rate */
+#define CEV_TX_AGAIN (CEV_FRAMES + 3)   /* (#51) ... our frames sent again too often (HST's forward ceiling and level) */
+#define CEV_EC_SILENT (CEV_FRAMES + 4)  /* error control: the far end answers none of LAPM's polls */
 #define CEV_OF(why) ((why) >= WHY_FAR && (why) <= WHY_RX_LOST ? (why) + 1 : \
                      (why) == WHY_RX_FRAMES ? CEV_FRAMES : WHY_OURS + 1)
 
@@ -34,6 +36,7 @@
  * (some 18 hours of retrains back to back) */
 #define CEV_LAST_RT 1u      /* flags: the last begun was a retrain */
 #define CEV_HOST_DUE 2u     /* flags: the host asked for a retrain not counted yet */
+#define CEV_EC_DUE 8u       /* flags: error control asked for a retrain not counted yet */
 #define CEV_HOST_RN 4u      /* flags: the host asked for a renegotiation whose stop has not come */
 typedef struct {
     uint32_t now;           /* samples since the call's first (the API's clock: wraps after 6.2 days) */
@@ -42,7 +45,7 @@ typedef struct {
     uint16_t rt_far;        /* retrains begun by the far end */
     uint16_t rt_host;       /* ... by us, asked for by the host (v90m_retrain) */
     uint8_t  last;          /* CEV_* of the last begun, CEV_NONE before the first */
-    uint8_t  flags;         /* CEV_LAST_RT, CEV_HOST_DUE, CEV_HOST_RN */
+    uint8_t  flags;         /* CEV_LAST_RT, CEV_HOST_DUE, CEV_HOST_RN, CEV_EC_DUE */
 } callev_t;
 typedef char callev_size_check[sizeof(callev_t) == 16 ? 1 : -1];
 
@@ -65,7 +68,8 @@ static inline void callev_retrain_at(callev_t *e, int why, uint32_t at)
     int c = CEV_OF(why);
     if (c == CEV_FAR) callev_inc(&e->rt_far);
     else if (e->flags & CEV_HOST_DUE) { c = CEV_HOST; callev_inc(&e->rt_host); }
-    e->flags &= (uint8_t)~CEV_HOST_DUE;
+    else if (e->flags & CEV_EC_DUE) c = CEV_EC_SILENT;
+    e->flags &= (uint8_t)~(CEV_HOST_DUE | CEV_EC_DUE);
     callev_note(e, c, 1, at);
 }
 /* ... beginning now */

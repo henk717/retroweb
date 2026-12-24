@@ -34,11 +34,12 @@
  * (the receiver lost) a retrain; 6 dB under it for 5 s, after the watch took
  * the rate down, a renegotiation back up. (6 dB over is already where the
  * decision feedback collapses: docs/history/PROGRESS.md, robust 2c.) A rate
- * renegotiation without Ed (9.6.2), and a Phase 3 or 4 that
- * fails once the call has carried data, are retrains too. Retrains are
+ * renegotiation without Ed (9.6.2), and a Phase 3 or 4 that fails (9.3.2,
+ * 9.4.2), the start-up's or a retrain's, are retrains too. Retrains are
  * limited as answer.c's: V90A_MAX_RETRAINS without a minute of data mode
  * between them (each minute forgets one); past that a retrain the far end
- * asks for, or one that fails, ends the call (V90A_ERR_RETRAINS), and one
+ * asks for, or one that fails, ends the call (V90A_ERR_RETRAINS; a start-up
+ * whose own Phase 3 or 4 fails ends with that failure's error), and one
  * the receiver needs is a cleardown (9.7) ending the same way.
  *
  * The echo canceller learns on MD: MD is "manufacturer defined" (V.34
@@ -110,6 +111,11 @@ typedef struct {
     int sr_mask;                    /* the V.34 upstream's symbol rates INFO1a may choose
                                        (P2N_SR_*): 0 = 3000, 3200 and 3429 (0.9.0); 3000 and 3200
                                        alone are the calls of before 0.9.0 */
+    int slip_watch;                 /* 1: the downstream receiver's slip watch (v90arx_slip_watch;
+                                       0.9.0, #61: V90M_OPT_V90_SLIP_REPAIR) */
+    int click_reneg;                /* 1: the receiver lost (a click), a renegotiation at the same
+                                       rates and the hunt for Rd, not a retrain (sup90a.c,
+                                       v90arx_hunt; 0.9.0, #29: V90M_OPT_CLICK_RENEG) */
     v90a_getbit_fn getbit;          /* data to send */
     v90a_putbit_fn putbit;          /* data received */
     void *user;
@@ -117,6 +123,8 @@ typedef struct {
 
 #define V90A_Z_CP   (12 * 16)       /* d >= 12 sigma: 2 Q(6) = 2e-9 for Gaussian noise */
 #define V90A_Z_CPT  (20 * 16)       /* Phase 4's constellations: more margin still */
+#define V90A_SWR    V90ARX_SLIP_HIST        /* (v90a_t swr_*: as far back as a repair goes) */
+#define V90A_SWR_ON 0x8000u
 
 typedef enum {
     V90A_P2,                        /* Phase 2 */
@@ -143,7 +151,8 @@ enum {
     V90A_ERR_RI,                    /* no Ri after the DIL */
     V90A_ERR_PHASE4,                /* no B1d within 15 s of INFO1a (9.4.2), or no MP / Ed */
     V90A_ERR_B1D,                   /* B1d decoded wrong */
-    V90A_ERR_RATE,                  /* no downstream rate fits (we cleared down), or no upstream rate */
+    V90A_ERR_RATE,                  /* no downstream rate fits (we cleared down), or no upstream rate;
+                                       in a start-up, after one retrain */
     V90A_ERR_CLEARDOWN,             /* the digital modem cleared down (MP with drn = 0) */
     V90A_ERR_HANGUP,                /* we cleared down (v90a_cleardown) */
     V90A_ERR_CARRIER,               /* the downstream went away (or the digital modem retrained) */
@@ -269,9 +278,10 @@ typedef struct {
     int        rt_recent;           /* retrains lately: one forgotten per minute of data mode */
     int32_t    rt_clock;            /* data frames towards that minute */
     int        rt_due;              /* at the end of this tick: 1 our retrain, 2 the digital modem's */
-    int        rt_check;            /* ended in Phase 3 / 4 or a renegotiation, after data: retrain */
+    int        rt_check;            /* ended in Phase 3 / 4 or a renegotiation: retrain */
     int        reneg_ours;          /* our renegotiation under way: 1 asked for, 2 for the line (down),
-                                       3 for the line (up again) */
+                                       3 for the line (up again), 4 the receiver lost (a click: CP
+                                       as it was, the hunt for Rd; cfg.click_reneg) */
     int        clear_err;           /* a cleardown of ours ends with this error, not V90A_ERR_HANGUP */
     int        max_rx0;             /* cfg.max_rx_bps as configured */
     uint32_t   dsn[6];              /* the noise CP was designed for, by interval (as v90arx_mse_slot) */
@@ -288,8 +298,15 @@ typedef struct {
     uint8_t    slip_due;            /* 1 while it waits */
     uint8_t    ec_moved;            /* a slip moved the canceller's delay (ec_want holds where to) */
     int32_t    ec_want;             /* the delay as slips moved it, unclamped (v90a.c, ec_clamp) */
+    /* (0.9.0, #61) the slip watch's (cfg.slip_watch): each decision's DIL count by its
+     * number (m & (V90A_SWR - 1)): y and V90A_SWR_ON | slot << 8 | sign << 7 | Ucode, or 0
+     * when it counted none; a repair takes out what its decisions counted */
+    int32_t    swr_y[V90A_SWR];
+    uint16_t   swr_k[V90A_SWR];
     supnote_t  note;                /* the decision taken last (the supervisor's records; kept
                                        through a retrain's v90a_init) */
+    v90arx_hunt_t rx_hunt;          /* (0.9.0, #29) the receiver's hunt for Rd (v90arx_hunt; at
+                                       the end, every other field where it was) */
 } v90a_t;
 
 void    v90a_init(v90a_t *a, const v90a_cfg *cfg);

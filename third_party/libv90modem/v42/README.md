@@ -6,9 +6,20 @@ callers without error control. `v42.h` describes the endpoint (`v42ec_*`)
 and how it is driven; this file is about the compression half, V.44 above
 all, and lists the readings taken where the Recommendations leave a choice.
 
-Written from the ITU-T texts only (`../refs/itu/`: V.42 03/2002, V.42 bis
+The ITU procedures were written from the ITU-T texts only (`../refs/itu/`: V.42 03/2002, V.42 bis
 01/90, V.44 11/2000). No other modem or compression implementation was
-opened or consulted.
+opened or consulted for those procedures.
+
+For the optional ordinary MNP answer profile, see [MNP class 5](../docs/mnp5.md)
+for the wire references, peer vectors, activation and fallback rules.
+
+Once the endpoint enters async fallback, the receiver accepts an isolated
+V.14 stop-bit deletion. The zero in the stop position starts the next
+character. After a NUL, the receiver waits for that next stop bit before
+delivering both bytes. A second missing stop there counts as one framing
+error and the receiver waits for mark. A short space followed by mark can
+be indistinguishable from a NUL and 0xff. Detection and MNP framing still
+require stop bits. Transmit framing is unchanged.
 
 Portable C99, integer only, no allocation, no OS calls; every object is a
 caller-owned struct with arrays sized by compile-time maxima.
@@ -31,12 +42,12 @@ caller-owned struct with arrays sized by compile-time maxima.
 Last run (x86-64 and ARM, identical check counts; the V.44 and LAPM tests
 also under clang with the address and undefined-behaviour sanitizers):
 
-    test_hdlc: 989 checks, 0 failures
-    test_detect: 1103 checks, 0 failures
+    test_hdlc: 4398 checks, 0 failures
+    test_detect: 1135 checks, 0 failures
     test_comp: 761 checks, 0 failures
-    test_v44: 149078 checks, 0 failures
-    test_lapm: 13964 checks, 0 failures
-    test_v42: 5203 checks, 0 failures
+    test_v44: 149267 checks, 0 failures
+    test_lapm: 13837 checks, 0 failures
+    test_v42: 6240 checks, 0 failures
 
 ## V.44
 

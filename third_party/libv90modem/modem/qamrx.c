@@ -237,9 +237,10 @@ static int produce(qamrx_t *r)
                 if (r->timing_fast) {
                     r->tnext += gn * 256 + r->t_integ;
                 } else {
+                    int32_t lim = r->timing_on == 2 ? ONE24 / 128 : ONE24 / 256;     /* QRX_TWIDE */
                     r->t_integ += gn / 4;
-                    if (r->t_integ > ONE24 / 256) r->t_integ = ONE24 / 256;
-                    if (r->t_integ < -ONE24 / 256) r->t_integ = -ONE24 / 256;
+                    if (r->t_integ > lim) r->t_integ = lim;
+                    if (r->t_integ < -lim) r->t_integ = -lim;
                     r->tnext += gn * 32 + r->t_integ;
                 }
                 r->timing_on = 0;
@@ -301,7 +302,7 @@ void qamrx_update(qamrx_t *r, int32_t dr, int32_t di, int flags, int mu_shift)
     pi = (int32_t)(((int64_t)ei * c + (int64_t)er * s) >> 15);
     r->er = er; r->ei = ei;             /* base-band error, for the timing loop */
     r->dnorm = (int32_t)(dn > 0x7fffffff ? 0x7fffffff : dn);
-    r->timing_on = (flags & QRX_TIMING) != 0;
+    r->timing_on = !(flags & QRX_TIMING) ? 0 : (flags & QRX_TWIDE) ? 2 : 1;
     r->timing_fast = (flags & QRX_TFAST) != 0;
 
     if (flags & QRX_EQ) {
@@ -331,7 +332,6 @@ void qamrx_update(qamrx_t *r, int32_t dr, int32_t di, int flags, int mu_shift)
         r->theta += (uint32_t)(phi * 1043);
     }
     r->theta += r->dcar + (uint32_t)r->freq;
-    if (flags & QRX_COAST) r->tnext += r->t_integ;
 
     /* The equaliser can absorb any timing phase, so the timing loop alone does
      * not pin the taps in place. Every 1024 symbols nudge the sampling instant
@@ -356,7 +356,7 @@ void qamrx_update(qamrx_t *r, int32_t dr, int32_t di, int flags, int mu_shift)
 uint32_t qamrx_clock(const qamrx_t *r, uint32_t samples)
 {
     /* each T/3 output adds step to tnext, each sample takes ONE24 off, and
-     * timing's moves (the loop, the centroid's nudge or glide, QRX_COAST)
+     * timing's moves (the loop, the centroid's nudge or glide, qamrx_coast)
      * the rest; at a symbol the outputs are 3 a symbol (qamrx_tick) */
     return (uint32_t)r->tnext + (samples << 24) - 3u * (uint32_t)r->step * (uint32_t)r->nsym;
 }

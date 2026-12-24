@@ -4,7 +4,9 @@
  * has not trained yet when it counts). How long after a reversed symbol's
  * pulse centre reaches the line it is counted (the 64 T turn-round of 6.1
  * depends on it), over all sampling phases; and what is not AC: our own echo
- * alone, other tones, S, data, noise, a signal too weak. */
+ * alone, other tones, S, data, noise, a signal too weak. And reversals whose
+ * 600 and 3000 Hz turn over at different times (a line with group delay at
+ * the band's edges), and what that rule must not take for one. */
 #include <string.h>
 #include "test.h"
 #include "v32_priv.h"
@@ -75,6 +77,73 @@ static int listen(sig_t *s, v32rx_t *r, long n, int *pure)
     }
     if (pure) *pure = bp;
     return best;
+}
+
+/* AC as its two lines, each turning over once, the one at 3000 Hz `gap`
+ * samples after the one at 600: the reversals counted, and by how many
+ * samples after the first *lat */
+static int split(int gap, int from, int *lat)
+{
+    static v32rx_t r;
+    rng_t g;
+    double a = v32line_rms(-16);       /* each line 3 dB below the pair's level */
+    long n;
+    int rev = 0;
+    v32rx_init(&r, 0, NULL, NULL);
+    rng_seed(&g, 9);
+    *lat = 0;
+    for (n = 0; n < 4000; n++) {
+        double lo = sin(2 * 3.14159265358979 * 600 * (double)n / 8000), hi = sin(2 * 3.14159265358979 * 3000 * (double)n / 8000 + 0.7);
+        if (n >= 2000 + from) lo = -lo;
+        if (n >= 2000 + from + gap) hi = -hi;
+        v32rx_tick(&r, (int16_t)lrint(a * (lo + hi) + v32line_rms(-60) * rng_gauss(&g)));
+        if (r.ac_rev != rev) { if (!rev) *lat = (int)((long)r.ac_rev_t - 2000 - from); rev = r.ac_rev; }
+    }
+    return rev;
+}
+
+/* `n` samples of a 2400 Bd alternation A B A B on hz (A and B a quarter turn
+ * apart), -10 dBm0, noise at noise_dbm0: reversals counted. On 1700 Hz its
+ * lines are 100 Hz off AC's, so against itself 12 symbols back it keeps
+ * turning */
+static int abab(int hz, double noise_dbm0, long n)
+{
+    static v32rx_t r;
+    rng_t g;
+    double a = v32line_rms(-10) * 1.41421356, sp = 0, ph = 0;
+    int q = 0;
+    v32rx_init(&r, 0, NULL, NULL);
+    rng_seed(&g, 9);
+    while (n-- > 0) {
+        double m;
+        sp += 2400 / 8000.0;
+        if (sp >= 1) { sp -= 1; q ^= 1; }
+        m = .5 - .5 * cos(3.14159265358979 * sp);
+        if (!q) m = 1 - m;
+        v32rx_tick(&r, (int16_t)lrint(a * ((1 - m) * cos(ph) - m * sin(ph)) + v32line_rms(noise_dbm0) * rng_gauss(&g)));
+        ph = fmod(ph + 2 * 3.14159265358979 * hz / 8000, 2 * 3.14159265358979);
+    }
+    return r.ac_rev;
+}
+
+/* the answerer's last AC, its 16 T of silence, then S (6.2), under our own AA
+ * echo at -30 dBm0: the reversals counted, which are none. What is left in
+ * the silence, 12 symbols back, is no AC to compare S with */
+static int ac_ends(int delay, double noise_dbm0)
+{
+    static sig_t s;
+    static v32rx_t r;
+    long n;
+    sig_init(&s, V32_TX_AC, 0, -16, -30, delay);
+    s.mode = -1;                       /* (not sig_tick's own CA and AC) */
+    s.sigma = v32line_rms(noise_dbm0);
+    v32rx_init(&r, 0, NULL, NULL);
+    for (n = 0; n < 2000; n++) {
+        v32rx_tick(&r, sig_tick(&s));
+        if (s.nsym == 300) v32tx_set_mode(&s.far, V32_TX_SILENCE);
+        if (s.nsym == 316) v32tx_set_mode(&s.far, V32_TX_S);
+    }
+    return r.ac_rev;
 }
 
 int main(void)
@@ -167,6 +236,30 @@ int main(void)
         listen(&s, &r, 8000, &pure);
         printf("  S alone: pure for %d\n", pure);
         CHECK(pure < 8);
+    }
+
+    printf("600 and 3000 Hz turning over apart (group delay at the band's edges)\n");
+    for (d = 0; d <= 24; d += 4) {
+        int f, l, n1 = 0;
+        lo = 1000; hi = -1000;
+        for (f = 0; f < 10; f++) {
+            if (split(d, f, &l) == 1) n1++;
+            lo = l < lo ? l : lo; hi = l > hi ? l : hi;
+        }
+        printf("  %2d samples apart: counted once in %d of 10, %d to %d samples after the first\n", d, n1, lo, hi);
+        CHECK_EQ_I(n1, 10);
+        CHECK(lo >= V32_AC_LAT - 4 && hi <= V32_AC_LAT + d + 8);     /* late by the gap at most, or little more */
+    }
+    printf("  2400 Bd A B A B on 1700 Hz, 30 s: %d reversals; with noise at -35 dBm0 %d\n", abab(1700, -70, 240000), abab(1700, -35, 240000));
+    CHECK(abab(1700, -70, 240000) <= 1); CHECK(abab(1700, -35, 240000) <= 1);
+    {
+        static const int nz[] = { -75, -60, -50 };
+        int k, n;
+        for (k = 0; k < 3; k++) {
+            for (n = d = 0; d < 10; d++) n += ac_ends(d, nz[k]);
+            printf("  AC, 16 T of silence, S, noise at %d dBm0: %d reversals in 10 sampling phases\n", nz[k], n);
+            CHECK_EQ_I(n, 0);
+        }
     }
     T_REPORT("test_acdet");
 }

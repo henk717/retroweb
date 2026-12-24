@@ -57,6 +57,8 @@ enum {                          /* v92aseq_t.has */
     V92AS_HAS_MOD = 1, V92AS_HAS_FILT = 2, V92AS_HAS_CONST = 4
 };
 
+/* The start of a Phase 4 (after Phase 3, 9.5.2): hunt afresh, nothing
+ * stored. */
 void v92aseq_init(v92aseq_t *s);
 /* One data frame of n descrambled bits. Returns the V92AS_ events of the
  * frame; an SUVd received goes to *suvd (not touched otherwise).
@@ -72,9 +74,6 @@ void v92aseq_init(v92aseq_t *s);
  * (once it holds the moduli and the constellations) or v92_filt_check
  * (once it holds the filters). */
 int  v92aseq_frame(v92aseq_t *s, const uint8_t *bits, int n, v92_suvd_t *suvd, v92_cpd_t *cpd);
-/* The start of a Phase 4 (after Phase 3, 9.5.2): hunt afresh, nothing
- * stored. */
-void v92aseq_phase4(v92aseq_t *s);
 /* The start of a rate renegotiation's Phase 4 (9.8): hunt afresh; the
  * stored CPd is kept, a CPd there carrying only what changed. */
 void v92aseq_restart(v92aseq_t *s);

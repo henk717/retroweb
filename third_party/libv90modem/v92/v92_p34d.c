@@ -4,7 +4,9 @@
 #include "clock.h"
 #include "v90_pcm.h"
 #include "fixmath.h"
+#include "compiler.h"
 #include "v92_mod.h"
+#include "../modem/sup92.h"
 
 #define MS(ms) ((int32_t)(ms) * 8)
 
@@ -25,6 +27,7 @@
 
 /* time limits */
 #define T_RU_MS        6000     /* INFO1a to Ru: 70 ms nominal */
+#define T_RU_SIL_MS    70       /* ... the caller's silence: Tone A is listened for after it */
 #define T_JA_MS        6000     /* 9.5.1.2.1: 4500 ms + round trip from the end of INFO1a */
 #define T_SU_MS        5100     /* 9.5.1.2.2, from the start of TRN1d, plus a round trip */
 #define T_TRAIN_MS     8000     /* 9.5.2.1.11: CPt within 5000 ms of Su-bar */
@@ -40,15 +43,13 @@
 #define SUVD_HOLD_MS   2500     /* SUVd at the latest so long into Phase 4, the design done or not */
 #define T_PACE_MS      2500     /* more for each sample the design waits between steps */
 
-#define RENEG_DROP     2        /* reneg_ours: ours, to drop the upstream rate */
 
 #define UP_UNITY       16384    /* up_scale of a caller at the level designed for */
 
 #define ON_WIN         512      /* the decisions' watch: symbols a window (64 ms), a power of 2 */
-#define ON_HIST        16       /* windows it remembers (1 s) */
-#define ON_BAD         5        /* ... off the points, of those, for "no caller" */
-#define ON_MILD        8        /* ... under 13/16 near the points, of those, for a one step drop
-                                   (T21.10, 0.8.0) */
+#define ON_HIST        16       /* windows it remembers (1 s); how many of them off the points
+                                   or under 13/16 near them ask for a drop is the
+                                   supervisor's rule (modem/sup92.h SUP92_ON_BAD, _MILD) */
 #define DN_FOLD        3        /* the data mode noise: a window's mean an eighth into the mean (0.5 s) */
 #define DN_E_MAX       2047u    /* a decision's error counts up to this: ON_WIN of its square fit 32 bits */
 /* v92d_t.on_win: the count in bits 0:9, the windows in 10:25, a window begun in 26, the
@@ -56,8 +57,10 @@
 typedef char on_win_fits[ON_WIN < 1024 && ON_HIST <= 16 && ON_HIST < 32 && (CLK_REBASE & (ON_WIN - 1)) == 0 ? 1 : -1];
 
 #define CD_BLOCK       80       /* carrier watch: 10 ms */
-#define CD_BLOCKS      50       /* about half a second without signal in data mode */
+#define CD_BLOCKS      250      /* 2.5 s without signal in data mode, as V34UP_LOSS_MS (half a second until 0.9.9) */
 #define CD_SHIFT       6        /* "without": 18 dB under the power of B1u */
+#define QUIET_BACK     (3 * CD_BLOCK)   /* the baseline of before a silence: samples back (under 256) */
+#define QUIET_HOLD     3        /* blocks, the one the signal is back in included: over V92_DEC_DELAY symbols after it */
 #define CD_LINE_SHIFT  5        /* the line's squares are summed >> 5: 80 of 2^30 fit 32 bits */
 #define LINE_IDLE      8        /* |line| up to this is the idle code (A-law 0xD5, 0x55: +-8; mu-law: 0) */
 #define LINE_IDLE_RUN  24       /* ... for 4 periods of Ru: nobody sends Ru, whatever the detector reads */
@@ -93,6 +96,7 @@ int v92d_init(v92d_t *p, const v92d_cfg *cfg)
     p->state = V92D_WAIT_RU;
     r = v90tx_init(&p->tx, cfg->alaw, cfg->uinfo);
     ec_init(&p->ec); p->ec_mu = -1;
+    p->b1u_fit = -1;
     tonedet_init(&p->tone_a, TONEDET_2400);     /* Tone A for more than 50 ms (9.7.1.2) */
     v92_p6_init(&p->p6);
     /* Table 21: Jd as in V.90 with bits 47 and 48 zero */
@@ -106,6 +110,8 @@ int v92d_init(v92d_t *p, const v92d_cfg *cfg)
 }
 
 /* ---- data mode receiver ---- */
+
+static void hd_word(v92hd_t *h, uint32_t w, int nb);
 
 static void put_data(void *user, int bit)
 {
@@ -123,8 +129,9 @@ static void put_data(void *user, int bit)
              * lets an error late in frame 3 spill into frame 4, which is
              * then rejected, so the window is effectively slightly under 3
              * frames. It does not move the frame boundary or leak training
-             * bits. */
-            if (p->b1_bad > 8 && (p->in_reneg || p->b1_bad_tail)) fail(p, V92D_ERR_B1);
+             * bits. After a rate renegotiation as at start-up: a USR Courier
+             * (3453C) sends the burst at both. */
+            if (p->b1_bad > 8 && p->b1_bad_tail) fail(p, V92D_ERR_B1);
             else {
                 /* the carrier watch's reference: the power B1u came with
                  * (which points the moduli use is not ours to guess) */
@@ -138,6 +145,38 @@ static void put_data(void *user, int bit)
          * decoder makes of silence is not data) */
         p->cfg.putbit(p->cfg.user, bit);
     }
+}
+
+/* v92_dec's frame(): a data frame's bits to put_data one by one and, if
+ * put_data gives them to the host in data mode, to the bits watch 32 at a
+ * time. (Whether it does is the same for every bit of a frame: B1u is
+ * whole data frames and never data mode, and the rest does not change
+ * inside one. Should the host's putbit leave data mode, the watch starts
+ * again in the next.) */
+static void put_frame(void *user, const uint8_t *bits, int nbits)
+{
+    v92d_t *p = (v92d_t *)user;
+    int watch = p->state == V92D_DATA && p->b1_left <= 0 && p->rx_ready && p->cfg.putbit && !p->cd_quiet;
+    int n, j;
+    for (n = 0; n < nbits; n += 32) {
+        int e = nbits - n < 32 ? nbits - n : 32;
+        uint32_t w = 0;                         /* bit 0 the first */
+        for (j = 0; j < e; j++) {
+            int b = bits[n + j];
+            put_data(p, b);
+            w = w >> 1 | (uint32_t)b << 31;
+        }
+        if (watch) hd_word(&p->sbits.dm.hd, w >> (32 - e), e);
+    }
+}
+
+/* the upstream decoder from its first symbol on, a data frame at a time to
+ * put_frame */
+static int dec_init(v92d_t *p, const v92_map_t *m)
+{
+    if (v92_dec_init(&p->dec, m, put_data, p) != 0) return -1;
+    v92_dec_set_frame(&p->dec, put_frame);
+    return 0;
 }
 
 /* CLK_REBASE_AT samples of the training receiver's clock (trn.k) in data
@@ -155,7 +194,7 @@ static void rebase(v92d_t *p)
 /* E2u is over: symbol m is the first of B1u */
 static void upstream_start(v92d_t *p, int32_t m)
 {
-    if (p->dsn_state != 2 || v92_dec_init(&p->dec, &p->cpd.map, put_data, p) != 0) { fail(p, V92D_ERR_B1); return; }
+    if (p->dsn_state != 2 || dec_init(p, &p->cpd.map) != 0) { fail(p, V92D_ERR_B1); return; }
     v92_dec_any_start(&p->dec);
     p->base_q4 = 0; p->up_scale = 0;
     p->up_equalized = 0;
@@ -164,7 +203,8 @@ static void upstream_start(v92d_t *p, int32_t m)
     p->b1_left = (int32_t)V92_B1U_FRAMES * p->cpd.map.K; p->b1_bad = p->b1_bad_tail = 0;
     p->b1_sym = 0; p->b1_leads = 0; p->b1_zero = 0;
     p->up_rate = V92_UP_BPS(p->cpd.drn);
-    p->bad_seen = 0; p->q_bad = 0; p->on_win = 0; p->on_mild = 0; p->on_mild_n = 0;
+    p->bad_seen = 0; p->bad_kept = 0; p->bad_hold = 0; p->bad_at[0] = p->bad_at[1] = 0;
+    p->q_bad = 0; p->on_win = 0; p->on_mild = 0; p->on_mild_n = 0;
     memset(&p->acc.dn, 0, sizeof p->acc.dn);
     p->rx_on = 1;
     p->trn_on = 2;
@@ -188,7 +228,7 @@ static void b1u_lead(v92d_t *p, int16_t y)
     if (v92_eta_to_k(m, i, y < 0 ? -j - 1 : j) == 0) p->b1_zero++;
     if (++p->b1_sym < V92_DFRAME) return;
     if (p->b1_zero < V92_DFRAME - 2 || p->b1_leads >= V92D_B1U_LEAD) { p->b1_sym = -1; return; }
-    if (v92_dec_init(&p->dec, m, put_data, p) != 0) { fail(p, V92D_ERR_B1); return; }
+    if (dec_init(p, m) != 0) { fail(p, V92D_ERR_B1); return; }
     v92_dec_any_start(&p->dec);
     p->m_b1u += V92_DFRAME;
     p->b1_left = (int32_t)V92_B1U_FRAMES * m->K; p->b1_bad = p->b1_bad_tail = 0;
@@ -399,13 +439,14 @@ static int32_t up_search(const v92_map_t *m, const v92_trn_t *t, int32_t k, int3
     return best;
 }
 
-int32_t v92d_up_scale(const v92_map_t *m, const v92_trn_t *t, int32_t k0, uint32_t eu2)
+int32_t v92d_up_scale(const v92_map_t *m, const v92_trn_t *t, int32_t k0, uint32_t eu2, int *fit)
 {
     uint64_t pw = 0, ex;
     int32_t c, lo, hi, j;
-    int f1, fc, ff;
+    int f1, fc, ff, unused;
 
-    f1 = up_fit(m, t, k0, UP_UNITY, 1);
+    if (!fit) fit = &unused;
+    *fit = f1 = up_fit(m, t, k0, UP_UNITY, 1);
     if (f1 >= V92D_UP_EST - V92D_UP_EST / 8) return UP_UNITY;
     for (j = 0; j < V92D_UP_EST; j++) {
         int32_t s = v92_trn_sample(t, k0 + j);
@@ -425,8 +466,17 @@ int32_t v92d_up_scale(const v92_map_t *m, const v92_trn_t *t, int32_t k0, uint32
     c = up_search(m, t, k0, c - c / 4, 15, 41, 3, lo, hi, &fc);
     if (fc < 0) return UP_UNITY;
     c = up_search(m, t, k0, c - c * 3 / 100, 7, 10, 1, lo, hi, &ff);
+    if (ff > f1) *fit = ff;
     if (ff < V92D_UP_EST * 3 / 4 || ff <= f1 + V92D_UP_EST / 8) return UP_UNITY;
     return c;
+}
+
+/* the B1u gate (v92_p34d.h V92D_B1U_MIN, V92D_B1U_REJECT): shut on this
+ * start-up's B1u with this fit (-1 not measured: only the bench's switch
+ * shuts it then). A renegotiation's B1u is never gated */
+static int b1u_shut(const v92d_t *p, int fit)
+{
+    return !p->in_reneg && (V92D_B1U_REJECT || (fit >= 0 && fit < V92D_B1U_MIN));
 }
 
 /* V92D_UP_EST symbols of B1u are in from sample k0 on: measure, and if the
@@ -434,15 +484,20 @@ int32_t v92d_up_scale(const v92_map_t *m, const v92_trn_t *t, int32_t k0, uint32
 static void up_measure(v92d_t *p, int32_t k0)
 {
     int32_t c;
+    int fit;
 
     p->up_scale = UP_UNITY;
-    if (p->trn.k - k0 > 255 || p->dsn.i <= 0) return;     /* (cannot happen) */
+    if (p->trn.k - k0 > 255 || p->dsn.i <= 0) {         /* (cannot happen) */
+        if (b1u_shut(p, -1)) fail(p, V92D_ERR_B1_FIT);
+        return;
+    }
     /* The fit has been validated only for 24 kbit/s companded A-law starts
      * after the caller's extra lead frame. Leave other starts on the
      * existing gain estimator. */
     if (!p->in_reneg && p->cfg.alaw && !p->cfg.rx_linear &&
         p->up_rate == 24000 && p->b1_leads && eq_fit(p, k0)) {
-        if (v92_dec_init(&p->dec, &p->cpd.map, put_data, p) != 0) { fail(p, V92D_ERR_B1); return; }
+        if (b1u_shut(p, -1)) { fail(p, V92D_ERR_B1_FIT); return; }
+        if (dec_init(p, &p->cpd.map) != 0) { fail(p, V92D_ERR_B1); return; }
         v92_dec_any_start(&p->dec);
         p->up_equalized = 1;
         p->data_k = k0;
@@ -452,12 +507,16 @@ static void up_measure(v92d_t *p, int32_t k0)
     }
     /* E[u^2] of the design's trial, linear^2 */
     c = v92d_up_scale(&p->cpd.map, &p->trn, k0,
-                      (uint32_t)(((uint64_t)p->dsn.usum << 14) / (uint32_t)p->dsn.i));
+                      (uint32_t)(((uint64_t)p->dsn.usum << 14) / (uint32_t)p->dsn.i), &fit);
+    if (!p->in_reneg) p->b1u_fit = (int16_t)fit;
+    /* a start-up whose B1u sits on no scale's points has no PCM upstream:
+     * V.90 after the retrain */
+    if (b1u_shut(p, fit)) { fail(p, V92D_ERR_B1_FIT); return; }
     if (c == UP_UNITY) return;
     /* the caller is off the designed level: B1u again from its first symbol
      * (and its leading data frames of Ki = 0 looked for again) */
     if (p->trn.k - (k0 - V92_DFRAME * p->b1_leads) > 255) return;
-    if (v92_dec_init(&p->dec, &p->cpd.map, put_data, p) != 0) { fail(p, V92D_ERR_B1); return; }
+    if (dec_init(p, &p->cpd.map) != 0) { fail(p, V92D_ERR_B1); return; }
     v92_dec_any_start(&p->dec);
     p->up_scale = c;
     p->m_b1u -= V92_DFRAME * p->b1_leads;
@@ -476,6 +535,26 @@ static void seq_reset(v92d_t *p, int want)
     p->fn = 0; p->sh.ones = 0; p->zeros = 0; p->want = want; p->after_seq = -1;
 }
 
+static void build_suvd(v92d_t *p);
+
+/* an SUVu of Phase 4. Asking for silence counts in a rate renegotiation
+ * whose SUVus have not come without it (V92D_SIL_*); while that goes on an
+ * acknowledge is of our SUVd', not of a CPd */
+static void on_suvu(v92d_t *p, const v92_suvu_t *s)
+{
+    int on = p->sil > V92D_SIL_NONE && p->sil < V92D_SIL_DONE;
+    if (s->silence && (on || (p->sil == V92D_SIL_NONE && p->in_reneg && !p->clearing && !p->got_suvu))) {
+        if (!on) { p->sil = V92D_SIL_ASKED; build_suvd(p); }
+        if (s->ack && p->sil == V92D_SIL_ASKED) p->sil = V92D_SIL_ACKED;
+        return;
+    }
+    /* the bit clear: the silence is over, or (our Ed not sent yet: its E2u
+     * was missed) no longer wanted */
+    if (on) p->sil = p->sil >= V92D_SIL_ON ? V92D_SIL_OVER : V92D_SIL_DONE;
+    p->got_suvu = 1;
+    if (s->ack && !on) p->got_ack = 1;
+}
+
 static void on_cpt(v92d_t *p)
 {
     v90_cp_t cp;
@@ -488,15 +567,44 @@ static void on_cpt(v92d_t *p)
     else (void)v90tx_select(&p->tx, V90TX_RI_BAR);
 }
 
+/* a CPu's or CPus's parameters are in the transmitter */
+static void cpu_taken(v92d_t *p, int drn, int ack)
+{
+    if (p->sil > V92D_SIL_NONE && p->sil < V92D_SIL_DONE) {     /* past the silence: its SUVu was missed */
+        p->sil = p->sil >= V92D_SIL_ON ? V92D_SIL_OVER : V92D_SIL_DONE;
+        p->got_suvu = 1;
+    }
+    p->got_cpu = 1;
+    if (ack) p->got_ack = 1;
+    p->down_rate = (drn + 20) * 8000 / 6;
+}
+
 static void on_cpu(v92d_t *p)
 {
     v90_cp_t cp;
     if (p->cpx.drn == 0) { fail(p, V92D_ERR_CLEARDOWN); return; }          /* 9.11 */
     v92_cpu_to_v90(&p->cpx, &cp);
     if (v90tx_load_cp(&p->tx, &cp) != 0) { fail(p, V92D_ERR_CPU); return; }
-    p->got_cpu = 1;
-    if (p->cpx.ack) p->got_ack = 1;
-    p->down_rate = (p->cpx.drn + 20) * 8000 / 6;
+    cpu_taken(p, p->cpx.drn, p->cpx.ack);
+}
+
+/* CPus (8.7.3): our modulation parameters stay those of the last CPu, with
+ * the rate it names. They are in the transmitter's data map (cpx is no place
+ * to look: a damaged CPu clears it). 0: refused, in a start-up (no CPu came
+ * before it) or for a rate the constellations do not carry */
+static int on_cpus(v92d_t *p, const v92_cpus_t *c)
+{
+    v90_map_t m;
+    int K;
+    if (!p->in_reneg) return 0;
+    if (c->drn == 0) { fail(p, V92D_ERR_CLEARDOWN); return 1; }            /* 9.11 */
+    m = p->tx.map[V90TX_MAP_DATA];
+    K = c->drn + 20 - (6 - m.Sr);
+    if (c->drn > 22 || K < 15 || K > 39) return 0;                          /* as v90_map_from_cp */
+    m.K = (uint8_t)K;
+    if (v90tx_set_map(&p->tx, V90TX_MAP_DATA, &m) != 0) return 0;
+    cpu_taken(p, c->drn, c->ack);
+    return 1;
 }
 
 /* a complete candidate may be in fbuf: 1 = taken, 0 = need more, -1 = not one */
@@ -518,12 +626,16 @@ static int seq_try(v92d_t *p)
         if (kind == V92_UP_SUVU) {
             v92_suvu_t s;
             r = v92_suvu_parse(p->fbuf, p->fn, 24, &s);
-            if (r > 0) { p->got_suvu = 1; if (s.ack) p->got_ack = 1; }
+            if (r > 0) on_suvu(p, &s);
         } else if (kind == V92_UP_CPU) {
             r = v92_cpu_parse(p->fbuf, p->fn, 24, &p->cpx);
             if (r > 0) on_cpu(p);
+        } else if (kind == V92_UP_CPUS) {
+            v92_cpus_t c;
+            r = v92_cpus_parse(p->fbuf, p->fn, 24, &c);
+            if (r > 0 && !on_cpus(p, &c)) r = V92_ERR_RANGE;
         } else {
-            r = V92_ERR_RANGE;                  /* CPus: fast parameter exchange only */
+            r = V92_ERR_RANGE;
         }
     }
     return r > 0 ? 1 : r == V92_ERR_SHORT ? 0 : -1;
@@ -541,6 +653,10 @@ static void seq_bit(v92d_t *p, int bit, int32_t m, int last_of_symbol)
             if (p->want == W_CPT) {
                 p->got_e1u = 1;
                 p->m_trn2u = m + 1;
+            } else if (p->sil > V92D_SIL_NONE && p->sil < V92D_SIL_DONE) {
+                /* 9.8.2.1.4: E2u, then TRN2u again (its scrambler from zero) */
+                if (p->sil == V92D_SIL_ASKED) p->sil = V92D_SIL_ACKED;
+                v92_ml_init(&p->ml, p->jp.pt8_reneg, p->ml.last);
             } else if (p->want == W_PH4) {
                 p->got_e2u = 1;
                 if (!p->clearing) upstream_start(p, m + 1);     /* (drn = 0: no data follows) */
@@ -625,8 +741,8 @@ static void build_suvd(v92d_t *p)
     for (a = 0; a < 2; a++) {
         v92_suvd_t s;
         s.silence = 0; s.ack = (uint8_t)a;
-        n = v92_suvd_build(&s, D, p->sbits);
-        v90_pack_bits(p->sbits, n, p->xsuvd[a]);
+        n = v92_suvd_build(&s, D, p->sbits.b);
+        v90_pack_bits(p->sbits.b, n, p->xsuvd[a]);
         (void)v90tx_set_xseq(&p->tx, a ? V90TX_XSEQ_SUVD_ACK : V90TX_XSEQ_SUVD, p->xsuvd[a], n);
     }
 }
@@ -638,9 +754,9 @@ static void build_seqs(v92d_t *p)
     for (a = 0; a < 2; a++) {
         v92_cpd_t *c = &p->cpd;
         c->ack = (uint8_t)a;
-        n = v92_cpd_build(c, D, p->sbits);
+        n = v92_cpd_build(c, D, p->sbits.b);
         if (n <= 0 || n > V92D_SBUF) { fail(p, V92D_ERR_DESIGN); return; }
-        v90_pack_bits(p->sbits, n, p->xcpd[a]);
+        v90_pack_bits(p->sbits.b, n, p->xcpd[a]);
         (void)v90tx_set_xseq(&p->tx, a ? V90TX_XSEQ_CPD_ACK : V90TX_XSEQ_CPD, p->xcpd[a], n);
         p->ncpd = n;
     }
@@ -731,7 +847,8 @@ static int32_t base_step(const v92d_t *p, int32_t e, int32_t tent, v92_row_t r, 
  * designed for (T21.10, 0.8.0): 14 or 15 of 16 on the simulator's lines at
  * the rates they train to, 11 to 13 once their noise has risen 5 dB (a bit
  * in 700 to 11000 wrong), 7 to 13 at 10 dB (2 to 41 % wrong); its count
- * of the last ON_HIST is on_mild_n (tick_data: ON_MILD). */
+ * of the last ON_HIST is on_mild_n (the supervisor's SUP92_ON_MILD,
+ * modem/sup92.h). */
 static void on_watch(v92d_t *p, int32_t e, int32_t tent, v92_row_t r, int eta)
 {
     int lc = r.lc;
@@ -813,6 +930,207 @@ static int on_bad(const v92d_t *p)
     return (int)(p->on_win >> 27);
 }
 
+/* ---- (0.9.0, #68) the slip watch (cfg.up_slip; v92d_t.sbits.dm.slip, v92_p34d.h) ---- */
+
+static void slip_init(v92d_t *p)
+{
+    v92slip_t *s = &p->sbits.dm.slip;
+    memset(s, 0, sizeof *s);
+    s->err_prev = p->dec.err_avg;
+    s->bad_seen = p->dec.bad_frames;
+    s->hold = V92D_SL_TEST;
+}
+
+int v92d_same_fit(const v92_map_t *m, int a, int b)
+{
+    int j, d = ((b - a) % V92_CFRAME + V92_CFRAME) % V92_CFRAME;
+    if ((b - a) % V92_TFRAME) return 0;
+    for (j = 0; j < V92_CFRAME; j++)
+        if (m->cidx[j] != m->cidx[(j + d) % V92_CFRAME]) return 0;
+    return 1;
+}
+
+/* (#150) the numberings in the order they are tried, nearest the one in
+ * use first: of numberings that fit alike, the first is taken */
+static const int8_t sl_order[V92D_SL_MAX - V92D_SL_MIN + 1] = { 0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6 };
+typedef char sl_order_check[sizeof sl_order == V92_DFRAME && V92D_SL_MAX - V92D_SL_MIN + 1 == V92_DFRAME ? 1 : -1];
+
+int v92d_slip_pick(const v92_map_t *m, const uint32_t *f)
+{
+    int j, b = 0;
+    uint32_t fb = f[-V92D_SL_MIN];
+    for (j = 1; j < V92_DFRAME; j++)
+        if (f[sl_order[j] - V92D_SL_MIN] < fb) { b = sl_order[j]; fb = f[b - V92D_SL_MIN]; }
+    /* the numbering in use fits as well as any: no slip the fit can see */
+    if (b == 0 || v92d_same_fit(m, 0, b)) return 0;
+    /* a slip: clearly better than every numbering it can be told from */
+    for (j = V92D_SL_MIN; j <= V92D_SL_MAX; j++)
+        if (!v92d_same_fit(m, b, j) && (uint64_t)fb * 8 >= (uint64_t)f[j - V92D_SL_MIN] * 7) return 0;
+    return b;
+}
+
+/* The test, after the symbol just taken (data_k - 1): the last
+ * V92D_SL_TEST symbols as the decoder took them (the baseline each was
+ * taken against is in trn.sb), fitted to the code numbered as they were
+ * and (#150) in each other numbering of the data frame, V92D_SL_MIN to
+ * V92D_SL_MAX symbols on (one fit for the numberings the fit cannot tell
+ * apart). Returns d, the symbols the line has moved on (d > 0: samples
+ * dropped, d < 0: repeated), 0 when no numbering fits clearly better
+ * (v92d_slip_pick). Simulation (0.9.0, the numberings a symbol either way
+ * alone), V.92 at 32000 to 41333 bit/s. Without a slip (a test at every
+ * window, 20 s on each of seven profiles, 2600 tests): the better of the
+ * two 0.95 of the numbering in use at the least (the late profile), 1.16
+ * elsewhere. After one (60 s on four drifts, the upstream alone, 118
+ * tests): the numbering a symbol over 0.26 to 0.94 of the one in use and
+ * at most 0.82 of the other; three over 7/8, each with the slip half a
+ * window back, taken a window later */
+static int slip_test(const v92d_t *p)
+{
+    int32_t y[V92D_SL_TEST], k0 = p->data_k - V92D_SL_TEST;
+    int j, d, e, i0 = ((int)p->dec.i_in - V92D_SL_TEST % V92_DFRAME + V92_DFRAME) % V92_DFRAME;
+    uint32_t f[V92_DFRAME];
+    for (j = 0; j < V92D_SL_TEST; j++) {
+        int32_t k = k0 + j;
+        y[j] = up_sample(p, k, v92_trn_sample(&p->trn, k)) - p->trn.sb[k & 255];
+    }
+    for (d = V92D_SL_MIN; d <= V92D_SL_MAX; d++) {
+        for (e = V92D_SL_MIN; e < d && !v92d_same_fit(p->dec.map, e, d); e++) continue;
+        f[d - V92D_SL_MIN] = e < d ? f[e - V92D_SL_MIN]
+                                   : v92_dec_fit(&p->dec, y, V92D_SL_TEST, (i0 + d + V92_DFRAME) % V92_DFRAME);
+    }
+    return v92d_slip_pick(p->dec.map, f);
+}
+
+/* the decoder moved d symbols on, an erasure in the place of each sample
+ * the line dropped (d > 0), or back, each sample it repeated left out (d <
+ * 0; its baseline kept for ru_heard as the others') */
+static void slip_move(v92d_t *p, int d)
+{
+    for (; d > 0; d--) v92_dec_erase(&p->dec);
+    for (; d < 0; d++) { p->trn.sb[p->data_k & 255] = (int16_t)(p->base_q4 >> 4); p->data_k++; }
+}
+
+/* the watch, after each symbol the decoder took in data mode: the best
+ * path's gain over the trellis frame it ended (if it ended one), at a
+ * window's end its mean, the test and the repair */
+static void slip_watch(v92d_t *p)
+{
+    v92slip_t *s = &p->sbits.dm.slip;
+    uint32_t ea = p->dec.err_avg, g, m;
+    int f, rise, bad;
+    if (s->hold > 0) s->hold--;
+    if (p->dec.i_in % V92_TFRAME) { s->err_prev = ea; return; }
+    /* err_avg = err_prev - err_prev / 64 + the frame's gain */
+    g = ea - s->err_prev + (s->err_prev >> 6);
+    s->err_prev = ea;
+    if (g > ((uint32_t)1 << 25)) g = (uint32_t)1 << 25;
+    s->sum += g;
+    if (++s->n < V92D_SL_WIN) return;
+    m = s->sum / (V92D_SL_WIN / 16);            /* Q4 */
+    s->sum = 0; s->n = 0;
+    if (!s->calm) { s->calm = m; return; }
+    rise = m > s->calm + s->calm / 2 + (32 << 4);
+    bad = p->dec.bad_frames != s->bad_seen;
+    s->bad_seen = p->dec.bad_frames;
+    if (!rise) { s->calm = s->calm - (s->calm >> 3) + (m >> 3); s->tries = 0; }
+    if (s->hold > 0 || (!rise && !bad)) return;
+    f = slip_test(p);
+    if (f == 0) {
+        /* a rise that no numbering explains: after V92D_SL_TRIES windows
+         * in a row it is the line's new level */
+        if (rise && ++s->tries >= V92D_SL_TRIES) { s->calm = m; s->tries = 0; }
+        return;
+    }
+    slip_move(p, f);
+    s->err_prev = p->dec.err_avg;
+    s->hold = V92D_SL_TEST; s->tries = 0;
+    supnote(&p->note, SUPR_V92D_SLIP, SUPA_REPAIR, CEV_FRAMES, 0);
+}
+
+/* ---- (#150) the bits watch (v92d_t.sbits.dm.hd, v92_p34d.h) ---- */
+
+static void hd_init(v92d_t *p)
+{
+    v92hd_t *h = &p->sbits.dm.hd;
+    memset(h, 0, sizeof *h);
+    h->flag_z = V92D_HD_FAR;
+}
+
+/* a run of n ones (6 or more) just closed by the zero counted z this
+ * second: a flag, an illegal run or a marking idle */
+static void hd_run(v92hd_t *h, uint32_t n, int32_t z)
+{
+    if (n == 6) {
+        /* contiguous with the last flag when only its closing zero, or one
+         * more, lies between: any other run between puts 3 bits or more */
+        int contig = h->fill && z - 6 - h->flag_z <= 2;
+        h->fill = (uint8_t)(contig ? (h->fill < 255 ? h->fill + 1 : 255) : 1);
+        h->flag_z = z;
+        if (h->fill >= V92D_HD_FILL) h->life = h->filled = 1;
+    } else if (n < 15) {
+        if (h->ill < 0xFFFF) h->ill++;
+    } else if (n >= V92D_HD_MARK) h->life = 1;
+}
+
+/* trailing zeros of x, 0 to 31; x must not be 0 */
+static inline int hd_ctz(uint32_t x) { return 31 - V90M_CLZ32(x & (0u - x)); }
+
+/* nb (1 to 32) delivered bits, bit 0 of w the first: the count and the run
+ * of ones under way (s's halves), each run of 6 or more to hd_run as the
+ * zero that ends it, in their order. Only zeros with 6 ones before them in
+ * w are looked at one by one, and the first zero, whose run may have begun
+ * before w. */
+static void hd_word(v92hd_t *h, uint32_t w, int nb)
+{
+    uint32_t cnt = h->s >> 16, run = h->s & 0xFFFFu;
+    uint32_t z = ~w & (0xFFFFFFFFu >> (32 - nb));      /* the zeros */
+    uint32_t a, b, e;
+    int p0, pl;
+
+    if (!z) { h->s += ((uint32_t)nb << 16) + (uint32_t)nb; return; }
+    p0 = hd_ctz(z);
+    pl = 31 - V90M_CLZ32(z);
+    if (run + (uint32_t)p0 >= 6) hd_run(h, run + (uint32_t)p0, (int32_t)(cnt + (uint32_t)p0 + 1));
+    /* e: the zeros after the first with bits j-1 to j-6 all ones */
+    a = w << 1; b = a & (a << 1);
+    e = z & b & (b << 2) & (b << 4) & ~((uint32_t)1 << p0);
+    while (e) {
+        int j = hd_ctz(e), r = 31 - V90M_CLZ32(z & (((uint32_t)1 << j) - 1));
+        hd_run(h, (uint32_t)(j - r - 1), (int32_t)(cnt + (uint32_t)j + 1));
+        e &= e - 1;
+    }
+    h->s = (cnt + (uint32_t)nb) << 16 | (uint32_t)(nb - 1 - pl);
+}
+
+int v92d__garbled(v92d_t *p)
+{
+    v92hd_t *h = &p->sbits.dm.hd;
+    uint32_t bits = h->s >> 16, run = h->s & 0xFFFFu;
+    int g = 0;
+    if (run >= V92D_HD_MARK) h->life = 1;       /* a marking idle still going */
+    if (!h->armed) h->armed = (uint8_t)(h->ill == 0 && h->filled);
+    else g = !h->life && bits && (uint64_t)h->ill * V92D_HD_GARBLED >= bits;
+    /* the next second's count from 0, the run under way kept (to 1024: a
+     * marking idle all the same), the last flag's zero counted back */
+    h->s = run < 1024 ? run : 1024;
+    h->flag_z = h->flag_z - (int32_t)bits > V92D_HD_FAR ? h->flag_z - (int32_t)bits : V92D_HD_FAR;
+    h->ill = 0; h->life = 0; h->filled = 0;
+    h->q = (uint8_t)(g ? (h->q < 255 ? h->q + 1 : 255) : 0);
+    return h->q;
+}
+
+int v92d__try_frame(v92d_t *p)
+{
+    v92slip_t *s = &p->sbits.dm.slip;
+    if (!p->cfg.up_slip || !v92d_same_fit(p->dec.map, 0, V92_TFRAME)) return 0;
+    slip_move(p, V92_TFRAME);
+    /* the slip watch as after a repair of its own */
+    s->err_prev = p->dec.err_avg;
+    s->hold = V92D_SL_TEST; s->tries = 0;
+    supnote(&p->note, SUPR_V92D_SLIP, SUPA_REPAIR, CEV_FRAMES, 0);
+    return 1;
+}
+
 static void design_start(v92d_t *p)
 {
     v92_dsn_cfg c;
@@ -833,7 +1151,7 @@ static void design_start(v92d_t *p)
     c.ltot = (uint16_t)p->cfg.ltot; c.lmax = (uint16_t)p->cfg.lmax;
     c.rates = p->ja.rates;
     c.max_rate = p->cfg.max_up_rate;
-    if (p->reneg_ours == RENEG_DROP && p->up_rate) {
+    if (p->reneg_ours == V92D_OURS_DROP && p->up_rate) {
         /* our rate drop: one step below the rate in use (which carries the
          * earlier drops already); other renegotiations have no such ceiling.
          * Its design takes the noise data mode measured when that is more
@@ -845,7 +1163,15 @@ static void design_start(v92d_t *p)
         if (!c.max_rate || lim < c.max_rate) c.max_rate = lim;
         if (nd > c.noise) c.noise = nd;
     }
+    /* (0.9.0, #31) our raise after a drop (modem/sup92d.c), asked for once
+     * data mode measures the line within 1 dB of the start-up's noise: the
+     * rate before the drops its ceiling, the start-up's noise as for the
+     * caller's renegotiations (data mode's measure carries the residual
+     * interference the design adds again by itself: on it, RMS 80's 32000
+     * came back as 30666) */
+    if (p->reneg_ours == V92D_OURS_UP && (!c.max_rate || p->up_from < c.max_rate)) c.max_rate = p->up_from;
     c.kappa_q4 = p->cfg.kappa_q4;
+    c.lc_cap = p->cfg.up_lc_cap;
     v92_dsn_start(&p->dsn, &c);
     p->dsn_state = 1;
     /* the design has its copy: the estimator's work is not needed until the
@@ -914,20 +1240,20 @@ static void reneg_begin(v92d_t *p, int ours)
     p->tx_ready = 0; if (!ours) p->rx_ready = 0;
     p->in_reneg = 1; p->reneg_ours = ours; p->revs = 0;
     p->got_suvu = p->got_cpu = p->got_ack = p->got_e2u = 0;
+    p->sil = V92D_SIL_NONE;
     p->cpd_sent = 0; p->t_cpd = 0;
     p->dsn_state = 0;
     if (ours) (void)v90tx_select(&p->tx, V90TX_RD);     /* on the next data frame boundary */
     enter(p, V92D_RENEG);
 }
 
-/* the upstream does not hold its rate: one step down, or a retrain from
- * the lowest */
-static void rate_drop(v92d_t *p)
-{
-    p->rate_drops++;
-    if (p->up_rate - 4000 < 24000) { retrain(p, WHY_RX_ERRORS); p->up_floor = 1; }
-    else reneg_begin(p, RENEG_DROP);
-}
+/* what the supervisor's rules (modem/sup92d.c) have the engine do, and
+ * the measure they take */
+void v92d__rate_down(v92d_t *p) { reneg_begin(p, V92D_OURS_DROP); }
+void v92d__retrain(v92d_t *p, int ours) { retrain(p, ours); }
+void v92d__fail(v92d_t *p, int err) { fail(p, err); }
+uint32_t v92d__dn_noise(const v92d_t *p) { return dn_noise(p); }
+void v92d__raise(v92d_t *p) { reneg_begin(p, V92D_OURS_UP); }
 
 /* the caller's Ru has just turned into Ru-bar: TRN2u is 24 symbols away */
 static void reneg_resume(v92d_t *p)
@@ -960,8 +1286,37 @@ static int line_idle(v92d_t *p, int16_t rxs)
     return p->cd_idle >= LINE_IDLE_RUN;
 }
 
+/* The line has just gone quiet (carrier_lost, its first block without the
+ * caller's signal): packets lost, or the caller gone. What the decoder made
+ * of the silence says nothing of the line, so the baseline goes back to what
+ * it was QUIET_BACK samples ago (trn.sb has the last 256), before the first
+ * quiet sample (a block and the part of one before it), and stays there
+ * until the signal is back (v92d_tick); the watches' windows under way are
+ * dropped. The baseline used to run after the silence, some 170 units
+ * off the points on mu-law, and the symbols after it were decided against
+ * that: a rate step lost, or V.92's data. The windows already counted stay.
+ *
+ * The decoder's bad frames: those of the silence, and of QUIET_HOLD blocks
+ * after it, while the decoder still holds some of it, do not count for the
+ * frames watch (sup92d_second): a silence over the end of its second was
+ * two bad seconds to it, and a lower rate does not mend lost packets. The
+ * count stands meanwhile at what the second had before the first quiet
+ * sample (bad_kept; bad_at[1] is of two blocks ago). That does count: at
+ * the lowest rates no other watch sees a line that is a little worse, and
+ * one that also loses packets would hide it (docs/limits.md). */
+static void quiet_begin(v92d_t *p)
+{
+    p->base_q4 = p->trn.sb[(p->data_k - QUIET_BACK) & 255] * 16;
+    p->on_win &= ~(0x3FFu | 1u << 26);
+    memset(&p->acc.dn, 0, sizeof p->acc.dn);
+    if (!p->bad_hold) {                         /* (else the last silence's count still stands) */
+        int32_t kept = (int32_t)(p->dec.bad_frames - (uint8_t)(p->dec.bad_frames - p->bad_at[1]) - p->bad_seen);
+        p->bad_kept = (uint8_t)(kept < 0 ? 0 : kept > 255 ? 255 : kept);
+    }
+}
+
 /* Loss of the upstream signal in data mode: far below what B1u brought, in
- * the line or after the canceller, for about half a second. One sample in:
+ * the line or after the canceller, for 2.5 s (CD_BLOCKS). One sample in:
  * the line, what the canceller left; 1 = lost. */
 static int carrier_lost(v92d_t *p, int16_t rxs, int16_t x)
 {
@@ -970,7 +1325,14 @@ static int carrier_lost(v92d_t *p, int16_t rxs, int16_t x)
     p->cd_line += (uint32_t)((int32_t)rxs * rxs) >> CD_LINE_SHIFT;
     if (++p->cd_n < CD_BLOCK) return 0;
     line = (uint64_t)p->cd_line << CD_LINE_SHIFT;
-    if ((uint64_t)p->cd_acc / CD_BLOCK < q || line / CD_BLOCK < q) p->cd_quiet++; else p->cd_quiet = 0;
+    if ((uint64_t)p->cd_acc / CD_BLOCK < q || line / CD_BLOCK < q) {
+        if (!p->cd_quiet++) quiet_begin(p);
+        p->bad_hold = QUIET_HOLD;
+    } else {
+        p->cd_quiet = 0;
+        if (p->bad_hold && !--p->bad_hold) p->bad_seen = p->dec.bad_frames - p->bad_kept;
+    }
+    p->bad_at[1] = p->bad_at[0]; p->bad_at[0] = (uint8_t)p->dec.bad_frames;
     p->cd_acc = 0; p->cd_line = 0; p->cd_n = 0;
     return p->cd_quiet >= CD_BLOCKS;
 }
@@ -985,6 +1347,7 @@ static void tick_ph3(v92d_t *p, int16_t rxs, int16_t x, v90tx_sig_t sig)
     case V92D_WAIT_RU:
         r = v92_p6_tick(&p->p6, x, RU_FLOOR);
         if (r & V92_P6_REV) {
+            tonedet_init(&p->tone_a, TONEDET_2400);     /* (its blocks counted from here, as without that wait's) */
             if (p->cfg.md_len > 0 && !p->revs) { p->revs = 1; enter(p, V92D_MD); break; }     /* 9.5.1.1.1 */
             p->trn_at = p->now - V92_P6_REV_LAG + 24 - TRN_LEAD;
             enter(p, V92D_TRN1U);
@@ -1056,8 +1419,8 @@ static void tick_ph3(v92d_t *p, int16_t rxs, int16_t x, v90tx_sig_t sig)
              * that puts the peak on a sampling instant. */
             p->jp.frac = (uint16_t)(((-p->peak1 - 128) & 255) << 8);
             p->jp.pt8_train = 0; p->jp.pt8_reneg = 0;
-            n = v92_jp_build(&p->jp, p->sbits);
-            v90_pack_bits(p->sbits, n, p->xjp);
+            n = v92_jp_build(&p->jp, p->sbits.b);
+            v90_pack_bits(p->sbits.b, n, p->xjp);
             (void)v90tx_set_xseq(&p->tx, V90TX_XSEQ_JP, p->xjp, n);
             (void)v90tx_select(&p->tx, V90TX_JP);                       /* after the current Jd */
             enter(p, V92D_JP);
@@ -1100,6 +1463,26 @@ static void tick_ph3(v92d_t *p, int16_t rxs, int16_t x, v90tx_sig_t sig)
     }
 }
 
+/* 9.8.1.1.3 and 9.8.1.1.4: what we send around the silence the caller asked
+ * for. From SUVd on V92D_PH4's rules hold again */
+static void tick_silence(v92d_t *p, v90tx_sig_t sig)
+{
+    uint32_t n = v90tx_units(&p->tx);
+    if (p->sil <= V92D_SIL_ACKED) {
+        if (sig == V90TX_SUVD || (sig == V90TX_TRN2D && n >= RENEG_TRN2D)) sel(p, V90TX_SUVD_ACK);
+        else if (sig == V90TX_SUVD_ACK && n >= 1 && p->sil == V92D_SIL_ACKED && v90tx_pending(&p->tx) == V90TX_NONE) {
+            (void)v90tx_select(&p->tx, V90TX_ED);
+            p->sil = V92D_SIL_ON;
+        }
+    } else if (sig == V90TX_ED) {
+        sel(p, V90TX_SILENCE);                  /* in B1d's place; the data frame grid goes on */
+    } else if (p->sil == V92D_SIL_OVER) {
+        if (sig == V90TX_SILENCE) sel(p, V90TX_RT);
+        else if (sig == V90TX_RT && n >= RD_UNITS) sel(p, V90TX_RT_BAR);
+        else if (sig == V90TX_RT_BAR) { sel(p, V90TX_SUVD); p->sil = V92D_SIL_DONE; }
+    }
+}
+
 /* Phase 4's (V92D_PH4, V92D_ED) */
 static void tick_ph4(v92d_t *p, v90tx_sig_t sig)
 {
@@ -1107,7 +1490,7 @@ static void tick_ph4(v92d_t *p, v90tx_sig_t sig)
     switch (p->state) {
     case V92D_PH4: {
         int ack = p->got_cpu;
-        v90tx_sig_t suvd = ack ? V90TX_SUVD_ACK : V90TX_SUVD, cpd = ack ? V90TX_CPD_ACK : V90TX_CPD;
+        v90tx_sig_t suvd = ack ? V90TX_SUVD_ACK : V90TX_SUVD;
         int is_suvd = sig == V90TX_SUVD || sig == V90TX_SUVD_ACK, is_cpd = sig == V90TX_CPD || sig == V90TX_CPD_ACK;
 
         /* the design, on the estimate TRN2u has refined */
@@ -1115,7 +1498,11 @@ static void tick_ph4(v92d_t *p, v90tx_sig_t sig)
             p->trn.dec_m - p->m_trn2u >= (p->in_reneg ? RENEG_REFINE : REFINE_SYMS)) design_start(p);
         if (p->dsn_state == 1 && (p->cfg.dsn_pace <= 1 || p->now % p->cfg.dsn_pace == 0)) {
             r = v92_dsn_step(&p->dsn);
-            if (r < 0) { fail(p, V92D_ERR_DESIGN); break; }
+            if (r < 0) {
+                if (r == V92_DSN_ERR_RATE) p->dsn_state = 3;
+                fail(p, V92D_ERR_DESIGN);
+                break;
+            }
             if (r == 1) {
                 p->cpd = p->dsn.cpd;
                 p->cpd.e2u_extend = 0;
@@ -1135,7 +1522,9 @@ static void tick_ph4(v92d_t *p, v90tx_sig_t sig)
             build_suvd(p);
             sel(p, suvd);
         }
-        if (p->dsn_state == 2) {
+        if (p->sil > V92D_SIL_NONE && p->sil < V92D_SIL_DONE) {
+            tick_silence(p, sig);
+        } else if (p->dsn_state == 2) {
             if (sig == V90TX_TRN2D) {
                 /* 9.6.1.1.1: TRN2d for at least 2040 T, then SUVd */
                 if (v90tx_units(&p->tx) >= (uint32_t)(p->in_reneg ? RENEG_TRN2D : TRN2D_FRAMES)) sel(p, suvd);
@@ -1154,10 +1543,14 @@ static void tick_ph4(v92d_t *p, v90tx_sig_t sig)
                 /* 9.6.1.1.2. The first CPd without the acknowledge bit, also when
                  * CPu is in already (SUVd went out before the design was done):
                  * a U.S. Robotics 5686 answered a first CPd that had the bit set
-                 * with silence, seven calls of seven, and a plain one never. */
+                 * with silence, seven calls of seven, and a plain one never.
+                 * Nor do the repeats have it: the first CPd a caller takes
+                 * may be one of them (a U.S. Robotics 56K that missed the
+                 * first sent no B1u after a repeat with the bit, two calls
+                 * of two). SUVd' has it, which is enough for 9.6.1.1.4. */
                 if (p->got_suvu && !p->cpd_sent) sel(p, V90TX_CPD);
                 else if (p->cpd_sent == 2 && !p->got_ack
-                         && clk_diff(p->now, p->t_cpd) > MS(100) + p->cfg.rtd + 1200) sel(p, cpd);     /* 9.6.1.1.3 */
+                         && clk_diff(p->now, p->t_cpd) > MS(100) + p->cfg.rtd + 1200) sel(p, V90TX_CPD);     /* 9.6.1.1.3 */
                 else if (sig != suvd) sel(p, suvd);                                 /* the acknowledge bit */
             } else if (is_cpd) {
                 /* one CPd at a time, then SUVd: a repeat of 9.6.1.1.3 too,
@@ -1183,6 +1576,9 @@ static void tick_ph4(v92d_t *p, v90tx_sig_t sig)
             if (p->in_reneg) { p->renegs++; p->in_reneg = 0; }
             v92_p6_init(&p->p6); p->cd_idle = 0;
             enter(p, V92D_DATA);
+            hd_init(p);
+            if (p->cfg.up_slip) slip_init(p);
+            if (p->cfg.rate_up) sup92d_data_again(p);  /* (0.9.0, #31: a raise of ours, judged) */
         } else if ((int64_t)p->t > MS(p->in_reneg ? T_RENEG_MS + pace_ms(p) : T_PHASE4_MS) + 6 * p->cfg.rtd) {
             if (p->in_reneg) retrain(p, 1); else fail(p, V92D_ERR_B1);
         }
@@ -1203,31 +1599,18 @@ static void tick_data(v92d_t *p, int16_t rxs, int16_t x, v90tx_sig_t sig)
         r = v92_p6_tick(&p->p6, x, RU_FLOOR);
         if (line_idle(p, rxs)) r = 0;           /* our own echo on a dead line */
         if (r & V92_P6_ON) { ru_heard(p); reneg_begin(p, 0); break; }
-        if (carrier_lost(p, rxs, x)) { fail(p, V92D_ERR_CARRIER); break; }
-        /* decisions off the points (on_watch): a lower rate, whose
-         * renegotiation also asks whether the caller is still there. Not
-         * while the line is quiet: a dead line leaves the canceller's own
-         * estimate of our echo, off the points too, and the carrier watch
-         * ends that call as it is */
-        if (on_bad(p) >= ON_BAD && !p->cd_quiet) { rate_drop(p); break; }
-        /* fewer near their points than the rate was designed for, but not
-         * so few: a drop of one step comes first (T21.10, 0.8.0). Not at
-         * the lowest rate, where a drop is a retrain */
-        if (p->on_mild_n >= ON_MILD && !p->cd_quiet && p->up_rate - 4000 >= 24000) { rate_drop(p); break; }
-        /* is the line still good enough for the rate? */
-        if ((p->t & 8191) == 0) {
-            uint32_t nb = p->dec.bad_frames - p->bad_seen;
-            p->bad_seen = p->dec.bad_frames;
-            p->q_bad = nb >= 4 ? p->q_bad + 1 : 0;
-            if (p->q_bad >= 2) rate_drop(p);
-        }
+        if (carrier_lost(p, rxs, x)) { sup92d_lost(p); break; }
+        /* the watches of the decisions (on_watch) and of the decoder's
+         * frames, and the rate-up: the supervisor's rules (modem/sup92d.c) */
+        if (sup92d_data(p, on_bad(p))) break;
+        if ((p->t & 8191) == 0) sup92d_second(p);
         break;
 
     case V92D_RENEG:
         /* until Ru-bar the caller sends data or Ru: a signal that dies away
          * can look like the start of Ru to the detector (in our cleardown
          * T_CLEAR_MS ends it in time, the caller there or not) */
-        if (!p->revs && !p->clearing && carrier_lost(p, rxs, x)) { fail(p, V92D_ERR_CARRIER); break; }
+        if (!p->revs && !p->clearing && carrier_lost(p, rxs, x)) { sup92d_lost(p); break; }
         r = v92_p6_tick(&p->p6, x, RU_FLOOR);
         if (line_idle(p, rxs)) r = 0;           /* our own Rd, Rd-bar on a dead line */
         if (r && p->rx_ready) ru_heard(p);     /* Ru: no more data (what came before it, whole) */
@@ -1315,7 +1698,14 @@ uint8_t v92d_tick(v92d_t *p, int16_t rxs)
     if (p->state >= V92D_RETRAIN) return octet;
 
     /* ---- receiver ---- */
-    if (p->state != V92D_WAIT_RU && p->state != V92D_MD && tonedet_tick(&p->tone_a, x)) { retrain(p, 0); return octet; }
+    /* the caller's Tone A (9.5.1.2, 9.7.1.2). Where its Ru is due too, once
+     * the 70 ms of silence after its INFO1a are over, its guard tone required
+     * as in V.90's Phase 3 (modem/p34d.c): a caller that could not go on
+     * after INFO1a went unheard until T_RU_MS. Not in MD, which may be any
+     * signal. The watch starts afresh at the end of that wait (tick_ph3) */
+    if (p->state == V92D_WAIT_RU) {
+        if (p->t > MS(T_RU_SIL_MS) && tonedet_tick_guarded(&p->tone_a, x)) { retrain(p, 0); return octet; }
+    } else if (p->state != V92D_MD && tonedet_tick(&p->tone_a, x)) { retrain(p, 0); return octet; }
 
     if (p->trn_at && p->now == p->trn_at) {
         p->trn_at = 0;
@@ -1387,15 +1777,15 @@ uint8_t v92d_tick(v92d_t *p, int16_t rxs)
                 p->trn.sb[p->data_k & 255] = (int16_t)(p->base_q4 >> 4);
                 y = up_sample(p, p->data_k, v92_trn_sample(&p->trn, p->data_k)) - (p->base_q4 >> 4);
                 p->data_k++;
-                v92_dec_put(&p->dec, y, &tent);
+                eta = v92_dec_put(&p->dec, y, &tent);
                 i = p->dec.i_in == 0 ? V92_DFRAME - 1 : p->dec.i_in - 1;    /* the interval of tent */
-                eta = v92_slice(p->dec.map, i, tent);
                 row = row_of(p->dec.map, i);
                 q = q_at(p, tent);
                 /* The fit uses raw levels. Do not chase the remaining
                  * decision errors with a second, moving correction. */
-                if (!p->up_equalized) p->base_q4 += base_step(p, y - tent, tent, row, eta, q);
-                if (p->state == V92D_DATA && p->rx_ready) { on_watch(p, y - tent, tent, row, eta); dn_watch(p, y - tent, q); }
+                if (!p->up_equalized && !p->cd_quiet) p->base_q4 += base_step(p, y - tent, tent, row, eta, q);
+                if (p->state == V92D_DATA && p->rx_ready && !p->cd_quiet) { on_watch(p, y - tent, tent, row, eta); dn_watch(p, y - tent, q); }
+                if (p->cfg.up_slip && p->state == V92D_DATA && p->rx_ready) slip_watch(p);
                 if (p->base_q4 > BASE_MAX_Q4) p->base_q4 = BASE_MAX_Q4;
                 if (p->base_q4 < -BASE_MAX_Q4) p->base_q4 = -BASE_MAX_Q4;
                 if (p->b1_sym >= 0) b1u_lead(p, (int16_t)(y > 32767 ? 32767 : y < -32767 ? -32767 : y));

@@ -1,17 +1,12 @@
 /* V.34 call modem. See v34orig.h. */
 #include <string.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include "v34orig.h"
+#include "compiler.h"
 
 #define MS(x) ((x) * 8)
 #define RETRAIN_SILENCE MS(70)  /* 11.5.1 */
 
-static void end(v34orig_t *o, int err)
-{
-    
-    o->state = V34O_ENDED; o->error = err;
-}
+static void end(v34orig_t *o, int err) { o->state = V34O_ENDED; o->error = err; }
 
 static void p2_cfg(const v34orig_t *o, p2call_cfg *c)
 {
@@ -59,6 +54,7 @@ void v34orig_dx_cfg(const p2call_t *p2, const v34orig_cfg *cfg, int peer_1664, v
     dx->max_tx_rate = cfg->max_tx_rate;
     dx->getbit = cfg->getbit; dx->putbit = cfg->putbit; dx->user = cfg->user;
     dx->srch = cfg->srch;
+    dx->noisy_rt = (int16_t)(cfg->noisy_rt != 0);
 }
 
 /* a retrain is due, whoever began it: 70 ms of silence, then Phase 2 again */
@@ -70,7 +66,9 @@ static void retrain(v34orig_t *o, int ours)
     else { o->state = V34O_RETRAIN; o->t = 0; }
 }
 
-int16_t v34orig_tick(v34orig_t *o, int16_t rx)
+/* v34orig_tick and v34orig_tick_slip: one body, each a copy of its own (as
+ * v34dx_tick's): without the slip watch, v34dx_tick as before */
+static V90M_INLINE_ALWAYS int16_t tick(v34orig_t *o, int16_t rx, v34slip_t *sl)
 {
     int16_t out = 0;
     switch (o->state) {
@@ -85,10 +83,7 @@ int16_t v34orig_tick(v34orig_t *o, int16_t rx)
             v34orig_dx_cfg(&o->p2, &o->cfg, o->info0a.c1664, &c);
             /* 11.3.1.1.1: silent, waiting for the answerer's S */
             if (v34dx_init(&o->dx, &c) != 0) end(o, V34O_ERR_TRAINING);
-            else {
-                
-                o->state = V34O_TRAINING;
-            }
+            else o->state = V34O_TRAINING;
         } else if (o->p2.state == P2L_FAILED) {
             /* a failed Phase 2's retrains count too, and a Tone A we
              * answered was the answerer's, not ours (CALL-B5) */
@@ -104,23 +99,14 @@ int16_t v34orig_tick(v34orig_t *o, int16_t rx)
     case V34O_TRAINING:
     case V34O_DATA:
     case V34O_RENEG:
-        out = v34dx_tick(&o->dx, rx);
-        { static unsigned _tc;   /* is the loop turning, and toward what? */
-           }
+        out = sl ? v34dx_tick_slip(&o->dx, rx, sl) : v34dx_tick(&o->dx, rx);
         if (o->dx.state == DX_DATA) {
             if (o->state == V34O_TRAINING) { o->connects++; o->retrains_now = 0; }
             o->state = V34O_DATA;
         } else if (o->dx.state == DX_RETRAIN) {
-            
             retrain(o, o->dx.retrain_ours);
         } else if (o->dx.state == DX_FAILED) {
-            /* the first S never came: "the call modem may initiate a
-             * retrain during Phase 3" (11.3.2.1) */
-            if (o->dx.error == DX_ERR_NO_S) {
-                
-                retrain(o, 1);
-            }
-            else if (o->dx.error == DX_ERR_CLEARDOWN) end(o, V34O_ERR_CLEARDOWN);
+            if (o->dx.error == DX_ERR_CLEARDOWN) end(o, V34O_ERR_CLEARDOWN);
             else if (o->dx.error == DX_ERR_HANGUP) end(o, V34O_ERR_HANGUP);
             /* a retrain's Phases 3 / 4 (the call has carried data): a
              * failed retrain, as the answering side's (spec D3) */
@@ -144,6 +130,9 @@ int16_t v34orig_tick(v34orig_t *o, int16_t rx)
     }
     return out;
 }
+
+int16_t v34orig_tick(v34orig_t *o, int16_t rx) { return tick(o, rx, NULL); }
+int16_t v34orig_tick_slip(v34orig_t *o, int16_t rx, v34slip_t *sl) { return tick(o, rx, sl); }
 
 int v34orig_tx_rate(const v34orig_t *o) { return o->state == V34O_DATA ? o->dx.tx_rate : 0; }
 int v34orig_rx_rate(const v34orig_t *o) { return o->state == V34O_DATA ? o->dx.rx_rate : 0; }

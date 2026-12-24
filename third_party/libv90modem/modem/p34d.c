@@ -79,6 +79,8 @@ static void enter(p34d_t *p, p34d_state s)
 int p34d_init(p34d_t *p, const p34d_cfg *cfg)
 {
     int r, k, best = 0, grace = P34_UP_GRACE_MS / 1000;
+    int16_t best_db10 = 0;
+    uint8_t noisy_fl = 0;
     /* a retrain of a call in data mode before: a Phase 4 below its best
      * upstream rate is booked as a drop from it (as v34dx_init) */
     if (p->state == P34_RETRAIN) {
@@ -88,11 +90,14 @@ int p34d_init(p34d_t *p, const p34d_cfg *cfg)
          * (as v34dx_init) */
         if (p->up_grace > grace) grace = p->up_grace;
         if (p->in_reneg && (p->up_flags & P34_UP_LAST)) grace = grace >= 30 ? 60 : 2 * grace;
+        /* (0.9.0, #30) and the training watch's memory (modem/suptrn.h) */
+        best_db10 = p->best_db10; noisy_fl = sup_noisy_carry(p->noisy_fl, best);
     }
     memset(p, 0, sizeof *p);
     p->cfg = *cfg;
     p->state = P34_WAIT_S;
     p->up_grace = (uint8_t)grace;
+    p->best_db10 = best_db10; p->noisy_fl = noisy_fl;
     if (best > 0) p->up_flags = (uint8_t)(((best > 15 ? 15 : best) << 4) | P34_UP_DROPPED);
     p->ja_at = p->sd_at = -1;
     r = v90tx_init(&p->tx, cfg->alaw, cfg->uinfo);
@@ -348,7 +353,7 @@ static void s_heard(p34d_t *p)
 
 /* ---- one received symbol ---- */
 
-static void rx_symbol(p34d_t *p)
+static void rx_symbol(p34d_t *p, v34slip_t *sl)
 {
     qamrx_t *r = &p->up.rx;
 
@@ -359,7 +364,8 @@ static void rx_symbol(p34d_t *p)
 
     case RX_SEQ: {
         /* 4-point decisions; TRN, Ja, SCR, CPt, CP and E all look like this */
-        unsigned bits = v34up_dec4(&p->up, QRX_EQ | QRX_CARRIER | QRX_TIMING);
+        unsigned bits = sl ? v34slip_dec4(sl, &p->up, QRX_EQ | QRX_CARRIER | QRX_TIMING)
+                           : v34up_dec4(&p->up, QRX_EQ | QRX_CARRIER | QRX_TIMING);
         seq_bit(p, (int)(bits & 1), 0);
         if (p->rxmode == RX_SEQ) seq_bit(p, (int)((bits >> 1) & 1), 1);
         break;
@@ -396,7 +402,15 @@ static void rx_symbol(p34d_t *p)
          * before this one (an alarm clears them) */
         int32_t inrow = p->up.q_bad;
         /* the watches are off during a renegotiation */
-        sup90d_data(p, v34up_data(&p->up, !p->in_reneg, !p->in_reneg), inrow);
+        int ev;
+        if (!sl) ev = v34up_data(&p->up, !p->in_reneg, !p->in_reneg);
+        else {
+            /* (0.9.0, #68) the slip watch (p34d_tick_slip): its repair a note, which a
+             * rule of the supervisor's on the same symbol replaces */
+            ev = v34slip_data(sl, &p->up, 1, 1);
+            if (sl->fixed) { sl->fixed = 0; supnote(&p->note, SUPR_V90D_SLIP, SUPA_REPAIR, CEV_FRAMES, 0); }
+        }
+        sup90d_data(p, ev, inrow);
         break;
     }
 
@@ -408,7 +422,9 @@ static void rx_symbol(p34d_t *p)
 
 /* ---- the procedure ---- */
 
-uint8_t p34d_tick(p34d_t *p, int16_t rxs)
+uint8_t p34d_tick(p34d_t *p, int16_t rxs) { return p34d_tick_slip(p, rxs, NULL); }
+
+uint8_t p34d_tick_slip(p34d_t *p, int16_t rxs, v34slip_t *sl)
 {
     uint8_t octet;
     int16_t x, tl;
@@ -428,6 +444,7 @@ uint8_t p34d_tick(p34d_t *p, int16_t rxs)
     ecdly_put(&p->ecd, tl);
     x = ec_tick(&p->ec, ecdly_ref(&p->ecd, 0), rxs, p->ec_mu);
     ecdly_next(&p->ecd);
+    if (linegone(&p->gone, rxs, p->rxmode == RX_DATA)) x = 0;
 #ifdef P34D_TRACE
     p34d_trace(p, rxs, x);      /* live/replay.c: what the canceller left */
 #endif
@@ -452,6 +469,7 @@ uint8_t p34d_tick(p34d_t *p, int16_t rxs)
     /* receiver */
     if (p->state == P34_WAIT_S) {
         (void)qamrx_tick(&p->up.rx, x);         /* input level for the AGC */
+        if (tonedet_tick_guarded(&p->tone_a, x)) { retrain(p, 0); return octet; }  /* (below) */
         if (sdet_tick(&p->sdet, x)) {
             if (p->cfg.md_len > 0 && p->s_events == 0) {
                 p->s_events = 1;                /* (reused as "MD comes next" here) */
@@ -470,7 +488,7 @@ uint8_t p34d_tick(p34d_t *p, int16_t rxs)
                 enter(p, P34_TRAIN);
             }
         } else if ((int64_t)p->t > MS(T_FIRST_S_MS) + MS(p->cfg.md_len * 35)) {
-            fail(p, P34_ERR_NO_S);
+            retrain(p, WHY_OURS);               /* 9.3.1 leaves it to us */
         }
         return octet;
     }
@@ -484,7 +502,18 @@ uint8_t p34d_tick(p34d_t *p, int16_t rxs)
     }
     if (p->state == P34_FAILED || p->state == P34_RETRAIN) return octet;
 
-    if (v34up_tick(&p->up, x, p->rxmode == RX_DATA)) rx_symbol(p);
+    /* (0.9.0, #68) the slip watch: in data mode (B1 passed, no renegotiation)
+     * and in the 4-point sequences of Phases 3 and 4; started again at each
+     * change between them (slip_ok, the mode it watches in) */
+    if (sl && ((p->rxmode == RX_DATA && p->up.rx_ready && !p->in_reneg) || p->rxmode == RX_SEQ)) {
+        int mode = p->rxmode == RX_DATA ? V34UP_SL_DATA : V34UP_SL_SEQ;
+        if (p->slip_ok != mode) { v34slip_init(sl, mode); p->slip_ok = (uint8_t)mode; }
+        if (v34slip_tick(sl, &p->up, x)) rx_symbol(p, sl);
+        else if (sl->fixed) { sl->fixed = 0; supnote(&p->note, SUPR_V90D_SLIP, SUPA_REPAIR, CEV_FRAMES, 0); }
+    } else {
+        p->slip_ok = 0;
+        if (v34up_tick(&p->up, x, p->rxmode == RX_DATA)) rx_symbol(p, NULL);
+    }
     if (p->state == P34_FAILED) return octet;
     if (p->rxmode == RX_DATA) {
         (void)sdet_tick(&p->sdet, x);
@@ -495,8 +524,15 @@ uint8_t p34d_tick(p34d_t *p, int16_t rxs)
      * MP, and went unheard until T_PHASE4_MS). During DIL, require the
      * guard as well (Tone A is sent with it: V.34 10.1.2.1, by way of V.90
      * 8.2.1) to reject 2400 Hz energy alone; the retrain itself is 9.3.1,
-     * 9.5.1.2 */
-    if (p->state == P34_DIL && sig == V90TX_DIL && p->s_events == 1 && p->rxmode == RX_SRES) {
+     * 9.5.1.2. The same watch runs through all of Phase 3 (but not over
+     * the caller's MD, which may be anything): a caller that hears no Sd
+     * 1.5 s into its Ja shall retrain (9.3.2.4), and one that does not
+     * answer our Jd with S may send Tone A instead (2026-12); both went
+     * unheard until a limit of ours ended the call. Its guard tone, 1800 Hz,
+     * can pass for S where the carrier is near it (1829 Hz), which takes us
+     * on to P34_DIL with no S-bar to come: hence the watch before S-bar too.
+     * S itself has nothing at 2400 Hz */
+    if (p->state <= P34_JD || (p->state == P34_DIL && p->s_events <= 1 && p->rxmode == RX_SRES)) {
         if (tonedet_tick_guarded(&p->tone_a, x)) { retrain(p, 0); return octet; }
     } else if (p->state >= P34_RI && p->state <= P34_RT) {
         if (tonedet_tick(&p->tone_a, x)) { retrain(p, 0); return octet; }
@@ -504,10 +540,12 @@ uint8_t p34d_tick(p34d_t *p, int16_t rxs)
         retrain(p, 0); return octet;
     }
 
-    /* transmitter sequencing and time limits */
+    /* transmitter sequencing and time limits. Phase 3's limits ask for a
+     * retrain, as V.92's engine does: 9.3.1.5 orders it when no S answers
+     * Jd, 9.3.1 allows it elsewhere (0.9.7 and before ended the call) */
     switch (p->state) {
     case P34_TRAIN:
-        if (p->t > MS(T_JA_MS)) fail(p, P34_ERR_JA);
+        if (p->t > MS(T_JA_MS)) retrain(p, WHY_OURS);
         break;
 
     case P34_SD:
@@ -539,7 +577,7 @@ uint8_t p34d_tick(p34d_t *p, int16_t rxs)
             (void)v90tx_select(&p->tx, V90TX_JD_PRIME);
             enter(p, P34_DIL);
         } else if (clk_diff(p->now, p->t_mark) > MS(T_S_AFTER_JD) + p->cfg.rtd) {
-            fail(p, P34_ERR_NO_S2);
+            retrain(p, WHY_OURS);
         }
         break;
 
@@ -550,7 +588,7 @@ uint8_t p34d_tick(p34d_t *p, int16_t rxs)
             if (p->dil.n > 0) (void)v90tx_select(&p->tx, V90TX_RI);     /* at the end of this DIL-segment */
             enter(p, P34_RI);
         } else if (p->t > MS(T_DIL_MS) + MS(1000)) {
-            fail(p, P34_ERR_DIL_END);
+            retrain(p, WHY_OURS);
         }
         break;
 
@@ -571,6 +609,7 @@ uint8_t p34d_tick(p34d_t *p, int16_t rxs)
             p->snr_db10 = v34up_snr_db10(p->up.rx.mse);
             /* (0.8.0 F20: less the noise data mode adds, data_snr) */
             p->snr_data_db10 = data_snr(p, p->snr_db10);
+            if (p->cfg.noisy_rt) sup90d_trained(p);     /* (0.9.0, #30: the raw measure) */
             int drn = v34up_rate_n(p->snr_data_db10, p->cfg.sym_rate);
 #ifdef V34UP_RATE_PLUS
             drn += V34UP_RATE_PLUS;         /* (tools/burst-sweep.sh only: past the rule's rate) */
@@ -597,7 +636,8 @@ uint8_t p34d_tick(p34d_t *p, int16_t rxs)
              * the line bringing noise or a tone after its hang-up; or it is
              * there and noise hid our Rd or its S. The retrain tells them
              * apart: its Phase 2 fails with nobody there (the answerer:
-             * lost, P34_RD_RETRAIN). Silence now, or a second Rd unanswered
+             * lost, P34_RD_RETRAIN). Silence for half a second now (0.9.9; one
+             * symbol of it before, as a tone's pause is), or a second Rd unanswered
              * in the call, is the caller gone: a lost call, as the calling
              * side's renegotiation that runs out */
             if (p->rxmode != RX_DATA) retrain(p, 1);
@@ -606,7 +646,7 @@ uint8_t p34d_tick(p34d_t *p, int16_t rxs)
              * the caller-gone rule, which a caller ignoring our Rd would
              * otherwise meet at its second slip (line E review I1) */
             else if (p->up_flags & P34_RN_FRAMES) retrain(p, WHY_RX_FRAMES);
-            else if (p->up.quiet > 0 || p->rd_unanswered == P34_RD_SPENT) fail(p, P34_ERR_CARRIER);
+            else if (p->up.quiet > p->cfg.sym_rate / 2 || p->rd_unanswered == P34_RD_SPENT) fail(p, P34_ERR_CARRIER);
             else { p->rd_unanswered = P34_RD_RETRAIN; retrain(p, WHY_RX_LOST); }
         }
         break;
@@ -632,7 +672,7 @@ uint8_t p34d_tick(p34d_t *p, int16_t rxs)
             fprintf(stderr, "P34 data again (reneg %d), state %d lasted %lu samples, up %d\n", p->in_reneg, (int)p->state, (unsigned long)p->t, (int)p->up_rate);
 #endif
             p->in_reneg = 0; p->up_flags = (uint8_t)(p->up_flags & ~P34_RN_FRAMES);
-            p->up_flags2 = (uint8_t)((p->up_flags2 & P34_RESYNC) ? (P34_RS_ENTRY | (p->up_flags2 & 0x3Cu)) : 0u);   /* (as v34dx) */
+            p->up_flags2 = resync_back(p->up_flags2);
             enter(p, P34_DATA); }
         else if (p->in_reneg && (int64_t)p->t > T_RENEG_RTD(p)) retrain(p, (p->up_flags & P34_RN_FRAMES) ? WHY_RX_FRAMES : 1);
         break;

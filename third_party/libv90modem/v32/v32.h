@@ -1,6 +1,7 @@
 /* V.32bis / V.32 duplex modem, 2400 symbols/s on an 1800 Hz carrier, echo
  * cancelled: 14400, 12000, 9600 and 7200 bit/s trellis coded, 4800 bit/s
- * uncoded. Written from Recommendation V.32bis (02/91). Answer mode (v32_init)
+ * uncoded. V.32 also supports nonredundant 9600. See V.32bis (02/91)
+ * and V.32 (03/93). Answer mode (v32_init)
  * and call mode (v32_init_call). Fixed-point, sample-driven (8000 Hz, 16-bit
  * linear), no allocation: all state lives in the caller's v32_t. See
  * README.md. */
@@ -8,6 +9,7 @@
 #define V90D_V32_H
 #include <stdint.h>
 #include "../modem/supnote.h"
+#include "../modem/linegone.h"
 
 /* data signalling rates: index 0..6, 2 + index bits per symbol. 0..4 are
  * V.32bis's. 5 and 6 are V.32terbo's (16800 and 19200 bit/s, issue #42,
@@ -73,6 +75,19 @@ void v32_state_point(int abcd, int *x, int *y);
  * keeps them out by its own rates (cfg.rates), never by these two */
 uint16_t v32_rate_word(unsigned rates);
 unsigned v32_word_rates(uint16_t w);
+/* V.32's own rate signal (Table 6/V.32), the same synchronising bits: B4
+ * 2400 (for further study), B5 4800, B6 9600, B8 trellis coding at the
+ * highest rate of B4-6, B9-14 0 0 1 0 0 0. B4 and B8 both one mark
+ * V.32bis's (Note 1); either clear, the far end is a V.32 modem */
+#define V32_RW_B4    (1u << 11)
+#define V32_RW_B8    (1u << 7)
+int      v32_word_bis(uint16_t w);
+/* what a far end's rate signal offers: V.32bis's, all its rate bits; a V.32
+ * modem's, 4800 (B5) and 9600 (B6). B8 selects the coding at 9600. */
+unsigned v32_word_rates_far(uint16_t w);
+/* a rate signal in V.32's format, for a V.32 far end: 4800 and 9600 of
+ * `rates` (B5; B6 with B8), B4 clear; no rate: a cleardown (B4-6 0 0 0) */
+uint16_t v32_rate_word_v32(unsigned rates);
 
 /* ---------------- Viterbi decoder for the 8-state code ---------------- */
 #define V32_VDEPTH 24
@@ -89,6 +104,9 @@ void v32_vit_init(v32_vit_t *v, int rate);
  * nearest point. Returns the label decided for the symbol V32_VDEPTH symbols
  * ago, or -1 while the decoder is still filling. */
 int  v32_vit_step(v32_vit_t *v, int32_t zr, int32_t zi, int *hard);
+/* The same by searching the points of each subset: the reference of the step
+ * above, which takes it at 4800 and V.32terbo's rates */
+int  v32_vit_search(v32_vit_t *v, int32_t zr, int32_t zi, int *hard);
 /* Differential decoding of one decided label: returns the symbol's data bits
  * (Q1 in the most significant position); *yprev is the decoder's memory. */
 int  v32_decode_bits(int rate, int label, int *yprev);
@@ -133,7 +151,7 @@ typedef struct {
     v32_scr_t  scr;
     v32_enc_t  enc;
     int        rate;              /* data rate index for ONES / DATA */
-    uint16_t   rword; int rbit;   /* rate sequence being sent, next bit 0..15 */
+    uint16_t   rword; uint8_t uncoded; int rbit;   /* rate sequence being sent, next bit 0..15 */
     int        abcd;              /* last 4800 state sent */
     uint32_t   nsym;              /* symbols sent in this mode */
     v32_getbit_fn getbit; void *user;
@@ -153,6 +171,9 @@ int     v32tx_symbol_due(const v32tx_t *t);
  * forward channel has no canceller). An out-of-range `len` leaves the pulse
  * as it was. */
 void    v32tx_set_pulse(v32tx_t *t, const int16_t *taps, int len);
+/* (0.9.0, #51) the transmit level from the next sample: as v32tx_init's
+ * level (HST's level rule, modem/suphst.c) */
+void    v32tx_set_level(v32tx_t *t, int level);
 void    v32tx_set_mode(v32tx_t *t, v32_txmode mode);
 int16_t v32tx_tick(v32tx_t *t);
 
@@ -225,6 +246,7 @@ typedef struct {
     int64_t    c4;                /* smoothed Re(y y*[-4]): S and S-bar */
     int64_t    sq;                /* smoothed power at 1800 Hz, for the same */
     int        s_run;             /* half symbols S has been present */
+    int        ln_run;            /* ... an 1800 Hz tone with S's lines at 600 and 3000 Hz, however weak */
     /* gain, equaliser, carrier */
     int32_t    gain;              /* Q16 */
     int64_t    agc_acc; int agc_n;
@@ -253,7 +275,7 @@ typedef struct {
     /* the rates (V32_R*) an E may name: the highest of these in E is the
      * one taken. v32rx_init: V32_RALL; v32_init / v32_init_call: cfg.rates,
      * so that B13 and B14 from a far end are ignored unless terbo is ours */
-    uint8_t    e_rates;
+    uint8_t    e_rates, uncoded;
     /* data */
     int        rate;
     v32_vit_t  vit;
@@ -274,6 +296,8 @@ typedef struct {
     int        ac_run;            /* half symbols AC has been there */
     int        ac_pure;           /* ... and has been all there is on the line */
     int        ac_rev; uint32_t ac_rev_t; int ac_hold;   /* AC <-> CA reversals seen, time of the last */
+    int32_t    ac_dr[32], ac_di[32]; unsigned ac_dp;     /* the alternating part, the last 32 half symbols */
+    int        ac_co, ac_neg, ac_since;   /* its product with itself AC_LAG back: positive, negative for so long; half symbols since a reversal */
 } v32rx_t;
 
 /* samples from the pulse centre of the first reversed AC / CA symbol arriving
@@ -283,8 +307,6 @@ typedef struct {
 void v32rx_init(v32rx_t *r, int answer, v32_putbit_fn putbit, void *user);
 void v32rx_tick(v32rx_t *r, int32_t sample);
 void v32rx_set_mode(v32rx_t *r, v32_rxmode mode);
-/* received line level, RMS in 16-bit sample units */
-int  v32rx_level(const v32rx_t *r);
 /* data mode: from now on decided symbols are held, not delivered (a full
  * hold delivers its oldest symbol and goes on holding); release: the held ones
  * delivered, holding ends */
@@ -312,8 +334,8 @@ void v32rx_drop(v32rx_t *r);
 /* ---------------- the modem: start-up (6.1, 6.2), data, retrain (7) ---------------- */
 typedef enum {
     V32S_AC1,        /* sending AC, waiting for the caller's 1800 Hz tone */
-    V32S_CA,         /* sending CA, timing the round trip */
-    V32S_AC2,        /* sending AC again until the caller's tone drops */
+    V32S_CA,         /* sending CA, timing the round trip (unanswered: reversed again, AC, CA) */
+    V32S_AC2,        /* reversed once more (AC; CA after one repeat) until the caller's tone drops */
     V32S_SILENCE,    /* 16 symbols */
     V32S_S1, V32S_SBAR1, V32S_TRN1,   /* first receiver conditioning signal: echo canceller training */
     V32S_R1,         /* rate signal R1 until the caller's S arrives */
@@ -447,24 +469,26 @@ typedef struct {
     uint32_t  nsamp;           /* samples since v32_init */
     uint32_t  seg;             /* transmit symbols in this state */
     uint32_t  t_state;         /* samples in this state */
-    uint32_t  t_ca;            /* when the AC-CA reversal left (pulse centre) */
+    uint32_t  t_ca;            /* when the AC-CA reversal left (pulse centre); repeated: the latest */
     uint32_t  t_ac2;           /* when the CA-AC reversal should leave / left */
     int32_t   mt;              /* round trip as measured, samples (includes the caller's 64T) */
-    int       ca_len;          /* symbols of CA to send (0 = not known yet) */
+    int       ca_len;          /* symbols of CA to send (0 = not known yet), from the latest reversal */
+    int       rerev;           /* AC-CA reversals repeated, unanswered (v32.c: REREV_MAX at most) */
     int64_t   tone_ref;        /* level of the caller's tone */
     int       drop_run;
     int       ec_mu;           /* echo canceller step now */
-    int64_t   ec_best; uint32_t ec_block; int ec_stall;
+    int64_t   ec_best; uint32_t ec_block;
     uint32_t  trn1_min;           /* TRN1: 1280 symbols plus the round trip (the far echo of TRN is back only then) */
     int32_t   erle_db10;       /* echo attenuation reached in training, 0.1 dB (diagnostic) */
     unsigned  r2_rates;        /* what the caller offered, of our rates (cfg.rates) */
     int       rate;            /* rate index agreed (-1: none) */
-    int       v32_only;        /* the far end's rate signal (R2 answering, R1 calling) had B4 or B8 clear */
+    int       v32_only;        /* the far end's rate signal (R2 answering, R1 calling) had B4 or B8 clear,
+                                  or we are V.32 (plain): V.32's rates and rate signals from then on */
+    int       plain;           /* v32_set_v32: we are a V.32 modem */
     int       rx_e_seen;
     int       tx_ready, rx_ready;
     int       connected, bitrate;
     int       retrains;        /* retrains begun */
-    int32_t   tone_data_run;   /* data mode: how long an 1800 Hz tone has been there */
     int       carrier;         /* data mode: line signal present */
     int32_t   lost_run;        /* data mode: samples without it */
     /* call mode */
@@ -472,9 +496,16 @@ typedef struct {
     uint32_t  t_cc;            /* our AA-CC transition leaving (pulse centre) */
     uint32_t  t_rev2;          /* the CA-AC reversal at our input */
     int32_t   nt;              /* round trip as measured, samples (includes the answerer's 64 T) */
+    int32_t   nt_max;          /* the longest of this call that led to data mode */
     int32_t   snt_len;         /* symbols of S for NT */
+    linegone_t gone;           /* data mode: the line silent, whatever the canceller leaves */
     int64_t   pw_data;         /* data mode: received power (v32rx_t.pw_raw), slowly followed */
     uint16_t  r1_word, r2_word, r3_word;   /* rate signals received, sent, received */
+    uint8_t   force_uncoded, failed_state;       /* wait in progress on entry to V32S_FAILED */
+    uint8_t   rt_again, rt_asked;   /* retrains begun in the middle of this one: ours (a step of it
+                                       failed), the far end's (its tone); 0 once data moves */
+    uint8_t   rt_late;         /* calling: an AC that never stopped has been taken for a request */
+    uint32_t  rt_time;         /* samples since the first of them began, data mode not back */
     /* rate renegotiation (8), either mode, either role (v32_rn.c) */
     int       rn;              /* one is under way (data mode until the far E's 24 T are over) */
     int       rn_init;         /* 1: we began it (8.1), 0: the far end did (8.2) */
@@ -515,6 +546,13 @@ void    v32_init(v32_t *m, const v32_cfg *cfg);
 /* call mode (6.1): AA first. Annex A: the owner may hold the output back
  * (send silence instead) while AA is sent; nothing else depends on it. */
 void    v32_init_call(v32_t *m, const v32_cfg *cfg);
+/* After v32_init or v32_init_call, before the first tick: be a V.32 modem,
+ * not V.32bis: rates 4800 and 9600 of cfg.rates, V.32's rate signals
+ * (v32_rate_word_v32) and no renegotiation. For tests: our other mode
+ * against a V.32 far end, which no independent peer here plays */
+void    v32_set_v32(v32_t *m);
+/* Same setup window. Require only nonredundant V.32 at 9600. */
+void    v32_set_uncoded(v32_t *m);
 int16_t v32_tick(v32_t *m, int16_t rx);
 /* data mode: start a retrain (7.2 answering, 7.1 calling). Returns 0, or -1
  * when not in data mode. */

@@ -126,7 +126,12 @@ static void test_trn(const double *c, int nc, int main_tap, double amp, double s
     static int16_t lev[6000];
     v92_sgn_t tx; v92_ml_t ml;
     chan_t ch;
-    int n, m = 0, ndec = 0, nerr = 0, first = -1, r, j, last_m = -1, order_bad = 0;
+    int n, m = 0, ndec = 0, nerr = 0, first = -1, r, j, last_m = -1, order_bad = 0, tm;
+    /* beyond the cursor's range the receiver finds TRN1u's start itself and
+     * numbers the symbols afresh, putting the main tap on V92_TRN_ALIGN_TAP:
+     * symbol m is then numbered m + sh */
+    const int c0 = V92_CH_LEAD + main_tap + offset;
+    const int sh = c0 >= V92_TRN_CUR_LO && c0 <= V92_TRN_CUR_HI ? 0 : c0 - V92_TRN_ALIGN_TAP;
     const int n_trn = 2040, n_seq = 600, n_ml = 2400, total = n_trn + n_seq + n_ml;
     double emax = 0, hp = 0, sq = 0;
     memset(&ch, 0, sizeof ch); ch.c = c; ch.nc = nc; ch.sigma = sigma; ch.alaw = alaw;
@@ -152,22 +157,23 @@ static void test_trn(const double *c, int nc, int main_tap, double amp, double s
         r = v92_trn_tick(&t, chan(&ch, s * amp));
         CHECK(r >= 0);
         if (r == 1) {
-            if (first < 0) first = t.dec_m;
+            tm = t.dec_m - sh;
+            if (first < 0) first = tm;
             if (t.dec_m != last_m + 1 && last_m >= 0) order_bad++;
             last_m = t.dec_m;
-            if (t.dec_m >= 0 && t.dec_m < total) { ndec++; if (t.dec_level != lev[t.dec_m]) nerr++; }
+            if (tm >= 0 && tm < total) { ndec++; if (t.dec_level != lev[tm]) nerr++; }
             /* the owner switches at the symbol boundary it knows from the sequences */
-            if (t.dec_m == n_trn + n_seq - 1) v92_trn_levels(&t, 4);
+            if (tm == n_trn + n_seq - 1) v92_trn_levels(&t, 4);
         }
     }
     CHECK(first >= 0 && first < 800);
     CHECK_EQ_I(order_bad, 0);
     CHECK(ndec > total - 800);
     CHECK_EQ_I(nerr, 0);
-    CHECK_EQ_I(t.cpk, V92_CH_LEAD + main_tap + offset);
+    CHECK_EQ_I(t.cpk, c0 - sh);
     /* the estimate against the truth, relative to the main tap */
     for (j = 0; j < V92_CH_NTAP; j++) {
-        int i = j - V92_CH_LEAD - offset;
+        int i = j - V92_CH_LEAD - offset + sh;
         double want = (i >= 0 && i < nc) ? c[i] * amp : 0.0, got = (double)v92_trn_h(&t, j) / 256.0;
         if (fabs(got - want) > emax) emax = fabs(got - want);
         if (fabs(want) > hp) hp = fabs(want);
@@ -180,7 +186,7 @@ static void test_trn(const double *c, int nc, int main_tap, double amp, double s
     CHECK_NEAR(t.hpk, c[main_tap] * amp, 0.05 * hp);       /* as it was when the cursor was chosen */
     /* the residual is the noise: line noise and the quantiser, never less */
     CHECK(sqrt((double)t.res) > sigma * 0.9 && sqrt((double)t.res) < sigma * 1.3 + 0.03 * fabs(amp));
-    CHECK(abs(v92_trn_peak(&t) - 256 * (main_tap + offset)) < 128);
+    CHECK(abs(v92_trn_peak(&t) - 256 * (main_tap + offset - sh)) < 128);
 }
 
 static void test_dead(void)
@@ -202,6 +208,11 @@ int main(void)
     test_trn(C1, 10, 2, -1500, 5, 1, -3);
     test_trn(C2, 11, 2, 7000, 20, 1, 2);
     test_trn(C2, 11, 2, 2500, 10, 0, -2);
+    /* TRN1u's start heard far off (#163: 27 samples late, the main tap at 1;
+     * 40 late, the main tap before the estimate's first; 40 early) */
+    test_trn(C1, 10, 2, 4000, 5, 0, -27);
+    test_trn(C2, 11, 2, -2500, 10, 1, -40);
+    test_trn(C1, 10, 2, 7000, 20, 0, 40);
     test_dead();
     T_REPORT("rx");
 }

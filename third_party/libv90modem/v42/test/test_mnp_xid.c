@@ -15,8 +15,9 @@
  *   attention    the peer's 0x35, 0x36, 0x37 all with N(SA) 1: rate_order
  *                0x35, then 0x36, each once, after its LNA; 0x37 an LNA and
  *                a violation, no order
- *   usr_short    a real Courier's one-octet LT (`N(S)<<4 | 9`) and LT with
+ *   usr_short    a real Courier's short LTs (`N(S)<<4 | 8+n`, n 1 to 3) and LT with
  *                an LA (`08`), fed directly: taken, in order
+ *   la_rules    the confirming LA first, then the LT taken (#66)
  *   size        sizeof(mnp_t) <= 4096
  * One line per case. */
 #include <stdint.h>
@@ -258,6 +259,9 @@ static void usr_short(void)
     static const uint8_t s1[] = { 0x19, 0x0D }, l1[] = { 0x04, 0x01, 0x0D }, s2[] = { 0x29, 0x7E };
     static const uint8_t l3[] = { 0x04, 0x03, 0x41, 0x42 }, s4[] = { 0x49, 0x7E };
     static const uint8_t lt8[] = { 0x08, 0x05, 0x01, 0x08, 0x43, 0x44 };
+    /* the 2- and 3-octet forms as hstcall4-courier-calls-1 had them (`FA 7E 2F`
+     * at 41.397 s, `9B 2B 2B 2B` at 96.585 s), at N(S) 6 and 7 (#66) */
+    static const uint8_t s6[] = { 0x6A, 0x7E, 0x2F }, s7[] = { 0x7B, 0x2B, 0x2B, 0x2B };
     uint8_t f[MNP_MAX_BODY];
     int n, ok;
     rig(0);
@@ -274,15 +278,52 @@ static void usr_short(void)
     usr_feed(l3, sizeof l3);
     usr_feed(s4, sizeof s4);
     usr_feed(lt8, sizeof lt8);
-    ok = usr_k == 7 && memcmp(usr_got, "\x0D\x7E" "AB" "\x7E" "CD", 7) == 0;
+    usr_feed(s6, sizeof s6);
+    usr_feed(s7, sizeof s7);
+    ok = usr_k == 12 && memcmp(usr_got, "\x0D\x7E" "AB" "\x7E" "CD" "\x7E\x2F" "+++", 12) == 0;
     CHECK(ok);
-    CHECK_EQ_I(M.vr, 6);
+    CHECK_EQ_I(M.vr, 8);
     CHECK_EQ_I(mnp_unacked(&M), 0);
     CHECK_EQ_I(M.rx_unknown, 0);
     CHECK_EQ_I(M.rx_bad, 0);
-    printf("usr_short: 19 0D, 04 01 0D, 29 7E, 04 03 AB, 49 7E, 08 05 01 08 CD: %d octets in order %s, V(R) %d; "
+    printf("usr_short: 19 0D, 04 01 0D, 29 7E, 04 03 AB, 49 7E, 08 05 01 08 CD, 6A 7E 2F, 7B 2B 2B 2B: %d octets in order %s, V(R) %d; "
            "our LT acknowledged by the 08's N(R): %s; unknown %lu, bad %lu\n", (int)usr_k, ok ? "intact" : "WRONG",
            (int)M.vr, mnp_unacked(&M) == 0 ? "yes" : "no", M.rx_unknown, M.rx_bad);
+}
+
+/* our LAs on the back channel, fed frames as hstcall3 (2026-12-09) had
+ * them: their N(R)s, in order, written to las; the count */
+static int las_out(uint8_t *las, int max)
+{
+    uint8_t f[MNP_MAX_BODY];
+    int n, k = 0;
+    while ((n = mnp_tx_frame(&M, f)) > 0)
+        if (f[0] == 0x05 && n >= 3 && k < max) las[k++] = f[1];
+    return k;
+}
+
+/* la_rules (#66): holding the back channel (450 / 9600), the far end's LT
+ * 1 before our first frame (calling a Courier, its LT 1 comes before our
+ * back channel is up): our first LA the confirming one, N(R) 0, the next
+ * acknowledging the LT; its LT 2 then acknowledged at once */
+static void la_rules(void)
+{
+    static const uint8_t l1[] = { 0x04, 0x01, 0x0D }, l2[] = { 0x04, 0x02, 0x7E };
+    uint8_t las[16];
+    int n0, n1;
+    rig(0);
+    L.role = HST_ROLE_BACK; L.tx_bps = 450; L.rx_bps = 9600;
+    mnp_set_rates(&M, 450, 9600);
+    mnp_line_restored(&M);
+    usr_k = 0;
+    usr_feed(l1, sizeof l1);
+    n0 = las_out(las, 16);
+    CHECK(n0 == 2 && las[0] == 0x00 && las[1] == 0x01);
+    usr_feed(l2, sizeof l2);
+    n1 = las_out(las + 2, 14);
+    CHECK(n1 == 1 && las[2] == 0x02);
+    printf("la_rules: its LT 1 before our first frame: our LAs N(R) %02X, %02X; its LT 2: %d LA %02X\n",
+           las[0], n0 > 1 ? las[1] : 0xFF, n1, n1 ? las[2] : 0xFF);
 }
 
 static void size(void)
@@ -313,6 +354,7 @@ int main(void)
     data();
     attention();
     usr_short();
+    la_rules();
     size();
     k_pinned();
     T_REPORT("test_mnp_xid");

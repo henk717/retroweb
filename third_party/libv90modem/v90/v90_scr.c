@@ -21,19 +21,29 @@ int v90_descramble_gpc(v90_scr_t *s, int bit) { return scr(s, bit, V34_GPC, 1); 
 int v90_scramble_gpa(v90_scr_t *s, int bit)   { return scr(s, bit, V34_GPA, 0); }
 int v90_descramble_gpa(v90_scr_t *s, int bit) { return scr(s, bit, V34_GPA, 1); }
 
-/* eight bits at a time through v34_scramble_n / v34_descramble_n */
+/* eight bits at a time through v34_scramble_n / v34_descramble_n.
+ * Whole octets are packed and unpacked without a loop: 1.1 % of cost-v92a
+ * (ARMv5, 34666 bit/s up) */
 static void scr_bits(v90_scr_t *s, uint8_t *bits, int n, int poly, int descramble)
 {
     v34_scr_t t;
     v34_scr_init(&t, poly);
     t.sr = s->reg;
-    while (n > 0) {
-        int c = n < 8 ? n : 8, k;
+    for (; n >= 8; bits += 8, n -= 8) {
+        unsigned w = (bits[0] & 1u) << 7 | (bits[1] & 1u) << 6 | (bits[2] & 1u) << 5 | (bits[3] & 1u) << 4
+                   | (bits[4] & 1u) << 3 | (bits[5] & 1u) << 2 | (bits[6] & 1u) << 1 | (bits[7] & 1u);
+        w = descramble ? v34_descramble_n(&t, w, 8) : v34_scramble_n(&t, w, 8);
+        bits[0] = (uint8_t)(w >> 7 & 1); bits[1] = (uint8_t)(w >> 6 & 1);
+        bits[2] = (uint8_t)(w >> 5 & 1); bits[3] = (uint8_t)(w >> 4 & 1);
+        bits[4] = (uint8_t)(w >> 3 & 1); bits[5] = (uint8_t)(w >> 2 & 1);
+        bits[6] = (uint8_t)(w >> 1 & 1); bits[7] = (uint8_t)(w & 1);
+    }
+    if (n > 0) {
+        int k;
         unsigned w = 0;
-        for (k = 0; k < c; k++) w = (w << 1) | (bits[k] & 1u);
-        w = descramble ? v34_descramble_n(&t, w, c) : v34_scramble_n(&t, w, c);
-        for (k = c - 1; k >= 0; k--, w >>= 1) bits[k] = (uint8_t)(w & 1);
-        bits += c; n -= c;
+        for (k = 0; k < n; k++) w = (w << 1) | (bits[k] & 1u);
+        w = descramble ? v34_descramble_n(&t, w, n) : v34_scramble_n(&t, w, n);
+        for (k = n - 1; k >= 0; k--, w >>= 1) bits[k] = (uint8_t)(w & 1);
     }
     s->reg = t.sr;
 }

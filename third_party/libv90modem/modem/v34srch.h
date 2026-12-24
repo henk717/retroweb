@@ -17,13 +17,22 @@
 #define V34SRCH_PH_PTS 128      /* points the carrier's phase is found from */
 
 typedef struct v34srch {
+    /* (first: what runs on every sample and symbol, near the start for
+     * ARM's short load offsets) its history is kept from hist_from
+     * (find.pos) on; quiet: not kept (good data for SUP34_QUIET_AFTER
+     * symbols in a row: calm; sup34.h) */
+    int32_t      quiet, calm;
+    uint32_t     hist_from;
+    int32_t      gap_run, gap_len;  /* received samples at 0 in a row; the last such run, a
+                                       slot the host filled */
+    uint32_t     gap_t;             /* when it ended */
+    int64_t      favg;              /* the carrier's frequency, averaged (qamrx_keep), Q12 */
+    int32_t      keep_i, keep_n, keeps;
     ecfind_t     find;              /* where has the echo gone (find.on: searching) */
     /* the receiver as it was: the last two snapshots, and the clock of the
      * last eight (timing's rate over them) */
     qamrx_keep_t keep[2];
     struct { uint32_t clock; int32_t nsym; } keep_at[8];
-    int64_t      favg;              /* the carrier's frequency, averaged (qamrx_keep), Q12 */
-    int32_t      keep_i, keep_n, keeps;
     /* the carrier's phase, looked for after a put-back */
     v34_pt_t     ph[V34SRCH_PH_PTS];
     int32_t      ph_n, ph_k, ph_best, ph_fine;  /* ph_n: points, from -PH_SKIP on; -PH_OFF: idle */
@@ -50,19 +59,21 @@ typedef struct v34srch {
     int32_t      find_stayed;       /* its verdict so far: the echo stayed, on every canceller
                                        that matters (nothing to move: an alarm, or an
                                        undecodable B1, need not wait for it) */
-    int32_t      inrow;             /* the alarm's bad symbols in a row (the rules' resync) */
+    int32_t      find_loud;         /* at one of its verdicts, an echo loud enough to be the
+                                       error (find_tick's this_one): with find_stayed, it
+                                       stayed; without, the error is none of an echo's */
+    int32_t      inrow;            /* the alarm's bad symbols in a row (the rules' resync) */
     int32_t      coast;             /* the receiver coasts (v34up_data_coast) */
     int32_t      resume;            /* put the receiver back after the next symbol */
     int32_t      b1_bad;            /* B1 of this start of data was undecodable */
-    int32_t      gap_run, gap_len;  /* received samples at 0 in a row; the last such run, a
-                                       slot the host filled */
-    uint32_t     gap_t;             /* when it ended */
     /* what it did, for the supervisor's measurements (sup_meas_t) and the
      * owner */
     int32_t      finds;             /* times the cancellers were moved this start-up */
     uint32_t     moved_t, slip_t;   /* when it last moved one; when it last read a slip
                                        towards the far end */
     int32_t      moved, slipped;    /* there has been one (moved_t, slip_t hold) */
+    int32_t      armed;             /* (#69) 1: this start-up's data mode reached; 2: the API
+                                       has recorded it (SUPR_ECHO_ARMED, its armed_check) */
 } v34srch_t;
 
 #endif

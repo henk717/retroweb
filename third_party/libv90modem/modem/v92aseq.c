@@ -11,11 +11,6 @@ void v92aseq_init(v92aseq_t *s)
     s->crc_at = NONE_YET;
 }
 
-void v92aseq_phase4(v92aseq_t *s)
-{
-    v92aseq_init(s);            /* nothing stored */
-}
-
 void v92aseq_restart(v92aseq_t *s)
 {
     uint8_t has = s->has;

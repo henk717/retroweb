@@ -48,6 +48,7 @@
 #ifndef V90D_MODEM_K56D_H
 #define V90D_MODEM_K56D_H
 #include <stdint.h>
+#include "linegone.h"
 #include "seqhunt.h"
 #include "ec.h"
 #include "ecdly.h"
@@ -64,7 +65,7 @@
 #define K56D_DRAIN 2                /* catchup: its S came while catching up */
 
 /* time limits, ms (each under 10 s) */
-#define K56D_T_S    3000    /* the end of our Js to the client's S */
+#define K56D_T_S    3000    /* from the later of our Js end and the announced MD end to S */
 #define K56D_T_J    3200    /* its S to its J24: S, S-bar, PP and the longest TRN of
                                "Upstream and J24" (6430 T), 2.14 s, and 1 s (Ruling F4) */
 #define K56D_T_MP   4000    /* the start of our TRN2B to its MP (Ruling F4) */
@@ -159,6 +160,7 @@ typedef struct {
     int        ec_mu;
     int32_t    ec_n;                /* samples of our TRN1A.. TRN1C seen by the canceller */
     ecdly_t    ecd;                 /* what we sent; ecd.delay the echo delay in use */
+    linegone_t gone;                    /* data mode: the line silent, whatever the canceller leaves */
     sdet_t     sdet;
     sres_t     sres;                /* its S out of data mode: a renegotiation */
     tonedet_t  tone_b;              /* its tone B in data mode or a renegotiation: a retrain */

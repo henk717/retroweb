@@ -169,6 +169,12 @@ typedef struct {
     int32_t level;              /* RMS of Sd at the A/D, A/D units */
     /* training reference, channel estimate */
     v90_scr_t scr; int32_t mref; int16_t L;
+    /* (0.9.0, #29) the hunt for Rd (v90arx_hunt; its storage the owner's,
+     * hs; these three and hs in what was padding: on ARM every other field
+     * where it was, the size the same) */
+    int16_t hunt_on;            /* 1: it runs (and holds the adaptation) */
+    int16_t hunt_got;           /* 1 or 2: found, Rd + + + - - - or - - - + + + (0: not yet) */
+    int16_t tail_on;            /* the slip watch or the hunt: the equaliser's one test (sw_on | hunt_on) */
     uint64_t l_rcp;             /* floor((2^64 - 1) / L), for divisions by L */
     uint64_t ll_rcp;            /* ... / L^2: the estimate's step while the symbols are known */
     int16_t ls[6];              /* UINFO's level by interval on TRN1d (L, or what ls_set found) */
@@ -208,6 +214,7 @@ typedef struct {
     int32_t kf, kb;             /* normalised steps, recomputed every 64 symbols */
     int     shf, shb;
     int     hold;               /* 1: no adaptation */
+    struct v90arx_hunt_s *hs;   /* (#29) the hunt's storage (v90arx_hunt), the owner's */
     uint64_t mse;               /* smoothed e^2, Table 1 units^2 Q8 */
     uint64_t mse_slot[6];       /* ... by data frame interval */
     int64_t gmse;               /* ... of the symbols adapted on (the gate) */
@@ -246,6 +253,24 @@ typedef struct {
     v90arx_snap_t snap[2];      /* every V90ARX_SLIP_SNAP decisions adapted on: the last, the one
                                    before (v90arx_slip: a report that came late) */
     uint64_t fill_hist;         /* the low flag of the last 64 samples, newest in bit 0 */
+    /* the slip watch (v90arx_slip_watch; 0.9.0, #61) */
+    int16_t  sw_on;             /* 1: it runs */
+    int16_t  sw_self;           /* 1: the hold under way is its own repair (its undo moves no canceller) */
+    int16_t  sw_n, sw_far;      /* decisions since a run's first far one (0: no run), far ones of them */
+    int16_t  sw_win;            /* the decisions its repair made again, before the hold (for an undo) */
+    int16_t  sw_c;              /* a repair (or its undo) not yet taken by the owner: numbers moved by */
+    int16_t  sw_cnt;            /* ... decisions made again under the new numbers, */
+    int16_t  sw_at;             /* ... after this tick's first sw_at decisions (out[]) */
+    int32_t  sw_m0;             /* ... the oldest of them, its number before */
+    uint32_t sw_first;          /* neq of the run's first far decision */
+    int64_t  sw_g;              /* the gate (gmse) as it stood then */
+    int64_t  sw_g0;             /* gmse before this decision adapted it (sw_watch) */
+    int64_t  sw_gref;           /* the gate's floor outside runs: down at once, up over some 8192
+                                   decisions (0: none yet; sw_watch) */
+    uint32_t sw_repairs, sw_undone;     /* this call (tests) */
+    int32_t  kl[V90ARX_SLIP_HIST];      /* the level symbol number m was known at (Q YF) by m & (HIST
+                                           - 1); V90ARX_KL_DECIDED, or V90ARX_KL_UNSEEN for a number
+                                           not given to a symbol since the watch began */
 } v90arx_t;
 
 /* The fill watch (0.8.0). In data mode the downstream is never silent: the
@@ -366,6 +391,83 @@ static inline int v90arx_fill_take(v90arx_t *r) { int s = r->fill_seen; r->fill_
 #define V90ARX_SLIP_REFILL 40000    /* ... one back every 5 s */
 #define V90ARX_HY_FILL     INT32_MIN    /* hy[]: a decision held as fill */
 int  v90arx_slip(v90arx_t *r, int delta, int32_t late);
+
+/* The slip watch (0.9.0, #61; off unless the owner turns it on: the
+ * caller's V90M_OPT_V90_SLIP_REPAIR). A sample dropped or repeated on the
+ * way with no host to report it (a jitter buffer between clocks that run
+ * apart: one every 1.25 s at 100 ppm, every 6.25 s at 20) moves every
+ * symbol after it into the next or the last data frame interval: each is
+ * sliced on another interval's constellation, or compared with another
+ * symbol's known level (the DIL), and the decisions fed back run the
+ * equaliser away within some 20 ms (measured: the error 10 dB up 10 ms
+ * after, 40 dB up 20 ms after; the owner's watch retrains 250 ms later,
+ * and in Phase 3 or 4 the start-up fails). The waveform itself is whole
+ * (the codec's clock has not moved), so the timing loop sees nothing.
+ *
+ * In decision directed operation, outside a hold or a fill (one still in
+ * the equaliser's span included): a decision far off its point (beyond
+ * 4 sigma of the error adapted on) begins a run, unless that gate stands
+ * 12 dB over its floor (the equaliser already going: a late packet's
+ * hole, a burst; a slip's run starts within 7 dB of it, measured);
+ * V90ARX_SW_LOOK decisions on, V90ARX_SW_MIN or more of them far off (the
+ * gate as it stood at the run's start) bring a search. A run may begin
+ * before the slip (a far decision of noise just ahead of it), so the
+ * search tries each split of the run, at every far decision from the
+ * newest back to the V90ARX_SW_MIN-th: the older part as numbered, the
+ * newer part under a shift of the numbers with another interval, +1 and
+ * -1 first, then +2, -2 and 3 only where neither of those fits (a
+ * constellation alike in two intervals lets a wider shift fit as well).
+ * Each shift decides its part again as the late report does (v90arx_slip:
+ * each from its output, corrected by what the ones before it that change
+ * fed back), a known symbol at the known level of its new number (kl[];
+ * a number no symbol has had keeps it as it was). A split fits when its
+ * decisions come out far off at most one in 8 and fewer than a quarter of
+ * the run's, or, every decision of the newer part a known symbol (the
+ * DIL's), when their squared error is under a sixteenth of the run's
+ * as numbered (a known symbol is adapted on even far off, which lets the
+ * gate grow, so a shifted run can stay beyond it while its error falls
+ * by 20 dB; a decided run going away comes out nearer under almost any
+ * numbering, the reason for known symbols only); the fit with the least
+ * error is a slip found:
+ * what was learnt goes back to the older snapshot, the numbers move from
+ * the split on and the newer part is decided again, as for a host's report
+ * of the same slip that late, and the hold and its confirmation follow
+ * (undone, the numbers back, when the decisions after it are far off: for
+ * a known symbol, off by more than an eighth of its level). None fits:
+ * nothing is done (a noise burst, a hit, a level step: the owner's
+ * watches as before). A run of far decisions that no shift explains
+ * stands, it is not chased.
+ *
+ * Jd and Jd' have the same point in every interval, so a slip there shows
+ * no error: the owner checks the DIL's first number, which falls on a
+ * data frame boundary (m mod 6 = 0), and moves the numbers by what it is
+ * off (v90arx_renumber) before the DIL's levels are counted.
+ *
+ * The canceller does not move with it: the slip was somewhere ahead of the
+ * line (in the network's buffer: the echo of what we send, our own
+ * line's, does not pass it), unlike a host's report of its own buffer.
+ * The owner takes each repair (v90arx_slip_found) to put right what it
+ * counted on the numbers (the DIL's levels) and to note the decision. */
+#define V90ARX_SW_LOOK     24       /* decisions from a run's first far one to its judgement */
+#define V90ARX_SW_MIN      6        /* ... far ones among them (the first too) for a search */
+#define V90ARX_KL_DECIDED  INT32_MIN        /* kl[]: the symbol was decided, not known */
+#define V90ARX_KL_UNSEEN   (INT32_MIN + 1)  /* ... no symbol had that number */
+void v90arx_slip_watch(v90arx_t *r, int on);
+/* A repair of the watch's (or its undo) since the last call: the shift
+ * the numbers moved by (slip_mod6: -3 .. 2), with *m0 the oldest
+ * decision made again under its number before, *n how many there were
+ * (m0 .. m0 + n - 1, all of them given in out[] by now), *at how many of
+ * this tick's out[] came before it (the owner puts its counts right
+ * before it takes the next); 0 when none. Takes it. */
+int  v90arx_slip_found(v90arx_t *r, int32_t *m0, int *n, int *at);
+/* The owner found the numbers out of step by -c (a data frame boundary of
+ * the digital modem's at a symbol number not a multiple of 6, where every
+ * interval looked alike to the receiver: TRN1d's decision directed end and
+ * Jd, before the DIL): they move by c (mod 6), the newest 256 decisions
+ * with them, and the error kept by interval goes to its interval (0.9.0,
+ * #61). Nothing learnt is undone: in such a stretch the decisions are the
+ * same in every interval */
+void v90arx_renumber(v90arx_t *r, int c);
 /* A drop's zeros still owed, one a call, before the next sample: the
  * decisions made (0..2, in r->out[] as v90arx_tick's), or -1 when none is
  * owed. */
@@ -416,13 +518,45 @@ void v90arx_edge(v90arx_t *r, int on);
  * correction; the equaliser and the estimate go on. */
 void v90arx_timing_hold(v90arx_t *r, int on);
 
-/* Freeze (1) or release (0) all adaptation: equaliser, estimate, timing. */
+/* Freeze (1) or release (0) all adaptation: equaliser, estimate, timing.
+ * (A release waits while the hunt for Rd runs: v90arx_hunt.) */
 void v90arx_hold(v90arx_t *r, int on);
+
+/* The hunt's storage (v90arx_hunt): the owner's, kept out of v90arx_t
+ * (whose fields the equaliser reaches every symbol) */
+typedef struct v90arx_hunt_s {
+    int16_t  f0;                /* m % 6 of a data frame's first symbol */
+    int16_t  run;               /* symbols in a row that one polarity has fitted */
+    int16_t  hd[2][2 * V90ARX_NB];  /* Rd's levels under each polarity, as d[] (doubled, at dpos) */
+    int64_t  hen[2];            /* ... the squared error each leaves, smoothed (Q YF squared) */
+    int64_t  e2;                /* ... the best one's, summed over the run */
+} v90arx_hunt_t;
+
+/* The hunt for Rd (0.9.0, #29; the owner's click renegotiation): a lost
+ * receiver (one impulse on a line whose low frequency tail sits in the
+ * decision feedback) keeps its taps but feeds back its own wrong decisions,
+ * and decides the digital modem's Rd as wrongly as its data. Rd is known
+ * but for its polarity: in every interval the largest point of the
+ * constellation in use, + + + - - - from the data frame's first symbol
+ * (f0 = its m % 6), or the inverse. On (1), all adaptation is held and two
+ * more feedback lines carry those levels under each polarity beside d[];
+ * the output under each (the forward taps' sum less its line's) is
+ * compared with its own level. Once one leaves a squared error under 1/64
+ * of the largest point's and a sixteenth of the other's, 12 symbols in a
+ * row, its line becomes d[] (and the estimate's symbols): the decisions
+ * are Rd's from then on, the error (mse, mse_slot) the mean of that run,
+ * the hold ends (hunt_got 1 or 2). hs: the storage, the owner's, used
+ * until the hunt ends. Off (0; hs not used): ends a hunt under way and
+ * its hold. Not found, it runs until the owner ends it. */
+void v90arx_hunt(v90arx_t *r, int on, int f0, v90arx_hunt_t *hs);
 
 /* Clock offset of our A/D from the network, as measured, in 1/256 ppm. */
 int32_t v90arx_ppm_q8(const v90arx_t *r);
 /* Smoothed squared error, Table 1 units squared, Q8 (all slots, or one). */
 static inline uint64_t v90arx_mse(const v90arx_t *r) { return r->mse; }
 static inline uint64_t v90arx_mse_slot(const v90arx_t *r, int s) { return r->mse_slot[s]; }
+/* the gate the slip watch judges by (gmse; in a run, as it stood at its
+ * start: the decisions out of step drive gmse up), Q YF squared */
+static inline int64_t v90arx_sw_gate(const v90arx_t *r) { return r->sw_n ? r->sw_g : r->gmse; }
 
 #endif

@@ -11,14 +11,12 @@
 
 typedef struct {
     int32_t  fs, baud;
-    int      state;                /* 0 idle, 1 in character */
-    uint32_t acc;                  /* bit-phase accumulator (units of baud; wraps at fs) */
+    int      state;        /* 0 idle, 1 in character */
+    uint32_t acc;          /* bit-phase accumulator (units of baud; wraps at fs) */
     int      nbit;
     uint8_t  sh;
     int32_t  mark_run;     /* samples of continuous mark since the last character */
     int32_t  pre_run;      /* mark_run latched at the start edge of the current char */
-    int32_t  space_run;    /* consecutive space samples at the start edge (debounce) */
-    int32_t  qual;         /* samples of space required for a credible start edge */
 } arx_t;
 
 void arx_init(arx_t *a, int fs, int baud);

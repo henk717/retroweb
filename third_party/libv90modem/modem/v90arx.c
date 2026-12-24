@@ -10,6 +10,7 @@
 #include "v90_pcm.h"
 #include "sintab.h"           /* the band edge's image (edge_image) */
 #include "fixmath.h"
+#include "compiler.h"           /* V90M_NOINLINE (the slip watch kept off the equaliser's path) */
 
 #define ONE32    ((int64_t)1 << 32)
 #define AGC_RMS  4096           /* Sd at the equaliser input */
@@ -109,7 +110,7 @@ void v90arx_fill_auto(v90arx_t *r, int on)
 
 void v90arx_hold(v90arx_t *r, int on)
 {
-    r->hold = on != 0;
+    r->hold = on != 0 || r->hunt_on;    /* (#29: the hunt forms its sums on the held taps) */
     if (r->hold) r->slew = 0;   /* the timing loop's phase correction is per block: none while it waits */
 }
 
@@ -178,6 +179,34 @@ static int64_t upd_sb(int32_t *h, const int16_t *sb, int32_t m0, int64_t es)
 }
 #undef UPD1
 
+/* upd_sb for |es| < 2^16: es s is then below 2^31 in magnitude, so
+ * (es s) >> 8 is one 32-bit product. The same taps and the same sum. */
+#define UPD2(jj, ss) do { int32_t s_ = (ss), v_ = (int32_t)((uint32_t)h[jj] + (uint32_t)((es * s_) >> 8)); \
+        h[jj] = v_; an += (int64_t)v_ * p_; p_ = s_; } while (0)
+static V90M_NOINLINE int64_t upd_small(int32_t *h, const int16_t *sb, int32_t m0, int32_t es)
+{
+    int32_t p_ = 0;
+    int64_t an = 0;
+    int i0 = (int)(m0 & 255), j = 0, n1 = i0 + 1 < V90ARX_NCH ? i0 + 1 : V90ARX_NCH;
+    const int16_t *s = sb + i0;
+    for (; j + 4 <= n1; j += 4, s -= 4) { UPD2(j, s[0]); UPD2(j + 1, s[-1]); UPD2(j + 2, s[-2]); UPD2(j + 3, s[-3]); }
+    for (; j < n1; j++, s--) UPD2(j, s[0]);
+    s = sb + i0 - j + 256;
+    for (; j + 4 <= V90ARX_NCH; j += 4, s -= 4) { UPD2(j, s[0]); UPD2(j + 1, s[-1]); UPD2(j + 2, s[-2]); UPD2(j + 3, s[-3]); }
+    for (; j < V90ARX_NCH; j++, s--) UPD2(j, s[0]);
+    return an;
+}
+#undef UPD2
+
+/* the tap update by the size of its step. A step of 0 leaves the taps as
+ * they are: the next sum is dot_sb's but its newest term */
+static int64_t upd_step(int32_t *h, const int16_t *sb, int32_t m0, int64_t es)
+{
+    if (es == 0) return dot_sb(h, sb, m0 + 1) - (int64_t)h[0] * sb[(m0 + 1) & 255];
+    if (es > -65536 && es < 65536) return upd_small(h, sb, m0, (int32_t)es);
+    return upd_sb(h, sb, m0, es);
+}
+
 /* n / L (truncated, as C divides) by L's reciprocal (divrcp.h): L is fixed
  * for the call (UINFO's level) */
 static int64_t div_l(const v90arx_t *r, int64_t n) { return divrcp_sdiv(n, (uint64_t)r->L, r->l_rcp); }
@@ -228,7 +257,7 @@ static void estimate(v90arx_t *r, int32_t k, int64_t pd, int g)
     else if (pd <= (int64_t)UINT32_MAX) es = div_s64_u32(n, (uint32_t)pd);
     else es = n / pd;
     es >>= g;
-    r->hnext = upd_sb(r->h, r->sb, m0, es);
+    r->hnext = upd_step(r->h, r->sb, m0, es);
     r->hnext_m0 = m0 + 1;
     r->res += (((int64_t)e * e) - r->res) / 64;
     r->nest = clk_sat_inc(r->nest);
@@ -697,33 +726,108 @@ static int32_t slip_level(const v90arx_t *r, int32_t m, int32_t y)
     int uc, pos;
     return slice(&r->cons, (int)(((m % 6) + 6) % 6), y, &uc, &pos) >> V90ARX_YF;
 }
-static void slip_relabel(v90arx_t *r, int32_t c, int n)
+/* With the slip watch on (v90arx_slip_watch), a symbol the owner knew is
+ * taken at its known level (kl[]), Q YF: the DIL's symbols are known, and
+ * the slicer's levels say nothing of them. *keep: the new number was
+ * never given to a symbol (a shift forward, its last numbers) while the
+ * old one was known: its known level is not asked for ahead (the owner's
+ * sequence would move on), so the level fed back stays as it was. Off,
+ * or a decided symbol: slip_level's (Q YF). */
+static int32_t relabel_level(const v90arx_t *r, int32_t m, int32_t y)
+{
+    int uc, pos;
+    if (r->sw_on) {
+        int32_t k = r->kl[m & (V90ARX_SLIP_HIST - 1)];
+        if (k != V90ARX_KL_DECIDED && k != V90ARX_KL_UNSEEN) return k;
+    }
+    return slice(&r->cons, (int)(((m % 6) + 6) % 6), y, &uc, &pos);
+}
+static int kl_known(int32_t k) { return k != V90ARX_KL_DECIDED && k != V90ARX_KL_UNSEEN; }
+
+/* One decision of slip_relabel and slip_try: the decision of age a (0 the
+ * newest; number mo before, mo + c now) made again from its output hy and
+ * what the ones before it that change fed back (dl), its new level (Q YF)
+ * in *ln, the old in *lo; 0, or 1 to keep it as it was (relabel_level) */
+static int relabel_one(const v90arx_t *r, const int16_t *dl, int a, int32_t mo, int32_t c, int32_t hy,
+                       int32_t *y, int32_t *lo, int32_t *ln)
+{
+    int64_t fb = 0;
+    int j;
+    for (j = 0; j < V90ARX_NB; j++) fb += (int64_t)r->b[j] * dl[(a + 1 + j) % V90ARX_NB];
+    *y = hy + asr64(fb, 16 - V90ARX_YF);
+    if (!r->sw_on) {
+        /* the level fed back was the old output's on the old interval */
+        *ln = slip_level(r, mo + c, *y) * (1 << V90ARX_YF);
+        *lo = slip_level(r, mo, hy) * (1 << V90ARX_YF);
+        return 0;
+    }
+    *lo = relabel_level(r, mo, hy);
+    if (r->kl[(mo + c) & (V90ARX_SLIP_HIST - 1)] == V90ARX_KL_UNSEEN && kl_known(r->kl[mo & (V90ARX_SLIP_HIST - 1)])) {
+        *ln = *lo;
+        return 1;
+    }
+    *ln = relabel_level(r, mo + c, *y);
+    return 0;
+}
+
+/* the newest decision's symbol number: one a network sample (equalise) */
+static int32_t newest_m(const v90arx_t *r)
+{
+    return clk_diff(r->n - 1, r->n0) - V90ARX_DFF - (r->cpk - V90ARX_LEAD);
+}
+
+/* ec: the canceller's reference moves by the whole shift (a host's
+ * report: the echo came through its buffer); 0 for the slip watch's */
+static void slip_relabel(v90arx_t *r, int32_t c, int n, int ec)
 {
     const int K = V90ARX_SLIP_HIST - 1;
     int16_t dl[V90ARX_NB];              /* old less new level, by age mod NB (0 outside the n) */
-    /* the newest decision's symbol number: one a network sample (equalise) */
-    int32_t dm = clk_diff(r->n - 1, r->n0) - V90ARX_DFF - (r->cpk - V90ARX_LEAD);
-    int a, j;
-    r->ec_move = (int16_t)(r->ec_move - c);      /* (the canceller's reference by the whole shift) */
+    int32_t dm = newest_m(r);
+    int a;
+    if (ec) r->ec_move = (int16_t)(r->ec_move - c);      /* (the canceller's reference by the whole shift) */
     c = slip_mod6(c);
     if (n > V90ARX_SLIP_HIST - V90ARX_NB) n = V90ARX_SLIP_HIST - V90ARX_NB;
     memset(dl, 0, sizeof dl);
     for (a = n - 1; a >= 0; a--) {
         int i = (int)((r->neq - (uint32_t)a) & (uint32_t)K);
-        int32_t y, dv;
-        int64_t fb = 0;
+        int32_t y, lo, ln, dv;
         if (r->hy[i] == V90ARX_HY_FILL) { dl[a % V90ARX_NB] = 0; continue; }  /* held as fill: nothing fed back, still */
-        for (j = 0; j < V90ARX_NB; j++) fb += (int64_t)r->b[j] * dl[(a + 1 + j) % V90ARX_NB];
-        y = r->hy[i] + asr64(fb, 16 - V90ARX_YF);
-        /* the level fed back was the old output's on the old interval */
-        dv = slip_level(r, dm - a + c, y);
-        dl[a % V90ARX_NB] = (int16_t)(slip_level(r, dm - a, r->hy[i]) - dv);
+        (void)relabel_one(r, dl, a, dm - a, c, r->hy[i], &y, &lo, &ln);
+        dv = ln >> V90ARX_YF;
+        dl[a % V90ARX_NB] = (int16_t)((lo >> V90ARX_YF) - dv);
         r->hy[i] = y;
         r->sb[(dm - a + c) & 255] = (int16_t)dv;
         if (a < V90ARX_NB) { int p = (r->dpos + a) % V90ARX_NB; r->d[p] = r->d[p + V90ARX_NB] = (int16_t)dv; }
     }
+    /* the watch's: numbers given to no symbol yet are known at no level */
+    if (r->sw_on) for (a = 1; a <= c; a++) r->kl[(dm + a) & K] = V90ARX_KL_UNSEEN;
     r->n0 -= (uint32_t)c;
     r->eqnext_m = -1; r->hnext_m0 = -1;     /* m moves */
+}
+
+/* slip_relabel's decisions without it (nothing written): how many of the
+ * newest n come out far off (beyond 4 sigma of the gate g) under the
+ * shift c, and in *en the sum of their errors squared (c = 0: the
+ * decisions as they stand) */
+static int slip_try(const v90arx_t *r, int32_t c, int n, int64_t g, int64_t *en)
+{
+    const int K = V90ARX_SLIP_HIST - 1;
+    int16_t dl[V90ARX_NB];
+    int32_t dm = newest_m(r);
+    int a, far = 0;
+    c = slip_mod6(c);
+    memset(dl, 0, sizeof dl);
+    *en = 0;
+    for (a = n - 1; a >= 0; a--) {
+        int32_t hy = r->hy[(r->neq - (uint32_t)a) & (uint32_t)K], y, lo, ln, e;
+        if (hy == V90ARX_HY_FILL) { dl[a % V90ARX_NB] = 0; continue; }
+        if (relabel_one(r, dl, a, dm - a, c, hy, &y, &lo, &ln)) { dl[a % V90ARX_NB] = 0; continue; }
+        dl[a % V90ARX_NB] = (int16_t)((lo >> V90ARX_YF) - (ln >> V90ARX_YF));
+        e = y - ln;
+        *en += (int64_t)e * e;
+        if ((int64_t)e * e > 16 * g) far++;
+    }
+    return far;
 }
 
 /* the reports' budget: one back every V90ARX_SLIP_REFILL network samples,
@@ -737,15 +841,31 @@ static void slip_refill(v90arx_t *r)
     if (r->slip_tokens >= V90ARX_SLIP_TOKENS) r->slip_t0 = r->n;
 }
 
+/* what was learnt back to the older snapshot (v90arx_slip's late report,
+ * the slip watch's repair) */
+static void slip_restore(v90arx_t *r)
+{
+    const v90arx_snap_t *q = &r->snap[1];
+    int s;
+    if (!q->valid) return;
+    memcpy(r->f, q->f, sizeof r->f); memcpy(r->b, q->b, sizeof r->b); memcpy(r->h, q->h, sizeof r->h);
+    r->gmse = r->sw_g0 = q->gmse;
+    for (s = 0; s < 6; s++) if (q->mse_slot[s] < r->mse_slot[s]) r->mse_slot[s] = q->mse_slot[s];
+    if (q->mse < r->mse) r->mse = q->mse;
+    r->dsn.step = 0;
+    r->snap[0] = *q;            /* (the newer was taken out of step since, maybe: a second late
+                                   report, or the next snapshot's turn, takes the same) */
+}
+
 int v90arx_slip(v90arx_t *r, int delta, int32_t late)
 {
-    int net = r->slip_net + delta, s;
-    const v90arx_snap_t *q = &r->snap[1];
+    int net = r->slip_net + delta;
     if (r->state != V90ARX_DD || delta == 0 || net > V90ARX_SLIP_MAX || net < -V90ARX_SLIP_MAX) return -1;
     slip_refill(r);
     if (r->slip_tokens <= 0) return -1;
     r->slip_tokens--;
     r->slip_net = (int16_t)net;
+    r->sw_self = 0; r->sw_n = 0;            /* (a hold of the watch's becomes the host's) */
     if (late <= V90ARX_SLIP_LATE) { slip_shift(r, delta); return 0; }
     /* decided out of step since, and adapted on (the gate lets the
      * decisions out of step that land near a point through): what was
@@ -761,17 +881,9 @@ int v90arx_slip(v90arx_t *r, int delta, int32_t late)
      * late samples, not delta (a hole of 70 or more at some places of a
      * call runs the feedback away, as a fill's can, docs/limits.md:
      * measured, test_line_events' V.90 call 93 s in) */
-    if (q->valid) {
-        memcpy(r->f, q->f, sizeof r->f); memcpy(r->b, q->b, sizeof r->b); memcpy(r->h, q->h, sizeof r->h);
-        r->gmse = q->gmse;
-        for (s = 0; s < 6; s++) if (q->mse_slot[s] < r->mse_slot[s]) r->mse_slot[s] = q->mse_slot[s];
-        if (q->mse < r->mse) r->mse = q->mse;
-        r->dsn.step = 0;
-        r->snap[0] = *q;            /* (the newer was taken out of step since, maybe: a second late
-                                       report, or the next snapshot's turn, takes the same) */
-    }
-    if (delta > late) { slip_relabel(r, -late, late - V90ARX_SLIP_LATE); slip_shift(r, delta - late); }
-    else { slip_relabel(r, -delta, late - V90ARX_SLIP_LATE); slip_hold_new(r); }
+    slip_restore(r);
+    if (delta > late) { slip_relabel(r, -late, late - V90ARX_SLIP_LATE, 1); slip_shift(r, delta - late); }
+    else { slip_relabel(r, -delta, late - V90ARX_SLIP_LATE, 1); slip_hold_new(r); }
     return 0;
 }
 
@@ -793,24 +905,280 @@ static void slip_done(v90arx_t *r)
     r->slip_net = 0;
     if (net == 0 || net % 6 == 0) return;
     if (r->slip_cnt >= V90ARX_SLIP_CHECK / 2 && r->slip_bad * V90ARX_SLIP_BAD > r->slip_cnt) {
-        slip_relabel(r, net, r->slip_ndec - V90ARX_SLIP_LATE);
+        if (r->sw_self) {
+            /* the watch's: its run and the hold made again under the numbers
+             * they had, the owner told as of a repair */
+            int n = r->sw_win + r->slip_ndec;
+            if (n > V90ARX_SLIP_HIST - V90ARX_NB) n = V90ARX_SLIP_HIST - V90ARX_NB;
+            r->sw_c = (int16_t)slip_mod6(net); r->sw_cnt = (int16_t)n; r->sw_m0 = newest_m(r) - n + 1;
+            r->sw_at = (int16_t)r->nout;
+            r->sw_undone++;
+            slip_relabel(r, net, n, 0);
+        } else slip_relabel(r, net, r->slip_ndec - V90ARX_SLIP_LATE, 1);
         slip_hold_new(r);
     } else if (r->slip_tokens < V90ARX_SLIP_TOKENS) r->slip_tokens++;
+    r->sw_self = 0;
+}
+
+/* ---- the slip watch (v90arx.h, v90arx_slip_watch) ---------------------------- */
+
+void v90arx_slip_watch(v90arx_t *r, int on)
+{
+    int i;
+    r->sw_on = (int16_t)(on != 0);
+    r->tail_on = (int16_t)(r->sw_on | r->hunt_on);
+    r->sw_n = 0; r->sw_c = 0; r->sw_self = 0; r->sw_gref = 0; r->sw_g0 = r->gmse;
+    for (i = 0; i < V90ARX_SLIP_HIST; i++) r->kl[i] = V90ARX_KL_UNSEEN;
+}
+
+void v90arx_renumber(v90arx_t *r, int c)
+{
+    uint64_t t[6];
+    int s;
+    c = (int)slip_mod6(c);
+    if (c == 0) return;
+    for (s = 0; s < 6; s++) t[(s + c + 6) % 6] = r->mse_slot[s];
+    memcpy(r->mse_slot, t, sizeof t);
+    slip_relabel(r, c, 256, 0);
+    r->sw_n = 0;
+    /* this tick's decisions given and not yet taken, numbered again too */
+    for (s = 0; s < r->nout; s++) { r->out[s].m += c; r->out[s].slot = (uint8_t)(((r->out[s].m % 6) + 6) % 6); }
+}
+
+int v90arx_slip_found(v90arx_t *r, int32_t *m0, int *n, int *at)
+{
+    int c = r->sw_c;
+    if (!c) return 0;
+    *m0 = r->sw_m0; *n = r->sw_cnt; *at = r->sw_at;
+    r->sw_c = 0;
+    return c;
+}
+
+/* the run's decisions under each other interval's shift from each of its
+ * far ones on (the slip is where the run turned, not always its first far
+ * one: a far one of noise just before it opens the run as well; measured,
+ * a drift of 60 ppm's 28th slip): the split and the shift that fit best
+ * (v90arx.h) are the repair; none, nothing */
+static void sw_search(v90arx_t *r)
+{
+    /* a slip is one sample: +1 or -1 first; 2, -2 and 3 (slips the watch
+     * did not see, or more than one) only when neither fits. Two intervals'
+     * constellations can be the same (a CP's), and another shift than the
+     * slip's then fits as well (measured: -2 for a drop, undone 54 ms on) */
+    static const int8_t C[5] = { 1, -1, 2, -2, 3 };
+    const int K = V90ARX_SLIP_HIST - 1;
+    int n = (int)(r->neq - r->sw_first) + 1, i, a, pass, best = -1, ba = 0;
+    int64_t e0[V90ARX_SW_LOOK], t0 = 0, eb = 0;
+    uint32_t kn = 0;                /* bit a: the decision of age a and all newer known (the DIL) */
+    int32_t c, dm = newest_m(r);
+    if (n > V90ARX_SW_LOOK) return;
+    /* each decision's error as it stands */
+    for (a = 0; a < n; a++) {
+        int32_t hy = r->hy[(r->neq - (uint32_t)a) & (uint32_t)K], e;
+        e = hy == V90ARX_HY_FILL ? 0 : hy - relabel_level(r, dm - a, hy);
+        e0[a] = (int64_t)e * e;
+        if (kl_known(r->kl[(dm - a) & K]) && (a == 0 || (kn >> (a - 1) & 1u))) kn |= 1u << a;
+        t0 += e0[a];
+    }
+    for (pass = 0; pass < 2 && best < 0; pass++)
+        for (i = pass ? 2 : 0; i < (pass ? 5 : 2); i++) {
+            int64_t pre = 0;
+            int pfar = 0;
+            for (a = n - 1; a >= V90ARX_SW_MIN - 1; pre += e0[a], pfar += e0[a] > 16 * r->sw_g, a--) {
+                int64_t en;
+                int f;
+                if (e0[a] <= 16 * r->sw_g) continue;
+                f = pfar + slip_try(r, C[i], a + 1, r->sw_g, &en);
+                en += pre;
+                /* it fits: at most one in 8 of the run's decisions far off,
+                 * under a quarter of those far as decided; or its error 12 dB
+                 * under theirs (a known symbol, the DIL's, is learnt on
+                 * whatever its error: 24 of them out of step take the
+                 * equaliser off far enough that the gate, a DIL's symbols'
+                 * noise alone, finds most far off under either numbering;
+                 * measured). The DIL's alone, every decision renumbered a
+                 * known symbol: a decided run going away comes out nearer
+                 * under almost any numbering (the late profile: +1 taken
+                 * 10 ms after a 10 ms late packet, undone) */
+                if (!((f * 8 <= n && f * 4 < r->sw_far) || ((kn >> a & 1u) && en * 16 < t0))) continue;
+                if (best < 0 || en < eb) { best = i; ba = a; eb = en; }
+            }
+        }
+    if (best < 0) return;
+    n = ba + 1;
+    c = slip_mod6(C[best]);
+    slip_restore(r);
+    r->slip_net = (int16_t)(r->slip_net - c);       /* (as a shift of the stream by -c: slip_done) */
+    r->sw_c = (int16_t)c; r->sw_cnt = (int16_t)n; r->sw_m0 = newest_m(r) - n + 1;
+    r->sw_at = (int16_t)r->nout;
+    r->sw_win = (int16_t)n;
+    r->sw_repairs++;
+    slip_relabel(r, c, n, 0);
+    slip_hold_new(r);
+    r->sw_self = 1;
+}
+
+/* each decision (e its error, g0 the gate before it) in decision directed operation outside a
+ * hold or a fill: a run of far ones, judged V90ARX_SW_LOOK decisions on */
+static void sw_watch(v90arx_t *r, int32_t e, int64_t g0)
+{
+    int64_t e2 = (int64_t)e * e;
+    if (r->sw_n == 0) {
+        if (e2 <= 16 * g0) {
+            if (r->sw_gref == 0 || g0 < r->sw_gref) r->sw_gref = g0;
+            else r->sw_gref += (g0 - r->sw_gref + 8191) >> 13;
+            return;
+        }
+        /* no run from a gate 12 dB over its floor (the floor: down at once,
+         * up over some 8192 decisions): the equaliser is already going (a
+         * late packet's hole 0.25 s before, the late profile; a burst,
+         * audiocodes). Measured over 13 profiles and 10 seeds without it:
+         * the 913 repairs kept began at 4.8 times the floor at most, the
+         * 15 undone at 91 times at least. A renumbering cannot bring such
+         * a receiver back; its hold, undone, put off the owner's retrain by
+         * 0.11 s (late: 1 per mille) */
+        if (g0 > 16 * r->sw_gref) return;
+        r->sw_first = r->neq; r->sw_g = g0; r->sw_n = 1; r->sw_far = 1;
+        return;
+    }
+    r->sw_n++;
+    if (e2 > 16 * r->sw_g) r->sw_far++;
+    if (r->sw_n < V90ARX_SW_LOOK) return;
+    if (r->sw_far >= V90ARX_SW_MIN) sw_search(r);
+    r->sw_n = 0;
 }
 
 /* each decision of a hold, once it is in the lines (e: its error; fill: it
  * was held as a bearer's fill): the confirmation counts the ones of its
  * window that are not fill, and those far off against the gate as it stood
  * before the slip (the gate stands through the hold); the hold's last one
- * ends it. Out of the equaliser's own code, which runs every symbol */
-static void slip_count(v90arx_t *r, int32_t e, int fill)
+ * ends it. Out of the equaliser's own code, which runs every symbol.
+ * After the slip watch's own repair a known symbol (the DIL's: lev its
+ * level) is far off when out by an eighth of its level as well: the
+ * gate is the DIL's noise alone then, a few times under what the
+ * equaliser, held from an older snapshot, is off by in step (measured: a
+ * repair in step would be undone); out of step, every other one is off by
+ * twice its level (the other sign) */
+static void slip_count(v90arx_t *r, int32_t e, int32_t lev, int known, int fill)
 {
     if (r->slip_hold <= V90ARX_SLIP_CHECK && !fill) {
         r->slip_cnt++;
-        if ((int64_t)e * e > 16 * r->gmse) r->slip_bad++;
+        int64_t e2 = (int64_t)e * e;
+        if (e2 > 16 * r->gmse && (!r->sw_self || !known || e2 * 64 > (int64_t)lev * lev)) r->slip_bad++;
     }
     if (r->slip_ndec < V90ARX_SLIP_HIST) r->slip_ndec++;
     if (--r->slip_hold == 0) slip_done(r);
+}
+
+/* each decision with the slip watch on (y - e its level, lev): the decision
+ * given (a repair below, or a hold's last undone, makes it again under
+ * other numbers after it is given, as the owner is told); the level its
+ * number m was known at; a hold's confirmation as above; then the watch,
+ * outside a hold or a fill (one under way in the equaliser's span
+ * included). sw_g0 is the gate before this decision adapted it: as the last
+ * one left it (slip_restore and the training's start set it too). All of
+ * it out of line (tail_decided), so the equaliser has one test of it and
+ * of the hunt */
+static void sw_decided(v90arx_t *r, int32_t m, int slot, int uc, int pos, int known,
+                       int32_t y, int32_t e, int slip, int fill)
+{
+    int32_t lev = y - e;
+    if (r->nout < 2) {
+        v90arx_dec_t *o = &r->out[r->nout++];
+        o->m = m; o->slot = (uint8_t)slot; o->ucode = (uint8_t)uc; o->sign = (uint8_t)pos;
+        o->known = (uint8_t)known; o->y = y; o->e = e;
+    }
+    r->kl[m & (V90ARX_SLIP_HIST - 1)] = known ? lev : V90ARX_KL_DECIDED;
+    if (slip) slip_count(r, e, lev, known, fill);
+    if (r->state != V90ARX_DD || slip || fill || r->slip_hold > 0 || r->fill_left > 0) r->sw_n = 0;
+    else sw_watch(r, e, r->sw_g0);
+    r->sw_g0 = r->gmse;
+}
+
+/* ---- the hunt for Rd (v90arx.h, v90arx_hunt) ------------------------------------ */
+
+#define HUNT_RUN 12                 /* symbols in a row that one polarity fits: found */
+
+void v90arx_hunt(v90arx_t *r, int on, int f0, v90arx_hunt_t *hs)
+{
+    if (on) {
+        memset(hs->hd, 0, sizeof hs->hd);
+        hs->hen[0] = hs->hen[1] = INT64_MAX >> 8;   /* (nothing fits until the lines have filled) */
+        hs->f0 = (int16_t)(((f0 % 6) + 6) % 6);
+        hs->run = 0; hs->e2 = 0;
+        r->hs = hs; r->hunt_got = 0;
+        r->hunt_on = 1; r->hold = 1;
+    } else if (r->hunt_on) {
+        r->hunt_on = 0; r->hold = 0;
+    }
+    r->tail_on = (int16_t)(r->sw_on | r->hunt_on);
+}
+
+/* Rd's level for symbol m under polarity p: the largest point of its
+ * interval, + + + - - - from the frame's first symbol (p = 0) or the inverse */
+static int32_t hunt_level(const v90arx_t *r, int32_t m, int slot, int p)
+{
+    int n = r->cons.n[slot];
+    int32_t top = n ? r->cons.lv[slot][n - 1] : 0;
+    int k = (int)(((m - r->hs->f0) % 6 + 6) % 6);
+    return ((k < 3) ^ p) ? top : -top;
+}
+
+/* one symbol of the hunt, after d[] has taken the decision (at dpos): each
+ * polarity's output, the forward taps' sum (formed again: the hunt holds
+ * the taps, and the line is the one the equaliser summed) less its own
+ * line's feedback, against its level; then the lines take this symbol's
+ * levels */
+static void hunt_step(v90arx_t *r, int32_t m, int slot)
+{
+    v90arx_hunt_t *hs = r->hs;
+    const int16_t *x = &r->x[r->xpos];
+    int p, i, best;
+    int n = r->cons.n[slot];
+    int64_t top = n ? r->cons.lv[slot][n - 1] : 0, e2[2], a1 = 0;
+    int32_t yf;
+    for (i = 0; i < V90ARX_NF; i++) a1 += (int64_t)r->f[i] * x[i];
+    yf = asr64(a1, 20);
+    for (p = 0; p < 2; p++) {
+        const int16_t *dl = &hs->hd[p][r->dpos + 1];    /* the line before this symbol */
+        int64_t a2 = 0;
+        int32_t lev = hunt_level(r, m, slot, p), e;
+        for (i = 0; i < V90ARX_NB; i++) a2 += (int64_t)r->b[i] * dl[i];
+        e = yf - asr64(a2, 16 - V90ARX_YF) - lev;
+        e2[p] = (int64_t)e * e;
+        hs->hen[p] += (e2[p] - hs->hen[p]) >> 4;
+        hs->hd[p][r->dpos] = hs->hd[p][r->dpos + V90ARX_NB] = (int16_t)(lev >> V90ARX_YF);
+    }
+    best = hs->hen[1] < hs->hen[0];
+    if (hs->hen[best] * 16 < hs->hen[!best] && hs->hen[best] * 64 < top * top) { hs->run++; hs->e2 += e2[best]; }
+    else { hs->run = 0; hs->e2 = 0; }
+    if (hs->run < HUNT_RUN) return;
+    /* found: its line is the feedback's, and the estimate's symbols; the
+     * error the mean of the run that found it (the lost decisions' would
+     * take some 0.3 s to fade from the smoothed error the owner watches;
+     * hen[], smoothed from before Rd came, about as long) */
+    memcpy(r->d, hs->hd[best], sizeof r->d);
+    r->mse = (uint64_t)(hs->e2 / HUNT_RUN);
+    for (i = 0; i < 6; i++) r->mse_slot[i] = r->mse;
+    for (i = 0; i < V90ARX_NB; i++) r->sb[(m - i) & 255] = hs->hd[best][r->dpos + i];
+    r->hunt_got = (int16_t)(1 + best);
+    r->hunt_on = 0; r->hold = 0; r->eqnext_m = -1;
+    r->tail_on = r->sw_on;
+}
+
+/* the equaliser's tail with the slip watch or the hunt on (tail_on), out of
+ * line: the hunt's symbol first, then the watch's tail or base's */
+static V90M_NOINLINE void tail_decided(v90arx_t *r, int32_t m, int slot, int uc, int pos, int known,
+                                       int32_t y, int32_t e, int slip, int fill)
+{
+    if (r->hunt_on) hunt_step(r, m, slot);
+    if (r->sw_on) { sw_decided(r, m, slot, uc, pos, known, y, e, slip, fill); return; }
+    if (slip) slip_count(r, e, 0, 0, fill);
+    if (r->nout < 2) {
+        v90arx_dec_t *o = &r->out[r->nout++];
+        o->m = m; o->slot = (uint8_t)slot; o->ucode = (uint8_t)uc; o->sign = (uint8_t)pos;
+        o->known = (uint8_t)known; o->y = y; o->e = e;
+    }
 }
 
 /* ---- the equaliser ---------------------------------------------------------- */
@@ -1012,7 +1380,11 @@ static void equalise(v90arx_t *r, int32_t k, int16_t q)
         if (r->dsn.step != DSN_IDLE) { (void)dsn_step(r); r->dsn_ran = 1; }
         else if (r->state == V90ARX_DD && ((r->neq & (uint32_t)(rc - 1)) == 0 || r->redo)) { r->redo = 0; (void)dsn_start(r); r->dsn_ran = 1; }
     } else r->hnext_m0 = -1;
-    if (slip) slip_count(r, e, fill0);
+    /* the slip watch (v90arx_slip_watch): the decision given first, then
+     * the hold's confirmation and the watch (lev == y - e), out of line;
+     * off, this one test and the tail as it always was */
+    if (r->tail_on) { tail_decided(r, m, slot, uc, pos, known, y, e, slip, fill0); return; }
+    if (slip) slip_count(r, e, 0, 0, fill0);
 
     if (r->nout >= 2) return;
     o = &r->out[r->nout++];
@@ -1180,7 +1552,7 @@ static void process(v90arx_t *r, int16_t q)
             renorm(r);
             eq_start(r, k);
             r->neq = 0; r->mse = 0;
-            r->gmse = (int64_t)r->L * r->L << 4;        /* open: (L / 4)^2, Q8 */
+            r->gmse = r->sw_g0 = (int64_t)r->L * r->L << 4;      /* open: (L / 4)^2, Q8 */
             memcpy(r->href, r->h, sizeof r->h);
             r->tblk = 0;
             r->state = V90ARX_TRAIN;

@@ -184,15 +184,36 @@ static void test_detect_adp_olinet(void)
     for (gap = 0; gap <= 24; gap++) {
         v42det_rx_init(&d, 1);
         for (i = 0; i < 8; i++) feed_char(&d, (i & 1) ? 'C' : 'E', gap);
-        CHECK_EQ_I(d.result, ((gap >= 8 && gap <= 16) || gap == 22)
+        CHECK_EQ_I(d.result, (gap == 0 || (gap >= 8 && gap <= 16) || gap == 22)
                    ? V42DET_ADP_V42 : V42DET_NONE);
     }
     for (j = 0; j < 2; j++) {
-        /* A 22-bit gap does not relax E/NUL or admit another E/x pattern. */
+        /* A 22-bit gap, or none, does not relax E/NUL or admit another E/x
+         * pattern. */
         v42det_rx_init(&d, 1);
         for (i = 0; i < 8; i++) feed_char(&d, (i & 1) ? other[j] : 'E', 22);
         CHECK_EQ_I(d.result, V42DET_NONE);
+        v42det_rx_init(&d, 1);
+        for (i = 0; i < 8; i++) feed_char(&d, (i & 1) ? other[j] : 'E', 0);
+        CHECK_EQ_I(d.result, V42DET_NONE);
     }
+}
+
+/* A U.S. Robotics 56K FAX EXT answering (V.32bis, bench 2026-12-21) sends
+ * its ADP as E and C back to back, 20 bits a pair, some 470 pairs after
+ * mark. Heard from the mark, as an originator does: the ADP answers its
+ * ODP. (Joined in the middle the characters may never fall into step.) */
+static void test_detect_adp_usr56k(void)
+{
+    static const char pair[] = "01010001010110000101";
+    v42det_rx_t d;
+    int i, n;
+
+    v42det_rx_init(&d, 1);
+    for (i = 0; i < 100; i++) v42det_rx_bit(&d, 1);
+    for (n = 0; n < 200 && d.result == V42DET_NONE; n++) v42det_rx_bit(&d, pair[n % 20] == '1');
+    CHECK_EQ_I(d.result, V42DET_ADP_V42);
+    CHECK_EQ_I(n, 40);                          /* two pairs */
 }
 
 static void test_async(void)
@@ -235,6 +256,12 @@ static void test_async(void)
     CHECK_EQ_I(got, 0x43);
     CHECK_EQ_I(r.gap, 11);
 
+    /* A missing stop after a nonzero byte must still fail during
+     * detection and MNP, even though async data tolerates it. */
+    v42async_rx_init(&r);
+    for (i = 0; i < 10; i++) got = v42async_rx_bit(&r, "0101000100"[i] - '0');
+    CHECK_EQ_I(got, V42ASYNC_FRAMING);
+
     /* a break (long space) gives one framing error, no stream of NULs, and
      * reception resumes after the line returns to mark */
     v42async_rx_init(&r);
@@ -259,6 +286,7 @@ int main(void)
     test_detect_odp_real();
     test_detect_adp();
     test_detect_adp_olinet();
+    test_detect_adp_usr56k();
     test_async();
     T_REPORT("test_detect");
 }

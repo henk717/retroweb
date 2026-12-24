@@ -44,7 +44,7 @@ static int16_t tick_v8bis(answer_t *a, int16_t rx)
     return tx;
 }
 
-const ans_scheme_t ans_v8bis = { tick_v8bis, NULL, NULL, NULL, NULL, NULL, NULL, 0 };
+const ans_scheme_t ans_v8bis = { tick_v8bis, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0 };
 
 /* ---- ans_k56: ANS_K56 ---- */
 
@@ -123,7 +123,9 @@ static int k56_snr_den(const answer_t *a, int64_t *num, int64_t *den)
 static int k56_rtd(const answer_t *a) { return a->v34.p2.rtd; }
 static int k56_echo_delay(const answer_t *a) { return a->u.k56.ecd.delay; }
 
-const ans_scheme_t ans_k56 = { tick_k56, k56_cleardown, NULL, k56_moving, k56_snr_den, k56_rtd, k56_echo_delay, 1 };
+/* only the client renegotiates */
+static int far_cev(const answer_t *a) { (void)a; return CEV_FAR; }
+const ans_scheme_t ans_k56 = { tick_k56, k56_cleardown, NULL, k56_moving, k56_snr_den, k56_rtd, k56_echo_delay, NULL, far_cev, 1 };
 
 /* ---- ans_k56rt: ANS_K56RT ---- */
 
@@ -160,4 +162,4 @@ static int16_t tick_k56rt(answer_t *a, int16_t rx)
 }
 
 /* between engines: the echo delay is the modulation's */
-const ans_scheme_t ans_k56rt = { tick_k56rt, NULL, NULL, NULL, NULL, NULL, ans_mod_echo_delay, 0 };
+const ans_scheme_t ans_k56rt = { tick_k56rt, NULL, NULL, NULL, NULL, NULL, ans_mod_echo_delay, NULL, NULL, 0 };

@@ -29,7 +29,7 @@ int v42ec__lr_still_taken(const v42ec_t *e)
  * STX included) gets T400 as with MNP off. */
 int v42ec__lr_partly_in(const v42ec_t *e)
 {
-    const mnp2_rx_t *h = &e->hunt2;
+    const mnp2_rx_t *h = &e->phase.hunt2;
     return e->cfg.mnp.enable && e->sub == 0 && e->state == V42EC_DETECT && mnp2_rx_in_frame(h)
         && h->len >= 2 && h->buf[0] >= 2 && h->buf[0] <= 254 && h->buf[1] == 1;
 }
@@ -61,9 +61,33 @@ void v42ec__mnp_pick(v42ec_t *e, const uint8_t *f, int len, int fr)
         e->lr_cap_len = f[0] + 1; e->lr_cap_fr = fr;
     }
     /* a refusal: LD, then DISCONNECTED */
-    if (mnp_accept_lr(&e->l.mnp, f, len, fr) == 0 && e->hst_call)
+    if (mnp_accept_lr_ex(&e->l.mnp, f, len, fr, e->mnp5_enabled && !e->hst_call) == 0 && e->hst_call)
         e->agreed_due = 1;
     v42ec__mnp_sync(e);
+}
+
+/* a break is handed up once everything received before it is in the
+ * user's buffer; LN types that are no break are dropped */
+void v42ec__mnp_brk_up(v42ec_t *e)
+{
+    int code;
+    while (!e->brk_have && v42ec__drained(e) && mnp_get_ln(&e->l.mnp, &code)) {
+        int opt = mnp_brk_of_ln(code);
+        if (opt < 0) continue;
+        brk_up(e, opt, 0);
+    }
+}
+
+/* A destructive break discards partial codes, a run half handed on
+ * included, and resets both rank tables. Preserve the call's traffic
+ * counters. */
+void v42ec__m5_restart(v42ec_t *e)
+{
+    mnp5_t *tx = &e->enc.m5, *rx = &e->dec.m5;
+    unsigned long ti = tx->in, to = tx->out, ri = rx->in, ro = rx->out;
+    if (e->comp_alg != V42EC_COMP_MNP5) return;
+    mnp5_init(tx); mnp5_init(rx); e->enc_dirty = 0;
+    tx->in = ti; tx->out = to; rx->in = ri; rx->out = ro;
 }
 
 /* follow what the MNP link has done: resets, state, the LT it holds,
@@ -71,8 +95,6 @@ void v42ec__mnp_pick(v42ec_t *e, const uint8_t *f, int len, int fr)
 void v42ec__mnp_sync(v42ec_t *e)
 {
     mnp_t *m = &e->l.mnp;
-    const uint8_t *p;
-    int code;
 
     if (e->state == V42EC_DISCONNECTED) return;
     if (m->resets != e->seen_resets) {
@@ -81,7 +103,9 @@ void v42ec__mnp_sync(v42ec_t *e)
          * data was discarded when it was asked for and what the user wrote
          * since goes now (mnp.h, Breaks). One frame resets at most once,
          * and this runs after every frame. */
+        if (e->state == V42EC_CONNECTED) e->phase.watch.seen = e->phase.watch.traffic = 0;
         e->seen_resets = m->resets;
+        v42ec__m5_restart(e);
         if (e->mnp_brk) e->mnp_brk = 0;
         else {
             ring_reset(&e->txr); ring_reset(&e->rxr);
@@ -89,27 +113,21 @@ void v42ec__mnp_sync(v42ec_t *e)
         }
     }
     switch (m->state) {
-    case MNP_S_CONNECTED:    e->state = V42EC_CONNECTED; e->lr_cap_len = 0; break;
-    case MNP_S_DISCONNECTED: v42ec__finish(e, m->reason); return;
+    case MNP_S_CONNECTED:
+        if (e->state != V42EC_CONNECTED) {
+            v42ec__watch_start(e);
+            if (m->lr.mnp5 && v42ec__comp_start(e)) { mnp_release(m); return; }
+        }
+        e->state = V42EC_CONNECTED; e->lr_cap_len = 0; break;
+    case MNP_S_DISCONNECTED: v42ec__ended(e, m->reason); return;
     default:                 e->state = V42EC_ESTABLISH; return;
     }
-    /* the link holds one LT: into the ring before the next frame */
-    for (;;) {
-        int n = mnp_rx_avail(m, &p);
-        size_t c = (size_t)n < ring_free(&e->rxr) ? (size_t)n : ring_free(&e->rxr);
-        if (c == 0) break;
-        ring_put(&e->rxr, p, c);
-        mnp_rx_consume(m, (int)c);
-    }
+    /* the link holds one LT: into the ring before the next frame; through
+     * the negotiated decoder, its stream running on from LT to LT */
+    if (v42ec__drain(e) < 0) return;
     /* our credit is k: busy while the ring cannot take k LTs */
     mnp_set_busy(m, ring_free(&e->rxr) < (size_t)m->k * (size_t)m->n401);
-    /* a break is handed up once everything received before it is in the
-     * user's buffer; LN types that are no break are dropped */
-    while (!e->brk_have && mnp_rx_avail(m, &p) == 0 && mnp_get_ln(m, &code)) {
-        int opt = mnp_brk_of_ln(code);
-        if (opt < 0) continue;
-        brk_up(e, opt, 0);
-    }
+    v42ec__mnp_brk_up(e);
 }
 
 /* queued user data into at most one new LT, and an in-sequence break
@@ -123,10 +141,10 @@ static void feed_mnp(v42ec_t *e)
         uint8_t info[MNP_MAX_N401];
         size_t n;
         if (m->framing == 3 && room > HDLC_MAX_LT) room = HDLC_MAX_LT;
-        n = take_user(e, info, (size_t)room);
+        n = v42ec__fill(e, info, (size_t)room);    /* through the agreed encoder, if any */
         if (n > 0) (void)mnp_send(m, info, (int)n);
     }
-    if (e->brk_tx_pend && e->brk_tx_after == 0 && mnp_send_ln(m, MNP_LN_INSEQ) == 0)
+    if (e->brk_tx_pend && e->brk_tx_after == 0 && v42ec__enc_idle(e) && mnp_send_ln(m, MNP_LN_INSEQ) == 0)
         e->brk_tx_pend = 0;
 }
 
@@ -141,6 +159,13 @@ void v42ec__mnp_next(v42ec_t *e)
     if (e->state == V42EC_CONNECTED) feed_mnp(e);
     n = mnp_tx_frame(m, f);
     if (n <= 0) return;
+    if (m->hst_role == HST_ROLE_FWD && e->link_get && !e->link_none) {
+        /* (#51) holding HST forward: our LTs sent new and again, to the
+         * mailbox at each frame, where they change (none at a bit: cost) */
+        int st = HST_LINK_NONE;
+        hst_link_t *L = e->link_get(e->link_ctx, &st);
+        if (L && st == HST_LINK_ON) { L->tx_lt = m->tx_lt; L->tx_retx = m->tx_retx; }
+    }
     if (m->tx_framing == 3) {
         if (!e->hdlc_tx_on) { e->hdlc_tx_on = 1; v42hdlc_tx_flags(&e->htx, 2); }
         (void)v42hdlc_tx_frame(&e->htx, f, n, 0);
@@ -192,6 +217,9 @@ int v42ec__hst_window(v42ec_t *e, const hst_link_t *L, unsigned ms)
         if (!L || L->trained) e->hst_win = V42EC_HST_WINDOW_MS;
         return 0;
     }
+    /* stopped, no LR can come; on the XID path the stop is the switch
+     * itself, up to the caller's back channel, and the window its limit */
+    if (e->stopped && !xid) return 0;
     e->hst_win -= (int)ms;
     if (e->hst_win > 0) return 0;
     e->hst_win = 0;
@@ -208,7 +236,12 @@ int v42ec__hst_window(v42ec_t *e, const hst_link_t *L, unsigned ms)
 static void xid_commit(v42ec_t *e, hst_link_t *L, int by)
 {
     v42lapm_hst_t t = e->l.lapm.hst_theirs, o = e->l.lapm.hst_ours;
+    /* answering, our response's set is the agreement; calling (#66), the
+     * response's, its rates those in common with our offer */
+    uint8_t rates = e->cfg.originator ? (uint8_t)(t.rates & o.rates) : o.rates;
+    uint8_t flags = e->cfg.originator ? t.flags : o.flags;
     mnp_xid_t x;
+    int cbad;
     e->hinfo.via = V42EC_HST_VIA_XID;
     e->hinfo.t_flags = t.c0 ? t.flags : -1; e->hinfo.t_rates = t.c0 ? t.rates : -1; e->hinfo.t_f1 = t.f1;
     e->hinfo.o_flags = o.flags; e->hinfo.o_rates = o.rates; e->hinfo.o_f1 = o.f1;
@@ -216,14 +249,21 @@ static void xid_commit(v42ec_t *e, hst_link_t *L, int by)
     e->xid_call = V42EC_XID_COMMITTED;
     L->xid_by = by;
     L->agreed = 1;
-    L->agreed_rates = o.rates;
-    L->back300 = (o.flags & 0x08) != 0;
+    L->agreed_rates = rates;
+    L->back300 = (flags & 0x08) != 0;
     L->xid_commit = 1;
-    x.rates = o.rates;
+    x.rates = rates;
     x.back300 = L->back300;
+    /* the compression the XID agreed (#66), started while the link's
+     * union still holds LAPM's agreement (mnp_start_xid writes over it):
+     * calling, what a Courier's response granted beside its set
+     * (V.42 bis over MNP-HST from its first LT); answering, none (our
+     * response leaves it out). Refused: released once MNP stands */
+    cbad = v42ec__comp_start(e);
     mnp_start_xid(&e->l.mnp, &e->cfg.mnp.link, &x, L);
     if (e->tx_bps > 0) mnp_set_rates(&e->l.mnp, e->tx_bps, e->rx_bps);
     e->protocol = V42EC_PROTO_MNP;
+    v42ec__watch_start(e);
     e->state = V42EC_CONNECTED;
     e->t400 = e->t_est = -1;
     e->hst_call = 1;
@@ -238,6 +278,7 @@ static void xid_commit(v42ec_t *e, hst_link_t *L, int by)
     v42hdlc_rx_init(&e->hrx);
     v42hdlc_rx_set_fcs(&e->hrx, V42HDLC_FCS16);
     e->hrx.tail_id = 0x07;                  /* the Courier's LNA run on after an LT it cut */
+    if (cbad) mnp_release(&e->l.mnp);
 }
 
 static void xid_decline(v42ec_t *e, hst_link_t *L)
@@ -266,6 +307,19 @@ void v42ec__xid_poll(v42ec_t *e, hst_link_t *L, unsigned ms)
         return;
     }
     v42lapm_hst_allow(l, L->offer_rates);
+    if (e->cfg.originator) {
+        /* calling (#66): our set in our XID command (none without the
+         * opening rate in our offer), the response taking it, our DM
+         * handed out: the commit, the DM's bits still going (the pump's
+         * cut waits for them). A response without HST (our SABME), LAPM
+         * gone on without our set (no XID, or sent before the link): no
+         * HST */
+        if (!(L->offer_rates & V42LAPM_HST_OPEN) || l->hst_sabme
+            || (l->state != V42LAPM_IDLE && l->state != V42LAPM_NEGOTIATING)) { xid_decline(e, L); return; }
+        if (l->hst_ours.have) L->xid_offered = 1;
+        if (l->hst_sent) xid_commit(e, L, HST_XID_BY_DM);
+        return;
+    }
     if (l->xid_seen && !l->hst_ours.have) { xid_decline(e, L); return; }   /* our response has no set */
     if (l->hst_sabme) { xid_decline(e, L); return; }                       /* the caller stays in LAPM */
     if (!l->hst_sent) return;
@@ -278,14 +332,20 @@ void v42ec__xid_poll(v42ec_t *e, hst_link_t *L, unsigned ms)
 
 void v42ec_set_link(v42ec_t *e, hst_link_get_fn get, void *ctx)
 {
-    if (!e->cfg.mnp.enable) get = NULL;     /* MNP off or an originator */
+    if (!e->cfg.mnp.enable && !e->hst_orig) get = NULL;     /* MNP off */
     if (get) {
         /* a link is for a call not yet decided: start that call afresh,
          * as v42ec_reset with our configuration would, so that a host
          * that links again between calls without a reset still meets the
-         * next caller's LR in detection */
+         * next caller's LR in detection (an originator's MNP asked for
+         * again: v42ec_init reads it as hst_orig). MNP5's permission is
+         * the host's word on this endpoint, as the configuration is: kept
+         * (v42ec_reset drops it before it comes here) */
         v42ec_cfg_t c = e->cfg;
+        uint8_t mnp5 = e->mnp5_enabled;
+        c.mnp.enable = c.mnp.enable || e->hst_orig;
         v42ec_init(e, &c);
+        e->mnp5_enabled = mnp5;
     }
     e->link_get = get;
     e->link_ctx = get ? ctx : NULL;

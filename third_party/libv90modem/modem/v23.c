@@ -36,6 +36,7 @@
  * ms): believed once it has held mark this long, which hiss
  * near the threshold does not (after BinModem) */
 #define V23_CD_MARK_MS       10
+#define V23_JM_GUARD_MS     300
 /* asymmetric data mode: the far carrier gone this long ends the call */
 #define V23_LOSS_MS         400
 /* half duplex: circuit 105 to 106 with no protection against line echoes,
@@ -69,8 +70,6 @@
  * bit further down (a 107-sample window of full-scale products fits 32
  * bits, the sum of the four squares 64) ---- */
 static uint32_t phase_inc(int f) { return (uint32_t)(((uint64_t)(uint32_t)f << 32) / V23_FS); }
-static int32_t tab_sin(uint32_t ph) { return sintab[(ph >> 22) & SIN_MASK]; }
-static int32_t tab_cos(uint32_t ph) { return sintab[((ph >> 22) + SIN_N / 4) & SIN_MASK]; }
 
 void v23dem_init(v23dem_t *d, int f_mark, int f_space, int baud)
 {
@@ -221,6 +220,11 @@ static void detect(v23_t *v, int level, int64_t e, int quiet_here)
      * that level */
     if (e < off || e * 16 < v->loudest) { if (v->loss < MS(60000)) v->loss++; }
     else if (e >= on) v->loss = 0;
+    /* A caller may still hear the end of V.8's JM. During the handoff
+     * require at least three quarters of the detected energy at mark
+     * for carrier acquisition. A genuine preamble can start at once. */
+    if (v->cfg.plan == V23_HALF && v->cfg.v8 && !v->cfg.answering && v->t < MS(V23_JM_GUARD_MS)
+        && v->dem.mark < e - (e >> 2)) level = 0;
     if (v->cd_off == 0 && level) { if (v->mark_run < MS(60000)) v->mark_run++; } else v->mark_run = 0;
     if (v->carrier) {
         /* the loudest falls by half in some 1.4 s (a level that drifts is followed) */

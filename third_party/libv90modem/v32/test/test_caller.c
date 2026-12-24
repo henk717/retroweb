@@ -338,6 +338,41 @@ static void reneg_step(const char *what, int who, int ask_a, int ask_c, int want
     data("then", V32_BITRATE(want));
 }
 
+/* Lines whose group delay turns 600 and 3000 Hz of the answerer's AC over 2
+ * symbols or more apart (ac_detect's second rule, v32_rx.c): without it
+ * neither reversal is counted and there is no start-up. CC is later than
+ * 6.1's 64 +- 2 T there, by up to 6 T more */
+static void mild(void)
+{
+    static const double gd[] = { 0.9, 1.2, 2, 3 };
+    unsigned i;
+    int d;
+    printf("group delay at the band's edges, both ways\n");
+    for (i = 0; i < sizeof gd / sizeof gd[0]; i++) for (d = 160; d < 163; d += 2) {
+#ifdef TEST_SHORT
+        if (i != 1 || d != 160) continue;
+#endif
+        v32line_cfg lc;
+        double c_turn, trip;
+        int ok;
+        line_cfg(&lc, d, 0);
+        lc.noise_a_dbm0 = lc.noise_c_dbm0 = -65;
+        lc.edge_hp_hz = 300; lc.edge_hp_order = 2; lc.edge_gd_ms = gd[i]; lc.edge_both = 1;
+        start(&lc, V32_RALL, V32_RALL);
+        ok = to_data(30000);
+        c_turn = ((double)C.t_cc - ((double)A.t_ca + L.peer_lag + L.oneway_back)) / T;
+        trip = (L.oneway + L.oneway_back) / T;
+        printf("  %.1f ms, one-way %d samples: %s at %.2f s, %d bit/s; caller's turn-round %.1f T, NT %.1f T, MT %.1f T over the trip\n", gd[i], L.oneway,
+               ok ? "data" : "NO CONNECTION", now / 8000.0, ok ? C.bitrate : 0, c_turn, C.nt / T - trip, A.mt / T - trip);
+        CHECK(ok);
+        if (!ok) continue;
+        CHECK(c_turn > 62 && c_turn < 72);
+        CHECK_NEAR((double)C.ec.bulk, L.oneway + L.oneway_back - 28.0, 32.0);     /* the far echo inside the 96 taps */
+        run(8000L * 6);          /* the policy's first step down, where the line needs it */
+        data("data", 4800);
+    }
+}
+
 #ifndef TEST_SHORT
 /* Data straight through on lines that are not flat (0.9.0 review): the cut
  * where the preamble began (V32_RX_DLY) was measured on flat lines; a loop
@@ -606,8 +641,94 @@ static void policy_refused(void)
 
 
 
-int main(void)
+/* Our V.32terbo caller against an answerer without it: a V.32bis one, or a
+ * V.32 one (this directory's answering mode made V.32 by v32_set_v32: R1
+ * in V.32's format, 4800 and trellis-coded 9600). Data at the answerer's
+ * best rate both ways, no errors; no terbo rate in our R2; to a V.32
+ * answerer our R2 and E in V.32's format (Table 6/V.32: B4 clear) */
+static void against(const char *name, int a_v32, int want)
 {
+    v32line_cfg lc;
+    int ok, rbit = 1 << want;
+    line_cfg(&lc, 160, 0);
+    start(&lc, V32_RALL | V32_RTERBO, V32_RALL);
+    if (a_v32) v32_set_v32(&A);
+    ok = to_data(30000);
+    printf("  %s: ", name);
+    CHECK(ok);
+    if (!ok) { printf("NO CONNECTION: caller state %d error %d, answerer state %d error %d\n", C.state, C.error, A.state, A.error); return; }
+    printf("data at %d bit/s; R1 %04x, our R2 %04x (it took %02x), R3 %04x, E %04x / %04x\n", C.bitrate, C.r1_word, C.r2_word,
+           A.r2_rates, C.r3_word, A.rx.e_word, C.rx.e_word);
+    CHECK_EQ_I(C.bitrate, V32_BITRATE(want)); CHECK_EQ_I(A.bitrate, V32_BITRATE(want));
+    CHECK_EQ_I(C.v32_only, a_v32); CHECK_EQ_I(A.v32_only, a_v32);
+    CHECK_EQ_I(C.r1_word, a_v32 ? 0x0791 : v32_rate_word(V32_RALL));
+    CHECK_EQ_I(C.r2_word & (V32_RW_B4 * a_v32 | 0x0006u), 0);
+    CHECK_EQ_I(A.r2_rates & V32_RTERBO, 0);
+    CHECK_EQ_I(A.r2_rates, v32_word_rates(C.r2_word) & (a_v32 ? V32_R4800 | V32_R9600 : V32_RALL));
+    CHECK_EQ_I(C.r3_word, a_v32 ? v32_rate_word_v32(rbit) : v32_rate_word(rbit));
+    CHECK_EQ_I(A.rx.e_word, (a_v32 ? v32_rate_word_v32(rbit) : v32_rate_word(rbit)) | V32_RW_E);
+    CHECK_EQ_I(C.rx.e_word, (a_v32 ? v32_rate_word_v32(rbit) : v32_rate_word(rbit)) | V32_RW_E);
+    data("data", V32_BITRATE(want));
+}
+
+/* Opt-in longer run ("test_caller --sweep"). A fresh init in the same
+ * storage on every call. Limit one end only, vary the relative start by
+ * samples, one-way delay, echo, signal and noise levels, offset and drift. */
+static void sweep(void)
+{
+    static const int delay[] = { 0, 1, 7, 20, 64, 160, 320, 800, 1600 };
+    static const int level[] = { 3000, 4200, 2100 };
+    static const int skew[] = { 0, 1, -1, 19, -23, 480, -960 };
+    int rate, role, i, n;
+    for (rate = 0; rate < V32_NRATES_BIS; rate++) for (role = 0; role < 2; role++) {
+        for (i = 0; i < 378; i++) {
+            v32line_cfg lc;
+            v32_cfg ac;
+            int off = skew[i / 27 % 7];
+            line_cfg(&lc, delay[i % 9], i >= 189 ? 2 : 0);
+            lc.seed = 1 + i;
+            start(&lc, role ? V32_RALL : 1u << rate, role ? 1u << rate : V32_RALL);
+            ac = A.cfg; ac.level = level[i / 9 % 3]; v32_init(&A, &ac);
+            for (n = 0; n < (off < 0 ? -off : off); n++) v32_tick(off < 0 ? &A : &C, 0);
+            if (!to_data(18000))
+                printf("failed rate %d role %d case %d C %d/%d A %d/%d\n",
+                       rate, role, i, C.failed_state, C.error, A.failed_state, A.error);
+            CHECK(C.connected && A.connected && C.rate == rate && A.rate == rate);
+        }
+    }
+}
+
+/* Exact nonredundant mode against an automatic peer, either way round.
+ * Tables 6 and 7/V.32: B6 on, B4/B5/B8 off, only B7/B11/B15 for sync. */
+static void nr_call(int force)
+{
+    v32line_cfg lc;
+    line_cfg(&lc, 160, 0);
+    start(&lc, V32_RALL, V32_RALL);
+    if (force & 1) v32_set_uncoded(&C);
+    if (force & 2) v32_set_uncoded(&A);
+    CHECK(to_data(18000));
+    CHECK_EQ_I(C.bitrate, 9600); CHECK_EQ_I(A.bitrate, 9600);
+    CHECK_EQ_I(C.r1_word, force & 2 ? 0x0311 : 0x0ff9);
+    CHECK_EQ_I(C.r2_word, 0x0311); CHECK_EQ_I(C.r3_word, 0x0311);
+    CHECK_EQ_I(A.rx.e_word, 0xf311); CHECK_EQ_I(C.rx.e_word, 0xf311);
+    if (A.connected && C.connected) {
+        data("V.32 nonredundant", 9600);
+        CHECK_EQ_I(v32_retrain(&C), 0);
+        CHECK(to_data(18000));
+        CHECK_EQ_I(C.rx.e_word, 0xf311);
+        data("after retrain", 9600);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && !strcmp(argv[1], "--sweep")) {
+        sweep();
+        T_REPORT("V.32bis start-up sweep");
+    }
+
+    nr_call(1); nr_call(2); nr_call(3);
     v32line_cfg lc;
     printf("V.32bis calling modem against the answering modem\n");
     startup("clean, mu-law, echoes 15 / 20 dB", 40, 0, V32_RALL, V32_RALL, 4);
@@ -628,6 +749,9 @@ int main(void)
     startup("V.32terbo both, 16800 the top", 400, 0, V32_RALL | V32_R16800, V32_RALL | V32_RTERBO, 5);
     startup("V.32terbo both, the impaired line, -60 dBm0 noise", 160, 2, V32_RALL | V32_RTERBO, V32_RALL | V32_RTERBO, 3);
 #endif
+    /* our V.32terbo caller falls back to what the answerer has */
+    against("V.32terbo caller, a V.32bis answerer", 0, 4);
+    against("V.32terbo caller, a V.32 answerer", 1, 2);
     retrain(0);
     retrain(1);
     if (reneg_call("rate renegotiation, clean line", 160, 0, V32_RALL)) {
@@ -665,6 +789,7 @@ int main(void)
             reneg_step("the caller's, up from 4800 to 9600", 1, 0, 2, 2);
         }
     }
+    mild();
 #ifndef TEST_SHORT
     reneg_shaped();
 #endif
@@ -733,7 +858,7 @@ int main(void)
         while (now - t0 < 8000L * 3 && C.state != V32S_FAILED) run(8);
         printf("  the answerer silent: caller state %d error %d after %.0f ms\n", C.state, C.error, (now - t0) / 8.0);
         CHECK_EQ_I(C.state, V32S_FAILED); CHECK_EQ_I(C.error, V32_ERR_CARRIER); CHECK_EQ_I(C.connected, 0);
-        CHECK(now - t0 > 8 * 400 && now - t0 < 8 * 800);
+        CHECK(now - t0 > 8 * 2400 && now - t0 < 8 * 2800);
     }
 
     /* no rate in common: R2 calls for a cleardown, so does R3 */

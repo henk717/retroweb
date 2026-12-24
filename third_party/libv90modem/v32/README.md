@@ -10,10 +10,9 @@ no allocation, and runs one 8000 Hz 16-bit sample in, one out per call, like
 Status in one paragraph: the whole answer-side start-up, data at all five
 rates, retrains and the hand-over from V.8 work in simulation against a
 calling test peer that was written separately (double precision, straight
-from the Recommendation's tables). Nothing here has talked to a real modem,
-and the test peer was written by the same hand as the modem, so a shared
-misreading of the Recommendation would not show (see "Not done / not
-verified").
+from the Recommendation's tables). The answerer has also taken calls
+from a USRobotics 56K FAX EXT. See the hardware observations below for the
+scope of that test.
 
 ## What is implemented
 
@@ -23,16 +22,16 @@ verified").
 | 2.3 signal element coding, 14400 / 12000 / 9600 / 7200 trellis coded, 4800 uncoded | `v32_code.c`, `v32_tabs.c` | differential encoder (Table 1), convolutional encoder (Figure 1), constellations of Figures 2-1 to 2-5, Table 2 for 4800 |
 | 4 scramblers GPC (call) and GPA (answer) | `v32_code.c` | |
 | 5.2 S, S-bar, TRN; 5.3 rate signals R1 R2 R3, E | `v32_tx.c`, `v32_rx.c` | |
-| 6.2 answer mode start-up, Figure 3 | `v32.c` | AC / CA / AC with the 64 T turn-round, round trip MT, TRN extension, R1, wait MT, receiver training, R2, second conditioning signal, R3, E, B1, data |
+| 6.2 answer mode start-up, Figure 3 | `v32.c` | AC / CA / AC with the 64 T turn-round, an unanswered reversal sent again (twice at most), round trip MT, TRN extension, R1, wait MT, receiver training, R2, second conditioning signal, R3, E, B1, data |
 | echo cancellation (near and far, bulk delay from MT) | `v32_ec.c` | 96 + 96 taps at 8 kHz, joint NLMS, far window up to 2 s back |
 | receiver | `v32_rx.c` | fractional-delay band-pass filter bank, band-edge timing recovery, T/2 32-tap adaptive equaliser, carrier loop, 8-state Viterbi decoder (`v32_viterbi.c`); with `v32_set_slip_repair` (0.9.0, #58) a slip watch that moves the timing back in step after a sample dropped or repeated on the way (`slip_watch`) |
-| 7.2 retrain, either end | `v32.c` | `v32_retrain()`, the caller's AA in data mode, and by itself when reception stays poor at the lowest rate (the policy, below) |
-| 6.1 call mode start-up | `v32_call.c` | AA; AC and its first reversal; CC 64 +- 2 T after it at the line; second reversal: NT, silence; receiver trained on S, S-bar, TRN; R1; S for NT, S 256 T, S-bar, TRN (echo canceller, extended while it gains); R2 within R1, our rates and what our receiver took R1 at (cleardown when none); on R3 E, B1 until 128 T after the answerer's E; data |
-| 7.1 retrain, call mode | `v32_call.c` | `v32_retrain()`, the answerer's AC for more than 128 T in data mode, and by itself when reception stays poor at the lowest rate |
+| 7.2 retrain, either end | `v32.c` | `v32_retrain()`, the caller's AA in data mode, and by itself when reception stays poor at the lowest rate (the policy, below). The caller's AA in the middle of a retrain, past the tone exchange, starts it again (`asked_again`; not while our own TRN trains the echo canceller, where it is heard just after; its S, which on a line that takes the band's edges is nearly all 1800 Hz too, is told from AA by its lines at 600 and 3000 Hz, decision 23); a step of it that fails starts another of ours (`v32_step_failed`) |
+| 6.1 call mode start-up | `v32_call.c` | AA; AC and its first reversal; CC 64 +- 2 T after it at the line; second reversal: NT, silence; receiver trained on S, S-bar, TRN; R1; S for NT (in a retrain not less than the longest NT that led to data), S 256 T, S-bar, TRN (echo canceller, extended while it gains); R2 within R1, our rates and what our receiver took R1 at (cleardown when none); on R3 E, B1 until 128 T after the answerer's E; data |
+| 7.1 retrain, call mode | `v32_call.c` | `v32_retrain()`, the answerer's AC for more than 128 T in data mode, and by itself when reception stays poor at the lowest rate; begun again as in answer mode (an AC that is only the last one, still arriving for a round trip after our CC, does not count; one that goes on 4 s past that, once) |
 | 8.2 rate renegotiation, responding, either mode | `v32_rn.c` | the far preamble (AC 56 T, CA 8 T from the answerer; AA 56 T, CC 8 T from the caller; its reversal, which a retrain's has not) clamps 104; R4; our preamble, R5 (scrambler from zero) for 64 T: the rate our receiver's error in data mode allows and those below it, never below the lowest rate of R4 that we have (with all ours below it, as 8.2 asks), E naming the highest rate common to R4 and R5, ones 24 T, data; the far E unclamps 104 after 24 T; nothing in common: E for 64 T, then cleardown |
 | 8.1 rate renegotiation, initiating, either mode | `v32_rn.c` | `v32_renegotiate()` or the policy: 106 OFF, our preamble, R4 (the rate asked for and our enabled rates below it) until the far rate signal is read and R4 has gone on 64 T; the far preamble clamps 104; E, ones 24 T, data; both ends at once: each reads the other's R4 as R5. Not begun when no rate of R4 is one the far end's own rate signal had (R1 calling, R2 answering). Ending in a retrain for any reason (no far preamble within 1 s and the round trip, no end within 3 s and the round trip, the far end's retrain): the policy asks for no more until the far end renegotiates (8 Note 3) |
 | data mode's decisions | `v32_rn.c` | every 10 ms of data mode one policy call (`v32_policy_fn`; by default the link supervisor's rules, `sup32_rules` in `../modem/sup32.c`, 0.9.0 #28) gets the measurements (`v32_meas`) and returns the action: renegotiate (down for a poor error, up when there is room), retrain, give up. A host's policy takes over with `v32_set_policy` |
-| AC / CA detector (call mode) | `v32_rx.c` (`ac_detect`) | the alternating part of the T/2 samples, in which any 1800 Hz (our own AA / CC echo) cancels; reversals with their latency `V32_AC_LAT` |
+| AC / CA detector (call mode) | `v32_rx.c` (`ac_detect`) | the alternating part of the T/2 samples, in which any 1800 Hz (our own AA / CC echo) cancels; reversals with their latency `V32_AC_LAT`; a second rule for lines whose group delay turns 600 and 3000 Hz over 2 symbols or more apart (0.8 to 3 ms): counted up to 20 samples later, so on such lines CC is up to 6 T later than 6.1's 64 +- 2 T and NT longer by as much |
 | Table 5 cleardown | `v32.c` | no common rate: R3 without a rate for 64 T, then silence |
 | A.2.2 answering automode: AA during the answer tone | `v32_rx.c` (`v32_aadet_*`) | detector only; the sequencing belongs to `modem/answer.c` (see below) |
 
@@ -58,8 +57,10 @@ against the independent caller `../sim/v32call.c`.
     tools/gen_tabs.py  generator (constellations are read out of the PDF's figures)
     v32_tabs_terbo.c generated: V.32terbo's 256- and 512-point constellations
     tools/gen_terbo.py generator (from ../docs/v32terbo-spec.md, our own measured spec)
+    v32_slice_tabs.c generated: the Viterbi slicer's candidates a cell, 14400 and over
+    tools/gen_slice.c  generator (checks every input against the full search)
     test/            test_code test_viterbi test_tx test_ec test_rx test_startup
-                     test_call test_v8 test_acdet test_caller test_policy
+                     test_call test_v8 test_acdet test_caller test_again test_policy
                      test_soak test_bench, calltest.h
     ../sim/v32spec.h   Tables 1, 2, 4 and the constellation rows, typed in by hand
     ../sim/v32call.*   calling modem test peer (double)
@@ -72,7 +73,7 @@ objects), `make cost-arm` (instructions per sample), `make tables`.
 
 Size on the ARM target: 14.7 KB of code, 7.9 KB of tables in this directory
 and V.32terbo's 3 KB (plus the sine table of `../modem/sintab.h`, 2 KB);
-`sizeof(v32_t)` is 37312 bytes (ARMv5; the transmitter's symbols are 16-bit
+`sizeof(v32_t)` is 37640 bytes (ARMv5; the transmitter's symbols are 16-bit
 since V.32terbo, held twice over so that they move once in 36 symbols, not
 shift every symbol), of which 32 KB are the far echo canceller's 2 s of transmit
 history.
@@ -119,10 +120,17 @@ count of V.32bis's rates, for a loop over them.
   start-up and during a retrain neither function is called.
 * `m.retraining` is 1 from the start of a retrain until data mode is back;
   `connected` stays 1 through it and `bitrate` may come back different.
-  `m.retrains` counts them.
+  `m.retrains` counts them, those begun in the middle of another too: in a
+  call that has had data, a step past its limit, or an E without a rate,
+  starts another retrain of ours, three in a row at most (`m.rt_again`,
+  cleared by data mode), and the far end may ask again (`m.rt_asked`, eight
+  at most). All of it has 60 s (`T_RETRAINS`) from the first one's start.
 * `m.state == V32S_FAILED` ends the call, with `m.error`: `V32_ERR_NO_TONE`
-  (no AA in 20 s, or no reversal), `V32_ERR_TRAIN` (10 s without the
-  caller's S, R2 or E), `V32_ERR_NO_RATE` (nothing in common or the caller
+  (no tone in 20 s, 8 s in a retrain begun again after a failed step, or no
+  reversal: also how a retrain ends whose far end has gone, 12 to 20.4 s
+  after), `V32_ERR_TRAIN` (10 s without the far end's S, rate signal or E:
+  in a start-up at once, in a retrain when its three more have failed too,
+  or at 60 s in all), `V32_ERR_NO_RATE` (nothing in common or the caller
   asked for a cleardown), `V32_ERR_CARRIER` (in data mode: no line signal
   for 400 ms, or reception still too poor after three retrains of our own).
   After that `v32_tick` returns silence.
@@ -178,7 +186,7 @@ count of V.32bis's rates, for a loop over them.
 * Diagnostics: `m.mt` (round trip as measured, samples, includes the
   caller's 64 T), `m.erle_db10` (echo attenuation at the end of TRN, 0.1 dB),
   `m.rx.mse` (decision error, 4096 = one signal-space unit squared),
-  `v32rx_level(&m.rx)` (received RMS), `m.seg_len[]` (symbols sent in each
+  `m.seg_len[]` (symbols sent in each
   state), `m.carrier`.
 
 The building blocks (`v32_scramble`, `v32_encode`, `v32_vit_*`, `v32tx_*`,
@@ -204,9 +212,12 @@ the calls above and, for callers without V.8, `v32_aadet_init/tick`.
   gives about 50 dB in 1280 symbols on a linear path (`test_ec`), 44 to 46 dB
   in a whole call on a linear line and 32 to 33 dB behind mu-law, where the
   codec's own quantising noise is the floor.
-* TRN is extended beyond 1280 symbols by the round trip (the far echo of TRN
-  is back only then), and then in blocks of 256 until the echo is 40 dB down
-  or a block gains less than 1 dB; never beyond 8192.
+* The first TRN trains both the local echo canceller and the caller's
+  receiver. The answerer first checks echo after 1280 symbols plus the
+  round trip and then every 256 symbols. It can finish when the echo is
+  40 dB down or a block gains less than 1 dB. For a V.32bis offer with
+  4800 and higher rates it also waits for at least 2560 symbols before R1.
+  Plain V.32, V.32terbo offers and single rates keep the original timing.
 * Receiver: a bank of 48 fractionally delayed complex band-pass filters
   produces T/2 samples at instants chosen by a band-edge (600 / 3000 Hz)
   timing loop with a second-order filter, so a sample clock offset is
@@ -229,12 +240,13 @@ the calls above and, for callers without V.8, `v32_aadet_init/tick`.
 | `test_tx` | line level, spectrum at 600 / 3000 Hz and out of band, and every transmit signal demodulated by an ideal receiver and compared with the Recommendation's states: AC, CA, AA, CC, S, S-bar, TRN (both scramblers, 5.2.3 and Table 4), rate sequences, data at 14400; V.32terbo's 16800 and 19200 too (level, spectrum, and every label of the encoder decoded back from the line) |
 | `test_ec` | echo canceller alone on synthetic hybrids: convergence in 1280 symbols, far echo with the bulk delay right and wrong, long delay, behaviour in double talk |
 | `test_rx` | receiver alone against a double-precision signal built from the tables: S, S-bar, TRN, R, E, data at every rate, levels from 160 to 8000 RMS, a long TRN, noise; V.32terbo's 16800 and 19200 from the spec's model points (sim/v32spec.h): clean, 19200 at 160 and 8000 RMS and after a long TRN, 19200 at 37 dB and 16800 at 34 dB |
-| `test_startup` | whole calls against the test peer with every segment's length asserted: AC >= 128 T and even, the 64 +- 2 T turn-round at the line (both ends), MT and NT against the line's true round trip, 16 T of silence, S 256 T, S-bar 16 T, TRN within 1280..8192, silence >= MT after the caller's S, second S / S-bar / TRN, R3 in whole sequences, E 8 T, B1 128 T, the contents of R1 R2 R3 E; one-way delays of 8, 53 and 303 ms; restricted rate sets at either end; V.32terbo offered by both ends (19200), and with 16800 the top rate in common; a terbo end against a V.32bis one, either way round (14400) |
+| `test_startup` | whole calls against the test peer with every segment's length asserted: AC >= 128 T and even, the 64 +- 2 T turn-round at the line (both ends), MT and NT against the line's true round trip, 16 T of silence, S 256 T, S-bar 16 T, TRN within 1280..8192, silence >= MT after the caller's S, second S / S-bar / TRN, R3 in whole sequences, E 8 T, B1 128 T, the contents of R1 R2 R3 E; one-way delays of 8, 53 and 303 ms; restricted rate sets at either end; V.32terbo offered by both ends (19200), and with 16800 the top rate in common; a terbo end against a V.32bis one, either way round (14400); a caller that takes no reversal before 300 T of AC, one that misses our first reversal, one that misses the first two (each connects, turn-round, MT and NT as above), and one that misses all three (`V32_ERR_NO_TONE` 4 s after the first) |
 | `test_call` | end-to-end bit error counts, both directions, each rate: clean line, G.711 mu-law (through `sim/channel`), hybrid echo, -30 dBm0, +-100 ppm clock offset, +2 / -7 Hz carrier offset, white noise from 32 down to 9 dB SNR; retrain from each end; the line turning noisy: our renegotiation down, which this caller does not answer, then a retrain by itself (8 Note 3); a renegotiation of ours unanswered; driver buffering; carrier loss; no common rate; V.32terbo's 19200 and 16800 through the same lines (clean, mu-law, echo, -30 dBm0, clock and carrier offsets), its noise rows (where errors begin: the rows that set its thresholds) and every rate offered from 44 down to 25 dB; a 19200 call whose line turns noisy: renegotiation down unanswered, retrain to a lower rate |
 | `test_v8` | V.8 (`modem/v8ans` against `sim/v8call`) handing over to V.32bis; the AA detector; a caller without V.8 |
 | `test_reserved` | V.32bis's reserved rate-signal bits B13, B14 (Table 5, Note 2): a peer that sets them in R1, R2, R3 and E (the simulated peer, `v32call_set_reserved`) against our answerer and our caller, V.32terbo off: still 14400 bit/s, the bits seen by the receiver but never acted on, never sent by us, and data with no errors |
-| `test_acdet` | call mode's AC / CA detector alone, under our own AA echo: the reversal latency over all sampling phases (`V32_AC_LAT`), weak AC, and what is not AC (our echo alone, tones from 1200 to 3300 Hz, S, data, noise) |
-| `test_caller` | call mode (`v32_init_call`) against the answering mode over `sim/v32line`: the 64 +- 2 T turn-round at both ends, NT against the line's round trip, every segment the caller sends, R1 R2 R3 E; data both ways at the agreed rate on clean, impaired and long-delay lines; rate sets of the caller; retrain from each end; the answerer going silent; no rate in common; R3 calling for a cleardown; no answerer; rate renegotiation (8) begun by either end and by both at once, down and back up, every segment's length, both rate signals, data checked before, straight through (nothing lost or added, on six flat lines from 5 ms to a satellite hop; reported only on a loop filter and the band edge's group delay) and after; R5 holding a request lower (8 Note 1), R5 reaching at least the lowest rate of R4 (8.2), nothing in common: refused before it begins, and (made to) 8 Note 2; the policy: a line turning noisy renegotiated down with no retrain, back up only after the hold-off, a raise the far R5 refuses doubling the hold-off; callers with one or few rates (a drop only to a rate they have, else a retrain, never a cleardown); a far end that hears our preamble and never completes (a retrain counted as one, no more of ours, no loop); V.32terbo at both ends (19200), at one end only either way (14400), 16800 the top, and on the impaired line (its rate by the error); renegotiation to and from 16800 and 19200 by either end and both at once, and against an end without terbo (held at 14400 by its R5); the policy raising 16800 to 19200 after the hold-off, and a terbo answerer never asking a V.32bis caller for a raise |
+| `test_acdet` | call mode's AC / CA detector alone, under our own AA echo: the reversal latency over all sampling phases (`V32_AC_LAT`), weak AC, and what is not AC (our echo alone, tones from 1200 to 3300 Hz, S, data, noise); reversals whose 600 and 3000 Hz turn over up to 3 ms apart, counted once, and an alternation on 1700 Hz and the end of AC before S (16 T of silence between) that must count none |
+| `test_caller` | call mode (`v32_init_call`) against the answering mode over `sim/v32line`: the 64 +- 2 T turn-round at both ends, NT against the line's round trip, lines with 0.9 to 3 ms of group delay at the band's edges, every segment the caller sends, R1 R2 R3 E; data both ways at the agreed rate on clean, impaired and long-delay lines; rate sets of the caller; retrain from each end; the answerer going silent; no rate in common; R3 calling for a cleardown; no answerer; rate renegotiation (8) begun by either end and by both at once, down and back up, every segment's length, both rate signals, data checked before, straight through (nothing lost or added, on six flat lines from 5 ms to a satellite hop; reported only on a loop filter and the band edge's group delay) and after; R5 holding a request lower (8 Note 1), R5 reaching at least the lowest rate of R4 (8.2), nothing in common: refused before it begins, and (made to) 8 Note 2; the policy: a line turning noisy renegotiated down with no retrain, back up only after the hold-off, a raise the far R5 refuses doubling the hold-off; callers with one or few rates (a drop only to a rate they have, else a retrain, never a cleardown); a far end that hears our preamble and never completes (a retrain counted as one, no more of ours, no loop); V.32terbo at both ends (19200), at one end only either way (14400), a terbo caller against a V.32 answerer (`v32_set_v32`: 9600, V.32's R2 and E, no terbo bit in R2), 16800 the top, and on the impaired line (its rate by the error); renegotiation to and from 16800 and 19200 by either end and both at once, and against an end without terbo (held at 14400 by its R5); the policy raising 16800 to 19200 after the hold-off, and a terbo answerer never asking a V.32bis caller for a raise |
+| `test_again` | a retrain inside a retrain, caller against answerer over `sim/v32line`: either end begins it again with the other in each step, round trips 0, 200, 400 and 800 ms, V.32terbo too; one end's signal cut in a step; a damaged E; how long until we give up on a far modem that has gone (a first start-up's 10 s as before), one that never trains, and one that also asks again every 9 s; a far modem whose last tone ends up to 2.5 s late; and one plain retrain with no false request, also on lines that take the band's edges (high-pass 600 to 850 Hz, low-pass 2750 to 3100 Hz), where the caller's S is nearly all at 1800 Hz |
 | `test_policy` | the default policy alone on made-up measurements: drops to a rate both ends have, a retrain when none, a refused drop retrained, failed renegotiations counted as retrains up to the give-up, the hold-off doubled by a raise refused, failed or undone within 30 s and halved by one that holds; V.32terbo's rates down to fit and up after the hold-off |
 | `test_soak` | 30 min of data at 4800 on a clean line, the policy off: false far-preamble starts at either end (none seen), how often the receivers held their bits for a suspected one, every bit checked |
 | `test_bench` | not a test: records a call for `make cost-arm` and proves the ARM build produces the host's transmit samples bit for bit |
@@ -587,7 +599,17 @@ the true figure is probably higher. Nothing was timed on the box.
 Where it goes: the difference between the 14400 and 4800 rows is the
 trellis decoder, about 4200 instructions per symbol (1270 per sample), most
 of it a plain search for the nearest point of each of the eight subsets
-among 128 points, which a table-driven slicer would cut several times over.
+among 128 points (the counts above). Since then the search at 14400, 16800
+and 19200 looks only at the points that can be nearest in the input's cell
+(`v32_slice_tabs.c`: 2.25, 3.45 and 5.66 of a subset's 16, 32 and 64 on
+average), with the same result: on the host the decoder step takes 58 %
+fewer instructions at 14400 and 74 % fewer over V.32terbo's API test. At
+7200 to 14400 the step now finds each subset's nearest point by rounding
+on the subset's grid (`v32_vit_step`, until then HST's own, with its
+tables `../modem/hst_tabs.c`; `v32_vit_search` is the search, its
+reference in `../test/test_hst_fwd.c`): on ARMv5 (tools/armcount.sh) 1342,
+1280, 1769 and 1364 instructions a symbol at 7200, 9600, 12000 and 14400,
+for 1469, 1821, 2525 and 1856. The ARM rows have not been counted again.
 The difference between TRN1 and the rest is the echo canceller's adaptation
 (192 coefficient updates and one 64-bit division per sample). The remainder
 was not broken down by measurement; by tap count the two frozen 96-tap echo
@@ -597,8 +619,15 @@ filter bank. None of it has been optimised.
 
 ## Not done / not verified
 
-* **No real modem has been called.** Everything above is this modem against
-  `sim/v32call`, which the same author wrote from the same Recommendation.
+* **Hardware observations (#134, 13 December 2026).** A USRobotics 56K
+  FAX EXT (00568603, flash and DSP 5.1.4) called a local HT802 with
+  `ATB0S32=123`. In the initial exchange and three caller-initiated
+  retrains the answerer offered all five rates in R1 (0x0ff9). The caller
+  returned only 4800 in R2 (0x0d91), so the answerer selected 4800 in R3.
+  A longer first TRN allowed 14400 in both directions. This tests startup
+  on one modem revision. The reporter used a different DSP and adapter.
+* **Simulation limits.** The same author wrote the modem and
+  `sim/v32call` from the same Recommendation.
   The two share no code (the peer is double precision, has its own filters,
   its own gate-level trellis encoder and Viterbi decoder, and reads Tables 1
   and 2 from the hand-typed `sim/v32spec.h`), and `test_code` / `test_tx`
@@ -617,14 +646,18 @@ filter bank. None of it has been optimised.
   timing (`V32_RX_DLY`, `V32_RX_DLY_VIT`) was measured there; a band edge
   with 0.5 ms of group delay (a call at 4800) put 9 of 30 directions out
   of step by some 12 bits (docs/limits.md).
-* **V.32 (non-bis) interworking is not complete.** This directory has the
-  V.32bis text only. A caller whose rate signal has B4 or B8 clear (i.e. not
-  a V.32bis rate signal) is offered 4800 bit/s only, which is uncoded and
-  the same in both Recommendations as far as V.32bis describes it. V.32's
-  9600 bit/s modes and the meaning of its rate signal bits were not
-  implemented because their definition needs the V.32 text. The trellis
-  9600 constellation here is V.32bis Figure 2-3, which is expected to be
-  V.32's, but that was not checked.
+* **V.32 (non-bis) interworking: trellis-coded 9600 and 4800 only.** From
+  V.32 (03/93) Table 6: a far rate signal with B4 or B8 clear is V.32's
+  (B4 and B8 both one mark V.32bis, Note 1); B5 is 4800, B6 9600, B8
+  trellis coding at the highest rate of B4-6. Either mode takes 9600 from
+  a V.32 far end only with B8 (`v32_word_rates_far`), and from then on
+  sends its rate signals (R3 or R2, and E) in V.32's format, B4 clear
+  (`v32_rate_word_v32`); R1 stays V.32bis's. V.32 Figure 3 has the labels
+  of V.32bis Figure 2-3 (`sim/v32spec.h`) point for point. V.32's
+  nonredundant 9600 (B6 with B8 clear) is not done: such a far end gets
+  4800. Checked against `sim/v32call` made V.32 (`v32call_set_v32`) and
+  this directory's other mode made V.32 (`v32_set_v32`), never against a
+  real V.32 modem.
 * **Far echo with frequency offset is not tracked.** The far canceller has
   no phase roll compensation. With a carrier offset on the connection the
   far echo comes back shifted and is not cancelled; `test_call` shows what
@@ -694,9 +727,11 @@ a candidate for a mistake that the tests cannot see.
 8. **Waiting MT.** After detecting S we stay silent for MT plus our own
    transmit filter delay, counted from the detection, then train on S if it
    is still there or when it returns.
-9. **TRN extension** (first conditioning signal): 1280 symbols plus the
-   round trip, then blocks of 256 while the echo keeps falling, up to 8192.
-   No separate echo cancellation sequence (Note 3) is used.
+9. **First TRN length.** The 2560-symbol minimum for multi-rate V.32bis
+   offers that include 4800 is an interoperability choice. It gates the
+   transition to R1 at an existing echo check, preserving the adaptation
+   steps and their alignment with the round trip. No separate echo
+   cancellation sequence (Note 3) is used.
 10. **Second TRN** is exactly 1280 symbols.
 11. **Circuit 104 unclamped 128 symbols after E** is received (the caller's
     B1), by discarding that many decoded symbols.
@@ -713,7 +748,7 @@ a candidate for a mistake that the tests cannot see.
     the second paragraph of 6.2"), the test leaves 75 ms of silence between
     the answer tone and AC, as V.25 has after an answer tone. A.2.2 does not
     say whether the silence is kept.
-16. **No common rate / V.32 caller**: see "Not done".
+16. **No common rate / V.32 far end**: see "Not done" (V.32 interworking).
 17. **When to give a rate up**: reception worse than a per-rate threshold
     for 2 s renegotiates down (8.1) to the rate the error allows among
     those both ends have (answering, those of the caller's R2); with none
@@ -737,6 +772,57 @@ a candidate for a mistake that the tests cannot see.
     answerer's 1800 Hz detector, AC to CA at the caller's AC detector),
     which a retrain's AA or AC lacks; 56 T of the preamble is well under
     the 128 T that make a retrain request.
+20. **AC before the reversal** (6.2: at least 128 T, an even count, and
+    the caller's 1800 Hz seen for 64 T): 128 T, the minimum (`AC1_MIN`).
+    A Rockwell V.32bis caller (a WebTV box) never answered a reversal
+    after about 140 T of AC, and a USR Courier V.32 caller missed one in
+    four calls; one reading is that such a caller qualifies AC for a while
+    before it listens for the reversal (not confirmed with either). The
+    repeat of decision 21 comes after 1.5 s more of AC or CA, which covers
+    that reading too. 512 T at the first reversal would save such a caller
+    the 1.5 s, but moves every start-up and retrain we answer 160 ms, and
+    with them the noise and carrier-shift phase each test call meets: on
+    0.8.11's tree that turned three near-threshold rows (`test_caller`'s
+    impaired line and terbo policy, `test_call`'s V.32terbo noise rows)
+    and one of `test_orig_v32`'s Te steps (`modem/orig` missing the
+    answerer's second reversal, as it does at other Te steps on 0.8.10)
+    from pass to fail. Not taken until those rows are made robust.
+21. **An unanswered reversal is sent again.** 6.2 gives no timer for CA.
+    After 1.5 s (3600 T) without a reply we reverse again (CA to AC,
+    then AC to CA), at most twice. As in AC1, the caller's 1800 Hz tone
+    must have been present for 64 T and our symbol count must be even.
+    Time MT and the turn-round from the latest reversal. The deadline
+    stays at 4 s from the first (`V32_ERR_NO_TONE`), even if AA drops out.
+22. **A reversal can arrive too soon.** MT and NT include the other end's
+    64 ± 2 T. Both roles ignore turns shorter than 60 T, allowing 2 T
+    more for detector timing. During CA we also ignore reversals below
+    the same tone-drop threshold used in AC2. On a USR 56K FAX EXT the
+    caller reversed early, fell silent, then sent AA again. Accepting the
+    early step put us in R1 waiting for S while the caller sent AA.
+    `test_startup` generates that interruption and checks both a returning
+    caller and one that stays silent. It also checks that either role can
+    hear a valid short turn immediately after a premature one.
+23. **S told from AA by its lines, not by its share of 1800 Hz.** S is
+    1800 Hz with lines at 600 and 3000 Hz, AA is 1800 Hz alone. The S
+    detector asked for under 0.9 of the power at 1800 Hz (S on a flat
+    line: 0.8). A line that takes a few dB off both edges (high-pass
+    650 Hz, low-pass 2900 Hz, second order) puts S at 0.895 to 0.9: it
+    came and went, a start-up or a retrain failed on it, and in a retrain
+    the S passed for the caller's AA. The band-edge resonators (about
+    10 Hz wide) measure the lines themselves: their power over the
+    receiver's is 12 to 48 in S on a flat line, 2.7 and more on lines
+    like that one, 7 Hz off and at -38 dBm0 of noise too, and under 0.3 in
+    AA, 200 half symbols in. Over 1 for 64 half symbols is S; over 1 for
+    16 is no request for a retrain. 2.7 is not the floor: with both edges
+    steep (high-pass 750 to 990 Hz, low-pass 2500 to 2830 Hz) S was
+    measured down to 0.5. Under 1 the lines do not tell it from AA, and a
+    start-up or a retrain can still fail there.
+    Not a longer limit on the tone instead: the S of a correct caller is
+    up to the round trip and 256 T long, so a real AA would wait as long
+    to be heard, and the longest run seen (4510 half symbols at 800 ms)
+    was within 5 % of that. The caller has no such case: the answerer's
+    AC has no 1800 Hz, and a line that weakens the edges moves S further
+    from it.
 
 ## Wiring into modem/answer.c
 
@@ -783,7 +869,8 @@ at 2.56 s, data at 5.47 s.
 pump is not called before that, nor during a retrain. Loss of carrier and a
 hopeless line both end in `V32S_FAILED` (`V32_ERR_CARRIER`), so answer.c
 needs no carrier timer of its own for this phase. A start-up that never
-completes ends in `V32S_FAILED` after at most 20 s (no AA) or 10 s (training).
+completes ends in `V32S_FAILED` after at most 20 s (no AA) or 10 s (training);
+a retrain, with those begun in the middle of it, after at most 60 s.
 
 `answer_t` grows by `sizeof(v32_t)`, 36 KB. If that matters, the 32 KB
 transmit history can share storage with other phases' buffers, since only
@@ -811,3 +898,14 @@ AA through during the tone: if neither S1 nor SB1 of V.22bis is detected
 within Ta = 3000 +- 50 ms of USB1, continue with AC (i.e. `v32_init`). That
 timer belongs in answer.c's ANS_V22 legacy branch, next to the existing
 fall-back to V.21, and is not implemented or tested here.
+
+### Nonredundant V.32 at 9600
+
+The coding flag is independent of rate index 2. See ITU-T V.32 (03/1993)
+Table 1 and Figure 1 for the differential pair and rotated 16-point
+constellation, Tables 6 and 7 for the R and E words. Coordinates are
+doubled to match the existing A/B/C/D training scale. The receiver
+decides each axis at -4, 0 and 4 without a trellis delay. The R1/R2
+exchange determines coding and E must confirm it. Test vectors enumerate
+all 64 input and previous quadrant combinations. Caller tests transfer
+both directions across a retrain with either or both ends dedicated.

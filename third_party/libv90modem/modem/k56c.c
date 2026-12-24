@@ -282,8 +282,10 @@ static void p4_bit(k56c_t *c, int bit)
     if (seqhunt_bit(&c->sh, bit) && c->mpbn == 0) {
         memset(c->mpb, 1, 17); c->mpb[17] = 0; c->mpbn = 18;
     }
-    /* its E: 24 ones in a row after its MP: data at the next symbol */
-    if (c->got_mp && c->sh.ones >= E_RUN) c->ds = D_DATA;
+    /* its E: 24 ones in a row after its MP: data at the next symbol. It
+     * follows our MP' heard, as its own MP' does: our E need not wait for one
+     * that was lost */
+    if (c->got_mp && c->sh.ones >= E_RUN) { c->ds = D_DATA; c->got_mpa = 1; }
 }
 
 void k56c_p4_bit(k56c_t *c, int bit) { p4_bit(c, bit); }

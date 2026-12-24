@@ -51,13 +51,49 @@
  *     random data (v92_enc, the "minimum power" rule the NOTE of 8.8.3
  *     prescribes), stays within the power limit: bisection with trials of
  *     V92_DSN_MC symbols.
+ *     M is at most LC, the number of points, unless Ja allows no rate that
+ *     moduli of LC carry. Then (not with cfg.lc_cap) M goes up to 2 LC, as
+ *     6.4.2 allows (2 LC indices: Mi <= 2 LC, M3 <= LC): some equivalence
+ *     classes have a single member, the precoder loses its choice there and
+ *     x(n) grows, its low frequencies most (twice to six times what a design
+ *     on LC makes, in the simulated calls). The trial that measures the
+ *     interference still runs on moduli of LC (at 2 LC the precoder runs
+ *     away), at the highest rate they carry whether Ja allows it or not.
+ *     A design on LC does not go above it when the power allows: in every
+ *     simulated line that took one rate step (+1333 bit/s) for 50 to 60 %
+ *     more transmit power, and lost the 9 dB of level mismatch test group 9
+ *     of test_v92call holds a caller to.
  *  6. A final trial of V92_DSN_VERIFY symbols. The members of an
  *     equivalence class are not evenly spaced, so the precoder output is
  *     not bounded as with a true modulo. If the largest interference sample
  *     stands far out of the variance assumed, the constellation is built
  *     again for it (at most twice); if the power limit is broken or x(n)
  *     makes excursions beyond V92_DSN_XPEAK times its RMS, the modulus is
- *     lowered and the trial repeated.
+ *     lowered and the trial repeated. With the rate capped many M carry
+ *     the last rate, and from a large one the Mi come out uneven (M0 over
+ *     2 M3), which brings excursions: the next M is then the least that
+ *     carries the rate, not one a twelfth lower (1000 simulated lines at
+ *     33600 bit/s: 7 with the trial repeated twice or more, 28 before,
+ *     the mean rate the same).
+ *     Above LC, the allowance for the channel estimate's error (ST_POINTS)
+ *     is checked against the signal as it is. The estimate is worst at low
+ *     frequencies, below the codec's high-pass, where a channel of
+ *     V92_CH_NTAP taps does not follow the line; its error in data mode
+ *     grows with what x(n) puts there. The trial measures the mean square of
+ *     G v(n) through a one-pole low-pass (2^-V92_DSN_LF_SH); the allowance,
+ *     made for designs on LC (V92_DSN_LF_REF), is scaled by the ratio and
+ *     the constellation built again (at most V92_DSN_LF_PASSES times). If
+ *     the scaled allowance is then still exceeded, the modulus is lowered.
+ *     Above LC the allowance is also counted (V92_DSN_WIDE_KAPPA / V92_DSN_KAPPA)^2
+ *     times, so that the estimate's error stands 9 deviations from the
+ *     points rather than 7: on LC the model's allowances leave the decoder's
+ *     error at 4.5 to 6 deviations of the half spacing in the simulated
+ *     calls, and no error; above LC, the allowance scaled, the model meets
+ *     the decoder's error (a loud line, 44000 bit/s: 476 modelled, 475
+ *     measured), and 3.5 deviations gave 1128 bad bits in 200000. The tail
+ *     is the estimate's (its error follows x(n), large above LC); all the
+ *     terms 9 deviations apart cost a quiet line more points than it had
+ *     (BinModem's line: 45333 refused on power, where this carries 45333).
  *
  * The work is cut into steps of bounded cost, one per received sample.
  * Integer only, no allocation.
@@ -84,6 +120,8 @@ typedef struct {
     uint32_t rates;             /* Ja: bit r = (r + 18) * 8000 / 6 bit/s */
     int      max_rate;          /* bit/s, 0 = no limit of ours */
     int      kappa_q4;          /* point spacing in noise deviations, Q4; 0 = V92_DSN_KAPPA */
+    int      lc_cap;            /* 1: no modulus above LC, even where Ja allows no rate
+                                   that moduli of LC carry (0.8.11's ceiling) */
 } v92_dsn_cfg;
 
 #define V92_DSN_KAPPA   112     /* 7.0 */
@@ -97,6 +135,15 @@ typedef struct {
 #define V92_DSN_RESTART 20      /* ... with a fresh residual every so many */
 #define V92_DSN_VERIFY  12000   /* symbols of the final trial */
 #define V92_DSN_XPEAK   56      /* 3.5: largest |x(n)| over its RMS allowed in it, Q4 */
+#define V92_DSN_LF_SH   5       /* above LC: the low-pass of the final trial, 2^-5 (some
+                                   40 Hz at 8000 symbols/s) */
+#define V92_DSN_LF_REF  512     /* ... its mean square, Q14, that the allowance for the
+                                   channel estimate's error holds for: designs on LC
+                                   make 234 to 514 in the simulated calls (white x(n)
+                                   at the power limit: 260) */
+#define V92_DSN_LF_PASSES 2     /* ... constellations built again on it, at most */
+#define V92_DSN_WIDE_KAPPA 144 /* above LC: the estimate's error 9.0 deviations (Q4) from the
+                                   points for V92_DSN_KAPPA's 7.0 (see 6 above) */
 #define V92_DSN_NG      (V92_CH_NTAP + V92_DSN_LZ2)
 #define V92_DSN_MC      1200    /* symbols of each transmit power trial */
 
@@ -107,7 +154,7 @@ enum {
 
 typedef struct {
     v92_dsn_cfg cfg;
-    int      st, i, sub;
+    int      st, i;
     int32_t  hn[V92_CH_NTAP];   /* the channel, peak = 1, Q14 */
     int32_t  hpk; int pk;       /* the peak (as cfg.h) and its tap */
     int32_t  cw[V92_DSN_LZ2], cr[V92_DSN_LZ2], cp[V92_DSN_LZ2], cq[V92_DSN_LZ2];   /* conjugate gradient, Q24 */
@@ -121,8 +168,18 @@ typedef struct {
     uint32_t rho_q8;            /* noise seen in training over the model */
     uint32_t isi_q28;           /* residual ISI power per unit of precoder output power */
     uint32_t xrms_max;          /* precoder output RMS at the power limit, linear */
-    int      ncand, lo, hi, lc, base;
-    int      cut;               /* times the final trial failed */
+    /* (0.8.12, #88: 16 bits where 0.8.11 had ints, and its unused int sub
+     * gone, so that v92_dsn_t, v92d_t and v90m_mem_size() keep their size
+     * with the fields below) */
+    int16_t  ncand, lo, hi, lc, base;
+    int8_t   wide;              /* the moduli go above LC: Ja allows no rate on LC */
+    int8_t   lfpass;            /* constellations built again on the allowance below */
+    uint8_t  cut;               /* times the final trial failed (each lowers LC by one at least) */
+    uint16_t est_lf;            /* the allowance for the channel estimate's error in data
+                                   mode (ST_POINTS), cfg.res / 64 times est_lf / V92_DSN_LF_REF:
+                                   V92_DSN_LF_REF, above LC once lfpass the mean square below */
+    int32_t  lp;                /* above LC: the low-pass of G v(n) in the final trial, Q14 */
+    uint32_t lfacc;             /* ... the sum of its squares, Q14 (saturated) */
     uint32_t xpk_q4;            /* largest |x(n)| over its RMS in the final trial, Q4 */
     uint32_t rng;
     uint32_t usum;              /* sum of u(n)^2 / 2^14 in the trial */

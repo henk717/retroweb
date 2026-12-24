@@ -10,8 +10,8 @@ QEMU    ?= qemu-arm-static
 
 INC     := -I. -I../test -I../sim -I../modem -I../v34
 # with the sine table (v32_rx) and the V.34 scrambler (v32_code) of the tree
-LIB_SRC := v32_tabs.c v32_tabs_terbo.c v32_code.c v32_viterbi.c v32_tx.c v32_ec.c v32_rx.c v32.c v32_call.c v32_rn.c ../modem/sup32.c ../modem/sintab.c ../modem/probe.c
-LIB_HDR := v32.h v32_priv.h ../modem/sup32.h ../modem/sintab.h ../modem/probe.h ../modem/fixmath.h ../v34/v34.h
+LIB_SRC := v32_tabs.c v32_tabs_terbo.c v32_slice_tabs.c v32_code.c v32_viterbi.c v32_tx.c v32_ec.c v32_rx.c v32.c v32_call.c v32_rn.c ../modem/hst_tabs.c ../modem/sup32.c ../modem/sintab.c ../modem/probe.c
+LIB_HDR := v32.h v32_priv.h ../modem/hst_tabs.h ../modem/sup32.h ../modem/sintab.h ../modem/probe.h ../modem/fixmath.h ../v34/v34.h
 # test side (double allowed): the calling peer, the line, and what they need
 SIM_SRC := ../sim/v32call.c ../sim/v32line.c ../sim/g711.c ../sim/noise.c ../sim/filt.c \
            ../sim/resamp.c ../sim/channel.c
@@ -20,7 +20,7 @@ SIM_HDR := ../sim/v32call.h ../sim/v32line.h ../sim/v32spec.h ../test/test.h tes
 # (and what v8rx's QC1a tracker needs: modem/qc, its tables and G.711)
 V8_SRC  := ../modem/v21.c ../modem/ansam.c ../modem/v8msg.c ../modem/async.c ../modem/v8rx.c \
            ../modem/v8ans.c ../modem/qc.c ../modem/qc_tab.c ../v90/v90_pcm.c ../v90/v90_pcm_tab.c ../sim/v8call.c
-TESTS   := test_code test_viterbi test_tx test_ec test_rx test_startup test_call test_v8 test_acdet test_caller test_reserved test_policy test_soak
+TESTS   := test_code test_viterbi test_tx test_ec test_rx test_startup test_call test_v8 test_acdet test_caller test_again test_reserved test_policy test_soak
 
 .PHONY: all test test-arm cost-arm tables clean build-tests build-tests-arm print-tests print-tests-arm
 all: test
@@ -75,11 +75,13 @@ test-arm: $(addprefix $(BUILD)/arm_,$(TESTS))
 
 # the modem alone must not use floating point or the allocator: no such
 # symbol may be referenced by any of its objects (ARM is soft-float, so any
-# float arithmetic shows up as a call into libgcc)
+# float arithmetic shows up as a call into libgcc). Exclude only the Q15
+# table from modem/sintab.c before matching the sin family by prefix.
 .PHONY: check-fixed
 check-fixed: | $(BUILD)
 	@for f in $(LIB_SRC); do $(ARM_CC) $(CFLAGS) $(INC) -c $$f -o $(BUILD)/chk.o || exit 1; \
-	   if $(dir $(ARM_CC))arm-linux-nm $(BUILD)/chk.o | grep -E ' U (__aeabi_[df]|__aeabi_u?[il]2[df]|__(add|sub|mul|div|fix|float|extend|trunc)[a-z]*[sd]f|malloc|calloc|realloc|free|sin|cos|sqrt|exp|log|pow)'; \
+	   if $(dir $(ARM_CC))arm-linux-nm $(BUILD)/chk.o | grep -v ' U sintab$$' | \
+	     grep -E ' U (__aeabi_[df]|__aeabi_u?[il]2[df]|__(add|sub|mul|div|fix|float|extend|trunc)[a-z]*[sd]f|malloc|calloc|realloc|free|sin|cos|sqrt|exp|log|pow)'; \
 	   then echo "$$f: floating point or allocation"; exit 1; fi; done; echo "no floating point, no allocation in $(LIB_SRC)"
 
 # Exact ARM instructions per sample (see test/test_bench.c): the host records
@@ -116,6 +118,9 @@ cost-arm: $(BUILD)/test_bench $(BUILD)/arm_test_bench
 tables:
 	python3 tools/gen_tabs.py
 	python3 tools/gen_terbo.py
+	@mkdir -p $(BUILD)
+	$(CC) -std=c99 -O2 -Wall -Wextra -Werror -I. -I../modem -I../v34 -o $(BUILD)/gen_slice tools/gen_slice.c v32_code.c v32_tabs.c v32_tabs_terbo.c
+	$(BUILD)/gen_slice > v32_slice_tabs.c
 
 # the test programs built, not run; their paths (the top level's one pool)
 build-tests: $(addprefix $(BUILD)/,$(TESTS))

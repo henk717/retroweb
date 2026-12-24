@@ -30,8 +30,9 @@
 static v32_t m;
 static uint32_t lfsr = 1;
 static int  getbit(void *u) { (void)u; lfsr = lfsr * 1103515245u + 12345u; return (lfsr >> 16) & 1; }
-static unsigned long sunk;
-static void putbit(void *u, int b) { (void)u; sunk += (unsigned)b; }
+/* the answerer's received data bits, hashed (FNV-1a) for tools/bench-hashes.sh */
+static uint32_t rxhash = 2166136261u;
+static void putbit(void *u, int b) { (void)u; rxhash = (rxhash ^ (uint32_t)b) * 16777619u; }
 
 #define NTAPS 128
 static int16_t rd[NTAPS], rc[NTAPS];
@@ -80,6 +81,7 @@ static int replay(const char *file, long n, int check)
         printf("  replay of %ld samples: transmit checksum %08lx (recorded %08lx), %s at %d bit/s: %s\n", n,
                (unsigned long)sum, (unsigned long)(uint32_t)hdr[2], m.connected ? "connected" : "NOT connected", m.bitrate,
                ok ? "same as the host run" : "DIFFERENT");
+        printf("tx hash %08lx\nrx hash %08lx\n", (unsigned long)sum, (unsigned long)rxhash);
         return ok ? 0 : 1;
     }
     return 0;

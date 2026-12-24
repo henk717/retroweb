@@ -8,7 +8,7 @@
 #include "../v90/v90_pcm.h"
 
 #define MS(ms) ((int32_t)(ms) * 8)
-#define T_RD_FORGIVE_MS 60000   /* data this long: ANS_RD_SPENT is forgotten (review M5) */
+#define T_RD_FORGIVE_MS 60000   /* data this long: ANS_RD_SPENT (review M5), ANS_V92_SPENT are forgotten */
 /* The CPd design of a V.92 start-up takes one step every so many samples:
  * at one per sample the unit's ARM926 fell behind the line by 0.3 s in the
  * first calls with a real V.92 modem (v92/README.md, reading 56). At four
@@ -87,7 +87,8 @@ static void start_p34(answer_t *a)
     c.max_up_rate = a->max_up;
     c.down_rates = jd_rates(a);
     c.down_rms = down_rms(a);           /* (0.8.0 F20: the start-up's rate from data mode's noise) */
-    c.rx_linear = a->cfg.rx_linear;
+    c.rx_linear = (uint8_t)(a->cfg.rx_linear != 0);
+    c.noisy_rt = (int16_t)((a->cfg.v8_opts & ANS_V8_OPT_RETRAIN_CLEAN) != 0);     /* (0.9.0, #30) */
     c.getbit = a->cfg.getbit; c.putbit = a->cfg.putbit; c.user = a->cfg.user;
     /* V.34 Table 2: carrier as a ratio of the symbol rate (3429: 4/7 on
      * either carrier) */
@@ -122,9 +123,12 @@ static void start_v92(answer_t *a)
     c.down_rates = jd_rates(a);
     c.down_rms = down_rms(a);
     c.dsn_pace = V92_DESIGN_PACE;
-    c.rx_linear = a->cfg.rx_linear;
+    c.rx_linear = (uint8_t)(a->cfg.rx_linear != 0);
+    c.rate_up = (uint8_t)((a->cfg.v8_opts & ANS_V8_OPT_V92_RATE_UP) != 0);     /* (0.9.0, #31) */
+    c.up_slip = (uint8_t)((a->cfg.v8_opts & ANS_V8_OPT_UP_SLIP) != 0);        /* (0.9.0, #68) */
+    c.up_lc_cap = (uint8_t)((a->cfg.v8_opts & ANS_V8_OPT_V92_UP_LC) != 0);    /* (0.8.12, #88) */
     c.getbit = a->cfg.getbit; c.putbit = a->cfg.putbit; c.user = a->cfg.user;
-    a->v92_data = 0;
+    a->v92_data &= ~ANS_V92_NOW;
     if (v92d_init(&a->u.v92, &c) != 0) { ans_fail(a, ans_retrain_or(a, ANS_END_FAILED)); return; }
     if (a->rd_gone & ANS_RD_SPENT) a->u.v92.rd_unanswered = V92D_RD_SPENT;
     qc_align(a, &a->u.v92.tx);
@@ -208,14 +212,18 @@ static int16_t tick_p2(answer_t *a, int16_t rx)
 }
 
 /* between engines: the echo delay is the modulation's */
-const ans_scheme_t ans_p2 = { tick_p2, NULL, NULL, NULL, NULL, NULL, ans_mod_echo_delay, 0 };
+const ans_scheme_t ans_p2 = { tick_p2, NULL, NULL, NULL, NULL, NULL, ans_mod_echo_delay, NULL, NULL, 0 };
 
 /* ---- ans_v90: ANS_P3, ANS_V90 ---- */
 
 static int16_t tick_v90(answer_t *a, int16_t rx)
 {
     int16_t tx;
-    a->pcm = p34d_tick(&a->p34, rx);
+    /* (0.9.0, #68) the upstream slip watch (answer.h u.slip): not in a
+     * retrain of a V.92 or V.34 call's, whose figures between engines are
+     * still read from its engine (mod_scheme) */
+    a->pcm = p34d_tick_slip(&a->p34, rx, (a->cfg.v8_opts & ANS_V8_OPT_UP_SLIP)
+                                         && (a->modulation == ANS_MOD_NONE || a->modulation == ANS_MOD_V90) ? &a->u.slip : NULL);
     tx = (int16_t)v90_octet_linear(a->p2cfg.alaw, a->pcm);
     if (a->p34.state == P34_RETRAIN) {
         if (a->p34.rd_unanswered == P34_RD_RETRAIN) a->rd_gone |= ANS_RD_PENDING | ANS_RD_SPENT;
@@ -254,14 +262,32 @@ static int v90_snr_den(const answer_t *a, int64_t *num, int64_t *den)
 static int p2_rtd(const answer_t *a) { return a->p2.rtd; }
 static int v90_echo_delay(const answer_t *a) { return a->p34.ecd.delay; }
 
-const ans_scheme_t ans_v90 = { tick_v90, v90_cleardown, v90_retrain, v90_moving, v90_snr_den, p2_rtd, v90_echo_delay, 1 };
+static int v90_renegotiate(answer_t *a) { return a->phase == ANS_V90 ? p34d_renegotiate(&a->p34) : -1; }
+/* the caller's S heard, else our Rd: rate_down's */
+static int v90_reneg_cev(const answer_t *a) { return a->phase == ANS_V90 ? p34d_reneg_cev(&a->p34) : CEV_OF(WHY_OURS); }
+const ans_scheme_t ans_v90 = { tick_v90, v90_cleardown, v90_retrain, v90_moving, v90_snr_den, p2_rtd, v90_echo_delay, v90_renegotiate, v90_reneg_cev, 1 };
 
 /* ---- ans_v92: ANS_P3X, ANS_V92 ---- */
+
+/* A failure that a fault of a moment on the line can cause (tick_v92): 1 to
+ * keep PCM upstream on offer in the retrain, the one more try of a call that
+ * has had V.92 data, a renegotiation's and a start-up's alike. Once, then
+ * again after a minute of V.92 data in one stretch, not as soon as data mode
+ * is back: a line that reaches it and fails over and over would spend its
+ * retrains (ans_rt_v90) on V.92 and the call would end, where V.90 may hold.
+ * For the same reason not when V.90 would have no retrain left. */
+static int v92_again(answer_t *a)
+{
+    if (!(a->v92_data & ANS_V92_HAD) || (a->v92_data & ANS_V92_SPENT) || a->rt_recent + 2 > ans_rt_v90.limit) return 0;
+    a->v92_data |= ANS_V92_SPENT;
+    return 1;
+}
 
 static int16_t tick_v92(answer_t *a, int16_t rx)
 {
     v92d_t *m = &a->u.v92;
     int16_t tx;
+    int again = 0;
     a->pcm = v92d_tick(m, rx);
     tx = (int16_t)v90_octet_linear(a->p2cfg.alaw, a->pcm);
     if (m->state == V92D_FAILED && (m->error == V92D_ERR_CLEARDOWN || m->error == V92D_ERR_HANGUP
@@ -277,10 +303,18 @@ static int16_t tick_v92(answer_t *a, int16_t rx)
          * stalled, 9.8). Phase 2 of that retrain is V.92's (9.3), and
          * it measures the line again: PCM upstream is offered in it
          * again, except when
+         *   - v92d retrains because the upstream did not hold even the
+         *     lowest PCM rate in data mode, or a start-up's design found
+         *     no rate at all, or v92d failed in a rate renegotiation it
+         *     began for data gone bad (a slip in the caller's path does
+         *     that, and the next one garbles V.92's data unseen): the line
+         *     does not carry PCM upstream, or
          *   - this start-up never reached data mode, whoever gave up, or
-         *   - v92d failed, or retrains because the upstream did not hold
-         *     even the lowest PCM rate in data mode (the line does not
-         *     carry PCM upstream, whatever a new design says):
+         *     v92d failed in any other rate renegotiation (its design, the
+         *     caller's CPu, B1u), in a call without V.92 data so far or
+         *     with its one more try spent (v92_again). A line that has
+         *     carried V.92 data is not the likely cause of the first such
+         *     failure: 20 or 40 ms lost at the wrong moment do it:
          * then bit 70 of INFO1d says "no PCM upstream" for the rest of
          * the call and the caller is left with V.34 upstream (V.90).
          * One exception (qc-facts.md, Readings 9): the call's first
@@ -292,16 +326,24 @@ static int16_t tick_v92(answer_t *a, int16_t rx)
          * and every later start-up, measured the line itself: the rule
          * above. */
         if ((a->v8.qc.flags & V8A_QC_TONEQ) && !(a->v8.qc.aux & V8A_QCX_SPENT)
-            && a->retrains == 0 && !a->v92_data)
+            && a->retrains == 0 && !(a->v92_data & ANS_V92_NOW))
             a->v8.qc.aux |= V8A_QCX_SPENT;
-        else if (m->state == V92D_FAILED || !a->v92_data || m->up_floor) a->pcm_up = 0;
+        else if (m->up_floor || (m->state == V92D_FAILED
+                                 && ((a->v92_data & ANS_V92_NOW) ? m->reneg_ours == V92D_OURS_DROP : m->dsn_state == 3))) a->pcm_up = 0;
+        else if (!(a->v92_data & ANS_V92_NOW) || m->state == V92D_FAILED) again = a->pcm_up = v92_again(a);
+        /* (0.8.12, #88) a design that carries no rate the caller's Ja allows
+         * (V.92 Table 30: CPd names an enabled rate or none, so there is no
+         * lower one to offer it): PCM upstream given up as above, and said
+         * so in a decision record (api/v90modem.c, v92_no_rate) */
+        if (m->state == V92D_FAILED && m->dsn_state == 3 && !again) a->v92_norate = 1;
         if (m->state == V92D_RETRAIN && m->rd_unanswered == V92D_RD_RETRAIN) a->rd_gone |= ANS_RD_PENDING | ANS_RD_SPENT;
         ans_v90_retrain(a, m->state == V92D_FAILED ? WHY_OURS : m->retrain_ours); tx = 0;
     } else if (m->state == V92D_DATA) {
         /* also after a rate renegotiation */
         a->connected = 1; a->modulation = ANS_MOD_V92;
         a->bitrate = m->down_rate; a->rx_bitrate = m->up_rate;
-        a->phase = ANS_V92; a->retraining = 0; a->v92_data = 1;
+        a->phase = ANS_V92; a->retraining = 0; a->v92_data |= ANS_V92_NOW | ANS_V92_HAD;
+        if ((a->v92_data & ANS_V92_SPENT) && m->t > (uint32_t)MS(T_RD_FORGIVE_MS)) a->v92_data &= ~ANS_V92_SPENT;
         if ((a->rd_gone & ANS_RD_SPENT) && m->t > (uint32_t)MS(T_RD_FORGIVE_MS)) {   /* (as V.90, review M5) */
             a->rd_gone &= (uint8_t)~ANS_RD_SPENT; m->rd_unanswered = 0;
         }
@@ -320,14 +362,19 @@ static int v92_snr_den(const answer_t *a, int64_t *num, int64_t *den)
 {
     /* the decoder's noise estimate against the mean square of the points
      * of CPd, over the six constellation frame intervals; only while that
-     * decoder runs */
+     * decoder runs. Each constellation summed once, however many of the
+     * intervals use it */
     const v92_map_t *mp = &a->u.v92.cpd.map;
-    int j, k, n = 0;
+    int c, j, k, n = 0;
     if (a->phase != ANS_V92 || !a->u.v92.rx_ready) return -1;
     *num = 0;
-    for (j = 0; j < V92_CFRAME; j++) {
-        int lc = v92_lc(mp, j);
-        for (k = 0; k < lc; k++) { int64_t v = v92_point(mp, j, k); *num += v * v; n++; }
+    for (c = 0; c < V92_NCONST; c++) {
+        int uses = 0;
+        int64_t sum = 0;
+        for (j = 0; j < V92_CFRAME; j++) uses += mp->cidx[j] == c;
+        if (!uses) continue;
+        for (k = 0; k < mp->lc[c]; k++) sum += (int64_t)mp->pt[c][k] * mp->pt[c][k];
+        *num += uses * sum; n += uses * mp->lc[c];
     }
     if (!n) return -1;
     *num /= n; *den = v92_dec_quality(&a->u.v92.dec);
@@ -335,4 +382,12 @@ static int v92_snr_den(const answer_t *a, int64_t *num, int64_t *den)
 }
 static int v92_echo_delay(const answer_t *a) { return a->u.v92.ecd.delay; }
 
-const ans_scheme_t ans_v92 = { tick_v92, v92_cleardown, v92_retrain, v92_moving, v92_snr_den, p2_rtd, v92_echo_delay, 1 };
+static int v92_renegotiate(answer_t *a) { return a->phase == ANS_V92 ? v92d_renegotiate(&a->u.v92) : -1; }
+/* its Ru, our Rd asked for, or ours to drop the upstream */
+static int v92_reneg_cev(const answer_t *a)
+{
+    if (a->phase != ANS_V92) return CEV_OF(WHY_OURS);
+    return a->u.v92.reneg_ours == 0 ? CEV_FAR
+           : a->u.v92.reneg_ours == V92D_OURS_DROP ? CEV_OF(WHY_RX_ERRORS) : CEV_OF(WHY_OURS);
+}
+const ans_scheme_t ans_v92 = { tick_v92, v92_cleardown, v92_retrain, v92_moving, v92_snr_den, p2_rtd, v92_echo_delay, v92_renegotiate, v92_reneg_cev, 1 };

@@ -11,6 +11,8 @@
 #include "v90a.h"
 #include "../v32/v32.h"
 #include "supnote.h"
+#include "../vfc/vfc.h"
+#include "../v92/v92_p34d.h"
 
 #define SUP_NA         (-32768)     /* a figure the pump in force does not measure */
 #define SUP_NONE_MS    0xFFFFu      /* since_hole_ms, hole_ms: none */
@@ -50,7 +52,7 @@ enum { SUP_PH_NONE = 0, SUP_PH_DATA, SUP_PH_RENEG, SUP_PH_RETRAIN };
 #define SUP_EV_B1_BAD     0x0200u   /* a B1 undecodable (decision records only) */
 /* The echo search (ecfind) and the transmit-slip inference of Will
  * Sowerbutts's voip-fixes (690d636, 9e5b9f6), V.34's from stage 3 (#26,
- * V90M_OPT_ECHO_SEARCH): sup34_measure sets these two and echo_move for a
+ * unless V90M_OPT_NO_ECHO_SEARCH): sup34_measure sets these two and echo_move for a
  * second after the search moved a canceller or read a transmit slip. Only
  * V.34 has them, whose rules are the supervisor's own (sup34.c), so the
  * shadow policy (sup_policy in sup.c) reads neither; the decision records
@@ -186,9 +188,21 @@ void sup_tick(sup_t *s, const sup_meas_t *raw, uint32_t n, unsigned gaps, unsign
 /* raw with no figures (every one SUP_NA, none of the evidence) */
 void sup_raw_clear(sup_meas_t *m);
 /* the fillers: V.34's receiver (v34dx, p34d, x2d, k56d), V.32bis's, the
- * V.90 / V.92 caller's PCM downstream */
+ * V.90 / V.92 caller's PCM downstream, the V.92 answerer's PCM upstream
+ * (its margin: modem/sup92.h) */
 void sup_from_v34up(sup_meas_t *m, const v34up_t *u, int sym_rate);
 void sup_from_v32(sup_meas_t *m, const v32_t *v);
 void sup_from_v90a(sup_meas_t *m, const v90a_t *a);
+void sup_from_v92d(sup_meas_t *m, const v92d_t *p);
+/* V.FC's receiver (vfc/vfc_rx, either role), once in data mode (data):
+ * the decoded path's SNR now and its mean (err_m), the margin over the
+ * rate's limit (vfc_limit_db10), SUP_EV_DEAD under its vfc_dead_db10;
+ * gone_ms: how long the far carrier has been under the engine's lost
+ * watch's floor (0: there), SUP_EV_LOST and a hole while it is. No fit
+ * (the rate is the start-up's for the call: no V.FC rate change is made,
+ * and under 14400 V.FC falls back by hanging up), no level, no collapse
+ * (the decoder's error saturates: out of step it reads some 6 dB under
+ * the limit, so the limit less 12 dB is never read; DEAD says it) */
+void sup_from_vfc(sup_meas_t *m, const vfc_rx_t *r, int data, int gone_ms);
 
 #endif

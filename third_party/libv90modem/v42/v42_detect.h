@@ -25,6 +25,10 @@ typedef struct {
 void v42async_rx_init(v42async_rx_t *r);
 /* Returns a character 0..255 when one completes, else V42ASYNC_*. */
 int  v42async_rx_bit(v42async_rx_t *r, int bit);
+/* Established async data only. Detection and MNP require strict stops.
+ * A flagged result delivers a held NUL followed by the low octet. */
+#define V42ASYNC_NUL_PREFIX 0x100
+int  v42async_rx_data_bit(v42async_rx_t *r, int bit);
 
 typedef struct {
     uint16_t sr;       /* bits still to send, next bit in bit 0 */
@@ -73,6 +77,9 @@ typedef struct {
     int     last_char;      /* character completed by the last bit, or -1 */
 } v42det_rx_t;
 
+/* At least one complete alternating DC1 pair, still recent enough for
+ * another character with the longest gap observed on a CX93001. */
+int v42det_odp_pending(const v42det_rx_t *d);
 void v42det_rx_init(v42det_rx_t *d, int look_for_adp);
 /* Feed one line bit. Returns V42DET_NONE until the pattern is recognised,
  * then the result (also latched in d->result). d->last_char reports any

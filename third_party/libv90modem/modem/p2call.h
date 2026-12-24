@@ -26,8 +26,10 @@
  * modem's L1 and L2 (analysed as for INFO1c) ... Tone A ... INFO1d ...
  * INFO1a of Table 10 (V.90: UINFO, the MD we will send, the upstream symbol
  * rate: of 3000 and 3200, the one INFO1d projects most for) ... silence.
- * Recovery: 9.2.2.2.1 to .3; 9.2.2.2.4 (no INFO1d) ends in P2L_FAILED
- * (P2L_ERR_INFO1A) rather than a retrain.
+ * Recovery: 9.2.2.2.1 to .4; without INFO1d (9.2.2.2.4), and without the
+ * Tone B reversal before the digital modem's L1 (9.2.2.2 does not say), a
+ * retrain within Phase 2 (9.5.2.1: 70 ms of silence, Tone A, then from our
+ * reversal on). At most four returns in all, then P2L_FAILED.
  *
  * Sample-driven: one received sample in, one transmit sample out, 8 kHz.
  * Fixed-point, no allocation. */
@@ -70,7 +72,8 @@ typedef enum {
     P2L_L1, P2L_L2,     /* probing signals; L2 until Tone A is heard */
     P2L_INFO1C,         /* sending INFO1c */
     P2L_WAIT_INFO1A,    /* silent; waiting for INFO1a */
-    P2L_RT_SILENCE,     /* 11.5.1: 70 ms of silence before Tone B (a retrain begun or answered) */
+    P2L_RT_SILENCE,     /* 11.5.1: 70 ms of silence before Tone B (a retrain begun or answered);
+                           V.90: before Tone A (9.5.2.1) */
     P2L_DONE,
     P2L_FAILED,
     /* V.90 analogue modem (9.2.2) */
@@ -113,7 +116,7 @@ typedef struct {
                                        (11.2.2.1.5, .6); high 16: of those, the answerer's
                                        Tone A we answered (11.2.2.1.6). Packed so p2call_t
                                        keeps its size (v90m_mem_size is pinned) */
-    int          restarts;          /* returns to 11.2.1.1.3 (11.2.2.1.3) */
+    int          restarts;          /* returns to 11.2.1.1.3 (11.2.2.1.3); V.90: to 9.2.2.1.3 */
     int          rev3_timeouts;     /* 11.2.2.1.4: reversal sent without the answerer's */
     /* ---- the probe analysis (p2call_decide works on these) ---- */
     int          snr[PROBE_NBIN + 1];       /* per tone: repeating against non-repeating part, 0.1 dB */

@@ -227,11 +227,31 @@ static void j_bit(x2d_t *d, int bit)
 /* Phase 4: records (17 ones, a zero, ...) and E (20 ones) */
 static void seq_bit(x2d_t *d, int bit)
 {
+    int aligned_e = 0;
+    /* A CRC-checked MP' fixes E's exact position. Only here can one
+     * decision be wrong. Require both pad zeros and the final three
+     * ones (a new MP has a zero at bit 18). B1 still has to pass. */
+    if (d->e_left) {
+        unsigned left = --d->e_left;
+        if (left >= E_ONES) {
+            if (bit) d->e_left = 0;
+        } else if (!bit && (left < 3 || ++d->e_bad > 1)) {
+            d->e_left = 0;
+        } else if (!left) aligned_e = 1;
+    }
     if (d->fn > 0) {
         d->fbuf[d->fn++] = (uint8_t)bit;
         if (d->fn == MP_BITS) {
             uint16_t w[MP_WORDS];
-            if (x2rec_parse(d->fbuf, d->fn, w, MP_WORDS) == MP_WORDS) on_mp(d, w);
+            if (x2rec_parse(d->fbuf, d->fn, w, MP_WORDS) == MP_WORDS) {
+                on_mp(d, w);
+                if (d->state == X2D_REC && d->got_mp && (w[0] & 0x8000u) &&
+                    w[0] == (d->mp[0] | 0x8000u) && w[1] == d->mp[1] &&
+                    w[2] == d->mp[2] && w[3] == d->mp[3]) {
+                    d->e_left = E_ONES + 2;
+                    d->e_bad = 0;
+                }
+            }
             d->fn = 0;
             if (d->state == X2D_ENDED) return;
         }
@@ -239,7 +259,7 @@ static void seq_bit(x2d_t *d, int bit)
     int sync = seqhunt_bit(&d->sh, bit);
     if (bit) {
         /* inside a record a zero breaks every run at 16 */
-        if (d->sh.ones == E_ONES && d->got_mp && !d->got_e) {
+        if ((d->sh.ones == E_ONES || aligned_e) && d->got_mp && !d->got_e) {
             d->got_e = 1;
             TR("X2D %.3f E\n", d->now / 8000.0);
             rx_begin_data(d);
@@ -267,6 +287,7 @@ static void reneg_begin(x2d_t *d)
      * (ones in its place, should the start end before its MP is in) */
     if (d->state == X2D_START) x2tx_data(&d->tx, d->tx.index, d->tx.pad_mode, NULL, NULL);
     d->tx_ready = 0;
+    d->e_left = 0;
     d->got_mp = d->got_e = 0; d->cand_ok = 0;
     d->fn = d->sh.ones = 0;
     sres_resume(&d->sres);
@@ -465,6 +486,7 @@ uint8_t x2d_tick(x2d_t *d, int16_t rxs)
 #endif
     x = ec_tick(&d->ec, ecdly_ref(&d->ecd, 0), rxs, d->ec_mu);
     ecdly_next(&d->ecd);
+    if (linegone(&d->gone, rxs, d->rxmode == RX_DATA)) x = 0;
 
     /* receiver */
     if (d->state == X2D_RT) {
@@ -473,6 +495,14 @@ uint8_t x2d_tick(x2d_t *d, int16_t rxs)
         if (d->rt.state == X2RT_DONE) rt_restart(d);
         else if (d->rt.state == X2RT_FAILED) end(d, X2D_ERR_RETRAIN);
         return octet;
+    }
+    /* its Tone A in a retrain's training: it has given that up and begins its
+     * retrain again. The guard tone is asked for: the line carries its S, TRN
+     * and MP and what the canceller leaves of our Phase 3 and 4 (no block of
+     * either detector on them in test_answer_x2's calls) */
+    if (d->in_rt && tonedet_tick_guarded(&d->tone_a, x)) {
+        rt_begin(d, 0, WHY_FAR);
+        return d->state == X2D_ENDED ? SILENCE(d) : octet;
     }
     if (d->rxmode == RX_WAIT_S) {
         (void)qamrx_tick(&d->up.rx, x);         /* input level for the AGC */
