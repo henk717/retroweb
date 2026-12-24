@@ -247,6 +247,9 @@ static int dsp_open(dsp_t *dsp, int role, int alaw, int tx_level,
         v90m_ec_cfg_default(&dsp->ec_cfg, role == V90M_ROLE_ORIGINATE ? 1 : 0);
         dsp->ec_cfg.detect = 1;
         dsp->ec_cfg.fallback = 1;
+        /* Accept a caller's MNP link request if V.42 detection fails.
+         * LAPM retains priority; the library still permits plain async peers. */
+        if (role != V90M_ROLE_ORIGINATE) dsp->ec_cfg.mnp.enable = 1;
         /* Allow LAPM checkpoint recovery across SIP bearer interruptions. */
         dsp->ec_cfg.lapm.t401_ms = 5000;
         dsp->ec = v90m_ec_create(&dsp->ec_cfg, &err);
