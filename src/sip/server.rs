@@ -144,6 +144,12 @@ impl Sender {
     }
 }
 
+/// True once the far end of a call has sent its BYE, so the dialog is
+/// already torn down remotely and there is nothing left to clear down.
+pub(crate) fn remote_cleared(control: &CallControl) -> bool {
+    control.remote_bye.load(Ordering::Acquire)
+}
+
 /// The state of the SIP transaction, kept separate from any modem state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SipCallState {
@@ -176,6 +182,12 @@ impl CallControl {
     /// True once the call has been asked to end.
     pub fn hangup_requested(&self) -> bool {
         self.hangup.load(Ordering::Acquire)
+    }
+
+    /// The flag itself, for a long-running handler that has to hand it to
+    /// something expecting `&AtomicBool` rather than poll it each pass.
+    pub fn hangup_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.hangup)
     }
 
     /// Ask the call to end.

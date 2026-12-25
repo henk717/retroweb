@@ -469,6 +469,38 @@ temporary application-owned credential buffers are erased on disconnect;
 no PPP credentials are written to settings or logs. Bundles are limited
 to eight active links, and follow the existing proxy/DoH policy.
 
+### Pass a SIP call through to a VoIP number
+
+A number in the phone book with destination type **SIP call (VoIP)** is
+reached two different ways, and RetroWeb picks between them by itself from
+where the call arrived. There is no setting to choose, and no per-number
+mode.
+
+* A modem on the **serial port** is answered by RetroWeb's modem DSP. The
+  DSP dials the destination and re-modulates: a genuine dial-up call out
+  over VoIP, exactly as it has always worked.
+* A call arriving on the **inbound SIP server** or an **external SIP line**
+  is passed straight through. RetroWeb dials the same destination and joins
+  the two legs at the audio, so the caller's own modem, adapter or softphone
+  does the modulation and RetroWeb carries the samples in both directions
+  without ever demodulating them.
+
+This is what lets an external phone or modem reach a number in the phone
+book. Because the passthrough copies RTP payloads unchanged, the codec the
+caller offers is the codec the destination hears; RetroWeb does not
+transcode, so a caller and a destination that cannot agree on G.711 mu-law
+or A-law will not work, just as between two ordinary SIP proxies. The
+bridge ends as soon as either side hangs up, and clears down both.
+
+Choosing by transport rather than by number is deliberate. One number could
+not serve both shapes without the negotiated codec silently deciding which
+one a caller actually got.
+
+A SIP call to a number that has no VoIP destination is refused with `404
+Not Found` rather than answered by a modem emulation the caller is not
+expecting. Serial behaviour is unchanged: a call on a serial port is always
+the DSP-emulated modem.
+
 ### Answer incoming SIP calls on a serial port
 
 In Studio's **Phone Numbers**, add an internal number (for example

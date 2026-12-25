@@ -415,6 +415,23 @@ impl RtpEndpoint {
         }
     }
 
+    /// Send one already-formed RTP packet to the far end unchanged.
+    ///
+    /// A passthrough bridge forwards what it received rather than rebuilding
+    /// every header: the caller's sequence numbers, timestamps and
+    /// synchronisation source are what its modem generated, and a modem
+    /// recovers its bit stream from the spacing between packets, so the
+    /// original header is strictly better than anything reconstructed here.
+    /// The endpoint's own SSRC is deliberately not involved — it exists to
+    /// let this endpoint's *own* streams be recognised, and a relayed stream
+    /// is not one of those.
+    pub fn send_raw(&mut self, packet: &[u8]) -> io::Result<()> {
+        let destination = self
+            .remote_address
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no RTP peer address"))?;
+        self.socket.send_to(packet, destination).map(|_| ())
+    }
+
     /// Set the read timeout used by `recv`.
     pub fn set_read_timeout(&mut self, timeout: Duration) {
         self.read_timeout = timeout;
@@ -527,7 +544,8 @@ fn bind_in_range(
     ))
 }
 
-fn generate_ssrc() -> u32 {
+/// Generate a random RTP synchronisation source.
+pub(crate) fn generate_ssrc() -> u32 {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
