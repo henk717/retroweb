@@ -613,10 +613,8 @@ impl ModemDsp {
                 self.apply_event(event);
             }
         }
-        if matches!(self.config.role, ModemRole::Originate) {
-            if let Some(status) = audio_status_trailer(answer, cursor) {
-                self.cached_status = Some(status);
-            }
+        if let Some(status) = audio_status_trailer(answer, cursor) {
+            self.cached_status = Some(status);
         }
         Ok(DspAudio {
             tx_samples,

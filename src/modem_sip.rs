@@ -804,6 +804,12 @@ impl SipCallHandler for SipModemHandler {
             }
 
             crate::modem_secret::wipe(&mut outbound);
+            // Publish negotiated transmit rates before publishing carrier.
+            if let Some(status) = dsp.cached_status() {
+                if status.connected && status.tx_bps > 0 {
+                    pipe.tx_bps.store(status.tx_bps as u32, Ordering::Release);
+                }
+            }
             // The modem state and the SIP state stay separate: the call is
             // confirmed long before the modem is in data mode.
             if dsp.line_state() == ModemLineState::Connected
@@ -811,11 +817,8 @@ impl SipCallHandler for SipModemHandler {
             {
                 call.media.report_arrivals("inbound", "carrier");
             let (got, late, overflow, depth) = jitter.quality();
-                match dsp.status() {
-                    Ok(status) => {
-                        if status.tx_bps > 0 {
-                            pipe.tx_bps.store(status.tx_bps as u32, Ordering::Release);
-                        }
+                match dsp.cached_status() {
+                    Some(status) => {
                         tracing::info!(
                         call_id = %call.call_id,
                         rx_bps = status.rx_bps,
@@ -833,8 +836,8 @@ impl SipCallHandler for SipModemHandler {
                         "the modem reached data mode"
                         );
                     }
-                    Err(err) => {
-                        tracing::info!(call_id = %call.call_id, %err, "the modem reached data mode")
+                    None => {
+                        tracing::info!(call_id = %call.call_id, "the modem reached data mode (no rate snapshot)")
                     }
                 }
             }
@@ -1622,6 +1625,12 @@ pub(crate) fn run_sip_dial(
         // The modem state and the call state stay separate: the call is up
         // long before the modem reaches data mode, and the dialler only
         // learns the call is usable when the modem says CONNECT.
+        if !dsp.is_native() && dsp.line_state() == ModemLineState::Connected {
+            let rate = dsp.cached_status()
+                .filter(|s| s.connected && s.rx_bps > 0)
+                .map(|s| s.rx_bps as u32);
+            port.set_line_rate(rate);
+        }
         if dsp.line_state() == ModemLineState::Connected && !connected {
             connected = true;
             // Speaker off at carrier, like a real modem.

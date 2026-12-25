@@ -46,6 +46,8 @@ pub(crate) trait ModemPort: Read + Write + Send {
         self.write_all(&HayesCommandEngine::default().incoming_result(code))?;
         self.flush()
     }
+    /// Negotiated receive rate for conventional SIP modem calls.
+    fn set_line_rate(&mut self, _rate: Option<u32>) {}
     fn connect_reply(&mut self) -> String {
         match self.client_baud().filter(|speed| *speed > 0) {
             Some(speed) => format!("\r\nCONNECT {speed}\r\n"),
@@ -1566,6 +1568,13 @@ mod tests {
         let state = crate::config::AppState::new(&cfg, reqwest::Client::new()).unwrap();
         let mut dsp = crate::config::ModemDspSettings::default();
         dsp.program = std::env::var("RETROWEB_MODEM_DSP").expect("build and specify sidecar");
+        let mode = std::env::var("RETROWEB_TEST_SIP_MODE").unwrap_or_else(|_| "v34_33600".into());
+        if mode == "v90_56k" || mode == "v92_56k" {
+            dsp.modulations = if mode == "v90_56k" { 2079 } else { 2111 };
+            dsp.max_down_bps = 56000;
+            dsp.max_up_bps = if mode == "v90_56k" { 33600 } else { 48000 };
+        }
+        let pcm = mode != "v34_33600";
         let ctx = SipDialContext {
             data_dir: dir.clone(), dsp: dsp.clone(), sip: crate::config::SipServerSettings::default(),
             lines: vec![], speaker: Arc::new(crate::modem_sound::SpeakerSettings::default()),
@@ -1614,7 +1623,10 @@ mod tests {
         let mut dial_port = caller.clone();
         let dial_stop = stop.clone();
         let dial = std::thread::spawn(move || {
-            run_sip_dial(&mut dial_port,&ctx,&target,"42",None,"v34_33600",&dial_stop)
+            let mut engine = crate::modem::HayesCommandEngine::default();
+            for &byte in b"ATV1X4\r" { let _ = engine.feed_byte(byte); }
+            let mut online = crate::modem_online::OnlinePort::new(&mut dial_port, &mut engine, 115200, false);
+            run_sip_dial(&mut online,&ctx,&target,"42",None,&mode,&dial_stop)
         });
         let result = (|| -> Result<(), &'static str> {
             if !ready { return Err("serial AT initialisation failed"); }
@@ -1628,6 +1640,13 @@ mod tests {
             while !caller.output.lock().unwrap().windows(7).any(|w|w==b"CONNECT") {
                 if Instant::now()>=deadline {return Err("caller carrier failed");}
                 std::thread::sleep(Duration::from_millis(10));
+            }
+            {
+                let output = caller.output.lock().unwrap();
+                let text = String::from_utf8_lossy(&output);
+                let rate = text.lines().find_map(|line| line.strip_prefix("CONNECT ").and_then(|v| v.parse::<u32>().ok()));
+                eprintln!("Outbound negotiated CONNECT rate: {:?}", rate);
+                if !matches!(rate, Some(n) if if pcm { (33601..=56000).contains(&n) } else { (2400..=33600).contains(&n) }) { return Err("invalid outbound negotiated CONNECT rate"); }
             }
             caller.input.lock().unwrap().extend(b"\x00\xffDOS-GAME\x80");
             if !read_until(&mut master,b"\x00\xffDOS-GAME\x80",Duration::from_secs(8)) { return Err("caller-to-PC bytes lost"); }

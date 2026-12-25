@@ -546,10 +546,9 @@ static int handle_audio(dsp_t *dsp, const uint8_t *payload, size_t len)
     answer = append_bytes(answer, &answer_len, &answer_cap, rx, rx_len);
     answer = append_u16(answer, &answer_len, &answer_cap, (uint16_t)dsp->event_count);
     answer = append_bytes(answer, &answer_len, &answer_cap, dsp->events, dsp->event_count);
-    /* Do not make the originate host stop the sample clock to ask for
-     * diagnostic status just when V.42 detection starts. The legacy answerer
-     * audio packet and the standalone status request remain unchanged. */
-    if (answer && dsp->role == V90M_ROLE_ORIGINATE) {
+    /* Return rate snapshots with audio in both roles, without stopping
+     * the sample clock for a standalone status request. */
+    if (answer) {
         for (i = 0; i < dsp->event_count; i++) {
             if (dsp->events[i] == EV_CONNECTED || dsp->events[i] == EV_RATES) {
                 uint8_t status[24];

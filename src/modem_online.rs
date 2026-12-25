@@ -28,7 +28,7 @@ impl Write for OutputClone {
 impl ModemPort for OutputClone { fn try_clone_modem_port(&self)->io::Result<Box<dyn ModemPort>> {Ok(Box::new(Self{port:self.port.try_clone_modem_port()?,state:self.state.clone()}))} }
 
 pub(crate) struct OnlinePort<'a> {
-    port:&'a mut dyn ModemPort, engine:&'a mut HayesCommandEngine, client_baud:Option<u32>, configured_baud:u32,
+    port:&'a mut dyn ModemPort, engine:&'a mut HayesCommandEngine, client_baud:Option<u32>, configured_baud:u32, line_rate:Option<Option<u32>>,
     output:Arc<Mutex<OutputState>>, ready:VecDeque<u8>, last_input:Instant,
     plus_at:Instant, pluses:u8, monitor_dsr:bool, dsr_seen_high:bool, low_since:Option<Instant>, manage_carrier:bool,
 }
@@ -37,13 +37,16 @@ impl<'a> OnlinePort<'a> {
         let now=Instant::now();let high=monitor_dsr && matches!(port.client_dsr(),Some(true));
         let client_baud=port.client_baud().filter(|n|*n>0);
         tracing::debug!(dsr=high,"online serial caller status at connect");
-        Self{port,engine,client_baud,configured_baud:baud,output:Arc::new(Mutex::new(OutputState::default())),ready:VecDeque::with_capacity(1024),last_input:now,plus_at:now,pluses:0,monitor_dsr,dsr_seen_high:high,low_since:None,manage_carrier:false}
+        Self{port,engine,client_baud,configured_baud:baud,line_rate:None,output:Arc::new(Mutex::new(OutputState::default())),ready:VecDeque::with_capacity(1024),last_input:now,plus_at:now,pluses:0,monitor_dsr,dsr_seen_high:high,low_since:None,manage_carrier:false}
     }
     // Numeric Hayes CONNECT encodes a DTE rate, not an arbitrary line speed.
     // Native serial transports may not know the peer rate; use the configured
     // local serial rate in that case, rather than the 300 bps numeric code.
     // Keep verbose CONNECT unqualified when peer speed is unavailable.
     fn result_speed(&self)->Option<u32> {
+        if !self.engine.numeric_results() {
+            if let Some(rate) = self.line_rate { return rate; }
+        }
         self.client_baud.or_else(|| self.engine.numeric_results().then_some(self.configured_baud).filter(|n|*n>0))
     }
     pub(crate) fn manage_carrier(&mut self) { self.manage_carrier = true; }
@@ -134,6 +137,9 @@ impl Write for OnlinePort<'_> {
     fn flush(&mut self)->io::Result<()> {let st=self.output.lock().map_err(|_|io::Error::other("online output lock poisoned"))?;if st.command {Ok(())}else{self.port.flush()}}
 }
 impl ModemPort for OnlinePort<'_> {
+    fn set_line_rate(&mut self, rate: Option<u32>) {
+        self.line_rate = Some(rate.filter(|n| *n > 0));
+    }
     fn connect_reply(&mut self) -> String {
         if self.manage_carrier { self.port.set_carrier(true); }
         String::from_utf8_lossy(&self.engine.connect_result(self.result_speed())).into_owned()
