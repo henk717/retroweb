@@ -40,8 +40,7 @@ impl SipModem{
   Ok(DspAudio{tx_samples,rx_data:Vec::new(),events:Vec::new()})
  },Self::Legacy(d)=>d.process_audio(rx),Self::Native(n,ended)=>{if *ended{return Ok(DspAudio::default());}let before=n.connected();let(tx_samples,rx_data)=n.process(rx);if n.failed(){*ended=true;return Err(io::Error::new(io::ErrorKind::InvalidData,"invalid Native compression stream"));}let events=if !before&&n.connected(){vec![DspEvent::Connected,DspEvent::Rates]}else{Vec::new()};Ok(DspAudio{tx_samples,rx_data,events})}}}
  pub(crate) fn queue_data(&mut self,data:&[u8])->io::Result<usize>{match self{Self::Probe(..)=>Ok(0),Self::Legacy(d)=>d.queue_data(data),Self::Native(n,ended)=>Ok(if *ended{0}else{n.queue(data)})}}
- pub(crate) fn status(&mut self)->io::Result<DspStatus>{match self{Self::Probe(..)=>Ok(DspStatus::default()),Self::Legacy(d)=>d.status(),Self::Native(n,ended)=>{let connected=n.connected()&&!*ended;Ok(DspStatus{connected,moving:connected,tx_bps:if connected{56000}else{0},rx_bps:if connected{56000}else{0},ended:*ended,..DspStatus::default()})}}}
- /// Status for the outbound media loop: this must never send a pipe request.
+ /// Status for both media loops: this must never send a pipe request.
  pub(crate) fn cached_status(&self)->Option<DspStatus>{match self{Self::Probe(..)=>None,Self::Legacy(d)=>d.cached_status(),Self::Native(n,ended)=>{let connected=n.connected()&&!*ended;Some(DspStatus{connected,moving:connected,tx_bps:if connected{56000}else{0},rx_bps:if connected{56000}else{0},ended:*ended,..DspStatus::default()})}}}
  pub(crate) fn cleardown(&mut self)->io::Result<()>{match self{Self::Probe(..)=>Ok(()),Self::Legacy(d)=>d.cleardown(),Self::Native(_,ended)=>{*ended=true;Ok(())}}}
  pub(crate) fn shutdown(&mut self)->io::Result<()>{match self{Self::Probe(..)=>Ok(()),Self::Legacy(d)=>d.shutdown(),Self::Native(_,ended)=>{*ended=true;Ok(())}}}

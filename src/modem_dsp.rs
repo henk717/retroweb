@@ -194,7 +194,6 @@ pub mod modulations {
 const CMD_AUDIO: u8 = 1;
 const CMD_RESET: u8 = 2;
 const CMD_TXDATA: u8 = 3;
-const CMD_STATUS: u8 = 4;
 const CMD_SHUTDOWN: u8 = 5;
 const CMD_CLEARDOWN: u8 = 6;
 
@@ -540,18 +539,9 @@ impl ModemDsp {
         Ok(accepted)
     }
 
-    /// Ask the modem for its status.
-    pub fn status(&mut self) -> io::Result<DspStatus> {
-        self.write_frame(CMD_STATUS, &[])?;
-        let answer = self.read_frame(CMD_STATUS, REPLY_TIMEOUT)?;
-        let status = decode_status(&answer)?;
-        self.cached_status = Some(status);
-        Ok(status)
-    }
-
-    /// The originate sidecar includes a snapshot in carrier/rate audio
-    /// replies. Never ask for status synchronously on the outbound clock.
-    /// Older sidecars omit this optional trailer; their carrier still works.
+    /// Both sidecar roles include a snapshot in carrier/rate audio replies.
+    /// Never interrupt the media clock with a synchronous status request.
+    /// Older sidecars may omit this optional trailer.
     pub(crate) fn cached_status(&self) -> Option<DspStatus> {
         self.cached_status
     }

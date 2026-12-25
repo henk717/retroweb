@@ -57,6 +57,7 @@ fn register(path: &Path, name: &str, password: &str) -> io::Result<bool> {
     Ok(true)
 }
 
+#[cfg(feature = "experimental-doors")]
 pub(super) fn user_number(board: &Path, name: &str) -> io::Result<usize> {
     load(&board.join("accounts.json"))?.iter().position(|u| u.name.eq_ignore_ascii_case(name))
         .map(|i| i + 1).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "BBS account not found"))

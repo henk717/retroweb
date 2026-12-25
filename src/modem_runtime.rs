@@ -783,6 +783,9 @@ pub(crate) fn run_ppp_service_with_policy(
         }
         let lcp_is_up = bridge.ppp().is_some_and(|ppp| ppp.is_lcp_up());
         if lcp_is_up {
+            if !lcp_was_up {
+                tracing::info!(elapsed_ms = session_started.elapsed().as_millis() as u64, "PPP LCP negotiated");
+            }
             lcp_was_up = true;
         }
         let ip_is_up = bridge.ppp().is_some_and(|ppp| ppp.is_ip_up());
@@ -798,7 +801,7 @@ pub(crate) fn run_ppp_service_with_policy(
         }
         if ip_is_up && !ip_was_up {
             let address = bridge.ppp().and_then(|ppp| ppp.assigned_guest_ip());
-            tracing::info!(?address, "PPP LCP/IPCP negotiated; forwarding IPv4 packets");
+            tracing::info!(?address, elapsed_ms = session_started.elapsed().as_millis() as u64, "PPP LCP/IPCP negotiated; forwarding IPv4 packets");
             ip_was_up = true;
         }
 

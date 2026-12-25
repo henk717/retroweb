@@ -223,6 +223,10 @@ impl Write for DspPort {
 }
 
 impl ModemPort for DspPort {
+    // Carrier is already established on this data stream. Hayes results
+    // belong to the caller's DTE interface, not the modem-to-modem payload.
+    fn connect_reply(&mut self) -> String { String::new() }
+
     fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>> {
         Ok(Box::new(Self {
             pipe: Arc::clone(&self.pipe),
@@ -2053,6 +2057,69 @@ fn leg_is_alaw(payload_type: u8, side: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sip_ppp_negotiates_without_duplicate_connect() {
+        use crate::modem_runtime::run_ppp_service;
+        use super::{BytePipe, DspPort};
+        use serial_nat::ppp::{PppConfig, PppSession};
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let pipe = Arc::new(BytePipe::default());
+        let mut service_port = DspPort { pipe: pipe.clone(), connected: Arc::new(AtomicBool::new(true)) };
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            run_ppp_service(
+                &mut service_port,
+                115_200,
+                None,
+                Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080)),
+                false,
+                None,
+                false,
+                None,
+                &worker_stop,
+            )
+        });
+
+        let mut client = PppSession::new(PppConfig {
+            guest_ip: Ipv4Addr::new(10, 3, 3, 1),
+            gateway_ip: Ipv4Addr::new(10, 3, 3, 7),
+            dns_ip: Ipv4Addr::new(10, 3, 3, 7),
+            ..PppConfig::default()
+        });
+        let mut client_tx = Vec::new();
+        let mut output = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !client.is_ip_up() && Instant::now() < deadline {
+            let now = Instant::now();
+            client.poll(now, &mut client_tx);
+            if !client_tx.is_empty() {
+                pipe.push_from_modem(&std::mem::take(&mut client_tx));
+            }
+            let bytes = pipe.take_to_modem(4096);
+            output.extend_from_slice(&bytes);
+            client.feed_bytes(&bytes, now, &mut client_tx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        stop.store(true, Ordering::Release);
+        assert!(
+            !output
+                .windows(b"CONNECT\r\n".len())
+                .any(|window| window == b"CONNECT\r\n"),
+            "unexpected duplicate CONNECT in {output:?}"
+        );
+        assert!(client.is_ip_up(), "client did not finish PPP negotiation");
+        stop.store(true, Ordering::Release);
+        worker
+            .join()
+            .expect("PPP service thread panicked")
+            .expect("PPP service failed");
+    }
+
     use super::*;
 
     #[test]
