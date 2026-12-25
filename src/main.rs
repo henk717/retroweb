@@ -514,7 +514,7 @@ async fn server_main() -> Result<()> {
             }
             // The local Xfire service. Unencrypted legacy protocol, same
             // loopback default and opt-out as AIM.
-            let xfire_bind=std::env::var("RETROWEB_XFIRE_LISTEN").unwrap_or_else(|_| "127.0.0.1:25999".into());
+            let xfire_bind=std::env::var("RETROWEB_XFIRE_LISTEN").unwrap_or_else(|_| "0.0.0.0:25999".into());
             if !xfire_bind.eq_ignore_ascii_case("off") {
                 let xfire_state=state.clone();
                 tokio::spawn(async move {if let Err(error)=xfire_server::serve(xfire_state,xfire_bind).await {warn!(%error,"Xfire listener failed");}});
