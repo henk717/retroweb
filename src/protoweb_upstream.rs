@@ -5,6 +5,7 @@
 //! Automatically detects ProtoWeb's "Host Not Found" / "Page Not Found" / unarchived responses
 //! so missing sites seamlessly fall through to `archive.org`!
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -47,6 +48,9 @@ struct ProtoWebCacheMeta {
     saved_at_unix_nanos: u64,
     #[serde(default)]
     search_public: bool,
+    // Older cache files lack this field; retain compatibility with them.
+    #[serde(default)]
+    body_sha256: Option<String>,
 }
 
 const PROTOWEB_RESPONSE_MAX_BYTES: usize = 128 * 1024 * 1024;
@@ -93,7 +97,7 @@ pub async fn load_protoweb_cache(
         return None;
     }
     let body = tokio::fs::read(body_path).await.ok()?;
-    if body.len() > PROTOWEB_CACHE_MAX_BYTES {
+    if body.len() > PROTOWEB_CACHE_MAX_BYTES || !cache_body_matches(&meta, &body) {
         return None;
     }
     Some(ProtoWebHit {
@@ -147,7 +151,7 @@ pub async fn load_stale_cab(data_dir: &Path, full_url: &str, user_agent: Option<
     candidates.sort_by(|a,b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)).then_with(|| a.2.cmp(&b.2)));
     for (_, _, body_path, meta) in candidates {
         let Ok(body) = tokio::fs::read(body_path).await else { continue; };
-        if body.len() < 36 || body.len() > PROTOWEB_CACHE_MAX_BYTES || &body[..4] != b"MSCF" { continue; }
+        if body.len() < 36 || body.len() > PROTOWEB_CACHE_MAX_BYTES || &body[..4] != b"MSCF" || !cache_body_matches(&meta, &body) { continue; }
         let cabinet_size = u32::from_le_bytes([body[8],body[9],body[10],body[11]]) as usize;
         if cabinet_size < 36 || cabinet_size > body.len() { continue; }
         return Some(ProtoWebHit {
@@ -159,6 +163,55 @@ pub async fn load_stale_cab(data_dir: &Path, full_url: &str, user_agent: Option<
     None
 }
 
+fn cache_body_matches(meta: &ProtoWebCacheMeta, body: &[u8]) -> bool {
+    meta.body_sha256.as_ref().is_none_or(|digest| *digest == hex::encode(Sha256::digest(body)))
+}
+
+// Normalize only the saved copy, never the successful live response. The key
+// already includes the exact UA, and identity works for both legacy clients
+// and web-portal HTML rewriting. Retain the old cache size limit after decode.
+fn cache_representation(hit: &ProtoWebHit) -> Option<(Vec<u8>, Vec<(String, String)>)> {
+    let encodings: Vec<_> = hit.forward_headers.iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .flat_map(|(_, v)| v.split(',').map(str::trim))
+        .filter(|v| !v.eq_ignore_ascii_case("identity"))
+        .collect();
+    if encodings.len() > 1 { return None; }
+    let body = if let Some(encoding) = encodings.first() {
+        let mut out = Vec::new();
+        let limit = PROTOWEB_CACHE_MAX_BYTES as u64 + 1;
+        if encoding.eq_ignore_ascii_case("gzip") || encoding.eq_ignore_ascii_case("x-gzip") {
+            flate2::read::MultiGzDecoder::new(hit.body.as_slice()).take(limit).read_to_end(&mut out).ok()?;
+        } else if encoding.eq_ignore_ascii_case("deflate") {
+            // HTTP deflate denotes a zlib-wrapped stream. Some older servers
+            // use raw deflate; support it without accepting partial bodies.
+            if flate2::read::ZlibDecoder::new(hit.body.as_slice()).take(limit).read_to_end(&mut out).is_err() {
+                out.clear();
+                flate2::read::DeflateDecoder::new(hit.body.as_slice()).take(limit).read_to_end(&mut out).ok()?;
+            }
+        } else { return None; }
+        out
+    } else {
+        hit.body.clone()
+    };
+    if body.len() > PROTOWEB_CACHE_MAX_BYTES { return None; }
+    // An encoded representation's validators and byte offsets do not apply
+    // to the decoded bytes. Keep Last-Modified, which describes the resource.
+    let headers = hit.forward_headers.iter().filter(|(k, v)| {
+        cache_safe_header(k, v) && (encodings.is_empty() ||
+            !["content-encoding", "etag", "accept-ranges"].iter().any(|name| k.eq_ignore_ascii_case(name)))
+    }).cloned().collect();
+    Some((body, headers))
+}
+
+/// Remove a previously public entry when an anonymous, complete live reply
+/// explicitly becomes private or non-storable. Never call for session requests.
+async fn remove_protoweb_cache(data_dir: &Path, full_url: &str, user_agent: Option<&str>) {
+    let (body, meta) = cache_paths(data_dir, full_url, user_agent);
+    let _ = tokio::fs::remove_file(meta).await;
+    if tokio::fs::remove_file(&body).await.is_ok() { crate::cache_dedup::forget_body(data_dir, &body).await; }
+}
+
 /// Persist a successful live ProtoWeb reply for use only when ProtoWeb is unreachable.
 pub async fn store_protoweb_cache(
     data_dir: &Path,
@@ -167,9 +220,15 @@ pub async fn store_protoweb_cache(
     hit: &ProtoWebHit,
     search_public_request: bool,
 ) -> Result<()> {
-    if !(200..400).contains(&hit.status) || hit.status == 206 || hit.status == 304 || hit.body.len() > PROTOWEB_CACHE_MAX_BYTES || !response_cache_safe(hit, is_cab_url(full_url)) {
+    if !(200..400).contains(&hit.status) || hit.status == 206 || hit.status == 304 {
         return Ok(());
     }
+    if !response_cache_safe(hit) {
+        remove_protoweb_cache(data_dir, full_url, user_agent).await;
+        return Ok(());
+    }
+    if hit.body.len() > PROTOWEB_CACHE_MAX_BYTES { return Ok(()); }
+    let Some((body, headers)) = cache_representation(hit) else { return Ok(()); };
     let ua = user_agent
         .filter(|ua| !ua.trim().is_empty())
         .unwrap_or("Mozilla/4.08 [en] (Win98; I)");
@@ -182,7 +241,6 @@ pub async fn store_protoweb_cache(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let body_tmp = body_path.with_extension(format!("body.{nonce}.tmp"));
     let meta_tmp = meta_path.with_extension(format!("json.{nonce}.tmp"));
     let meta = ProtoWebCacheMeta {
         original_url: full_url.to_string(),
@@ -191,13 +249,16 @@ pub async fn store_protoweb_cache(
         content_type: hit.content_type.clone(),
         redirect_location: hit.redirect_location.clone(),
         content_disposition: hit.content_disposition.clone(),
-        forward_headers: hit.forward_headers.iter().filter(|(k, v)| cache_safe_header(k, v)).cloned().collect(),
+        forward_headers: headers,
         saved_at_unix_nanos: u64::try_from(nonce).unwrap_or(u64::MAX),
         search_public: search_public_request && !full_url.contains('?') && !hit.forward_headers.iter().any(|(k,v)| k.eq_ignore_ascii_case("www-authenticate") || (k.eq_ignore_ascii_case("x-robots-tag") && v.to_ascii_lowercase().contains("noindex"))),
+        body_sha256: Some(hex::encode(Sha256::digest(&body))),
     };
-    tokio::fs::write(&body_tmp, &hit.body).await?;
     tokio::fs::write(&meta_tmp, serde_json::to_vec(&meta)?).await?;
-    replace_cache_file(&body_tmp, &body_path).await?;
+    if let Err(e) = crate::cache_dedup::write_body(data_dir, &body_path, body).await {
+        let _ = tokio::fs::remove_file(&meta_tmp).await;
+        return Err(e.into());
+    }
     replace_cache_file(&meta_tmp, &meta_path).await?;
     Ok(())
 }
@@ -238,14 +299,31 @@ fn accepts_identity(value: &str) -> bool {
     identity.or(wildcard).unwrap_or(true)
 }
 
-/// Never let the shared disk cache mix sessions, partial replies or variants.
-pub fn request_cache_safe(req: &ParsedRequest, cab: bool) -> bool {
+fn has_cache_directive(value: &str, directive: &str) -> bool {
+    value.split(',').any(|part| part.trim().split('=').next().unwrap_or("").trim().eq_ignore_ascii_case(directive))
+}
+
+/// The cache contains only anonymous complete representations. Refresh and
+/// ordinary conditional GETs may use them as a last resort after live fails;
+/// do not claim a stale copy was revalidated. Range and strong preconditions
+/// are deliberately excluded rather than fabricating a partial response.
+pub fn request_cache_read_safe(req: &ParsedRequest) -> bool {
     (req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD")) &&
         req.header("accept-encoding").map(accepts_identity).unwrap_or(true) &&
-        !["cookie", "authorization", "range", "if-range", "if-modified-since", "if-none-match", "if-match", "if-unmodified-since"]
+        !["authorization", "range", "if-range", "if-match", "if-unmodified-since"]
             .iter().any(|k| req.header(k).is_some()) &&
         !["cache-control", "pragma"].iter().filter_map(|k| req.header(k))
-            .any(|v| { let s=v.to_ascii_lowercase(); s.contains("no-store") || (!cab && s.contains("no-cache")) })
+            .any(|v| has_cache_directive(v, "no-store"))
+}
+
+/// A cookie-bearing forward-proxy request might return private content even
+/// when no response header says so. Never store it. Portal-origin cookies are
+/// stripped before contacting ProtoWeb, so they cannot affect the response.
+/// Offline only, a cookie-bearing browser can read a previously anonymous
+/// copy; no personal/session-specific response is ever saved or replayed.
+pub fn request_cache_write_safe(req: &ParsedRequest, mode: LinkMode) -> bool {
+    request_cache_read_safe(req) &&
+        (mode == LinkMode::WebPortal || req.header("cookie").is_none())
 }
 
 fn cache_safe_header(name: &str, value: &str) -> bool {
@@ -253,14 +331,17 @@ fn cache_safe_header(name: &str, value: &str) -> bool {
         "content-encoding" | "content-language" | "cache-control" | "expires" | "last-modified" | "etag" | "accept-ranges" | "x-ua-compatible" | "x-robots-tag")
 }
 
-fn response_cache_safe(hit: &ProtoWebHit, cab: bool) -> bool {
+fn response_cache_safe(hit: &ProtoWebHit) -> bool {
     !hit.forward_headers.iter().any(|(k,v)| {
-        k.eq_ignore_ascii_case("set-cookie") || k.eq_ignore_ascii_case("vary") ||
-        (k.eq_ignore_ascii_case("content-encoding") && !v.trim().eq_ignore_ascii_case("identity")) ||
-        (k.eq_ignore_ascii_case("cache-control") && {
-            let v = v.to_ascii_lowercase();
-            v.split(',').any(|part| { let directive = part.trim().split('=').next().unwrap_or(""); matches!(directive, "private" | "no-store") || (!cab && directive == "no-cache") })
-        })
+        k.eq_ignore_ascii_case("set-cookie") || k.eq_ignore_ascii_case("www-authenticate") ||
+        // Identity normalization covers Accept-Encoding; exact UA is already
+        // part of the cache key. Other Vary fields may change the content.
+        (k.eq_ignore_ascii_case("vary") && v.split(',').any(|field| {
+            let field = field.trim();
+            !field.eq_ignore_ascii_case("accept-encoding") && !field.eq_ignore_ascii_case("user-agent")
+        })) ||
+        (k.eq_ignore_ascii_case("cache-control") &&
+            (has_cache_directive(v, "private") || has_cache_directive(v, "no-store")))
     })
 }
 
@@ -391,6 +472,7 @@ pub async fn fetch_from_real_protoweb(
     // its protocol too; don't replace those with unrelated Wayback/live pages.
     // Recognizable ProtoWeb "not restored" pages still fall through as before.
     let update_host = host.eq_ignore_ascii_case("windowsupdaterestored.com") || host.to_ascii_lowercase().ends_with(".windowsupdaterestored.com");
+    if method != "POST" && status == 407 { return Ok(ProtoWebResult::Unavailable); }
     let missing_status = if method == "POST" || update_host { 200 } else { status };
     // Only a clear "host not restored" page proves the entire host is
     // absent. A single 404, page-not-found, 503 or network error does not.

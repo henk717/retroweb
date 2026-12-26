@@ -67,6 +67,7 @@ mod protoweb_upstream;
 mod protoweb_sessions;
 mod proxy;
 mod raw_cache;
+mod cache_dedup;
 mod search_index;
 mod noproto_index;
 mod status_details;
@@ -187,6 +188,8 @@ enum Commands {
     },
     /// Display emulated startpages, pipeline order, mail accounts, Browservice runtime & cache stats
     Status,
+    /// Compact existing HTTP cache bodies (run with the server stopped).
+    DedupCache,
     /// Open the host audio output the modem speaker uses and play a test tone
     SpeakerTest,
 }
@@ -221,6 +224,13 @@ async fn server_main() -> Result<()> {
         modem: None,
         mode: None,
     }) {
+        Commands::DedupCache => {
+            let (cfg, _) = Config::load_or_create_default(&cfg_path, is_default_cfg_path)?;
+            let stats = crate::cache_dedup::compact(&cfg.data_path()).await?;
+            println!("Cache bodies: {} examined, {} linked, {} logical bytes shared, {} skipped",
+                stats.examined, stats.linked, stats.shared_bytes, stats.skipped);
+            Ok(())
+        }
         Commands::Init { force } => {
             if cfg_path.exists() && !force {
                 info!(

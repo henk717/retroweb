@@ -31,7 +31,7 @@ use crate::img_retro::{render_embedded_asset_gif, render_icon_16x16_gif};
 use crate::local_sites::{resolve_local_site_dir, serve_ftp_over_http, serve_local_site};
 use crate::mail_server::MailProvider;
 use crate::protoweb_upstream::{
-    fetch_from_real_protoweb, is_cab_url, load_protoweb_cache, load_stale_cab, request_cache_safe, store_protoweb_cache, ProtoWebResult,
+    fetch_from_real_protoweb, is_cab_url, load_protoweb_cache, load_stale_cab, request_cache_read_safe, request_cache_write_safe, store_protoweb_cache, ProtoWebResult,
 };
 use crate::startpages::{classify_host, google_path_not_emulated, live_search_path_not_emulated, resolve_active_startpage, serve_emulated_startpage, StartpageKind};
 use crate::throttle::ModemProfile;
@@ -1005,7 +1005,9 @@ pub(crate) async fn route_ftp_over_http(state:&AppState,raw:&str,req:&ParsedRequ
        !state.noproto_index.contains(&state.data_dir,host).await {
         let safe_url=redact_ftp_url(raw);
         // Never share authenticated or credential-bearing FTP requests.
-        let can_cache=url.username().is_empty() && url.password().is_none() && request_cache_safe(req,false);
+        let anonymous_url=url.username().is_empty() && url.password().is_none();
+        let can_read_cache=anonymous_url && request_cache_read_safe(req);
+        let can_write_cache=anonymous_url && request_cache_write_safe(req,mode);
         let user_agent=req.header("user-agent");
         let mut safe_req=req.clone();
         for k in ["authorization","proxy-authorization","cookie","referer"] {safe_req.headers.remove(k);}
@@ -1014,7 +1016,7 @@ pub(crate) async fn route_ftp_over_http(state:&AppState,raw:&str,req:&ParsedRequ
             // request needs login, attempt the original server instead.
             Ok(ProtoWebResult::Hit(hit)) if hit.status==401 => {},
             Ok(ProtoWebResult::Hit(hit))=>{
-                if can_cache {
+                if can_write_cache {
                     if let Err(error)=store_protoweb_cache(&state.data_dir,&safe_url,user_agent,&hit,false).await {
                         tracing::warn!("could not cache ProtoWeb FTP response: {error:#}");
                     }
@@ -1024,7 +1026,7 @@ pub(crate) async fn route_ftp_over_http(state:&AppState,raw:&str,req:&ParsedRequ
             },
             Ok(ProtoWebResult::HostMissing)=>{},
             Ok(ProtoWebResult::Unavailable)|Err(_)=>{
-                if can_cache {
+                if can_read_cache {
                     if let Some(hit)=load_protoweb_cache(&state.data_dir,&safe_url,user_agent).await {
                         return ftp_protoweb_response(hit,&safe_url,mode,"ftp-protoweb-cache");
                     }
@@ -1551,7 +1553,8 @@ pub async fn route_retro_http(
                 if req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD") || req.method.eq_ignore_ascii_case("POST") {
                     use crate::protoweb_sessions::Status;
                     let user_agent = req.header("user-agent");
-                    let can_cache = request_cache_safe(req, is_cab_url(&full_http_url));
+                    let can_read_cache = request_cache_read_safe(req);
+                    let can_write_cache = request_cache_write_safe(req, link_mode);
                     let safe_method = req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD");
                     let upstream = &settings.protoweb_proxy;
                     let mut skip = false;
@@ -1577,14 +1580,14 @@ pub async fn route_retro_http(
                             Ok(ProtoWebResult::Hit(pw)) => {
                                 if safe_method {state.protoweb_sessions.set(peer_addr,user_agent,upstream,&host_low,Status::Present).await;}
                                 drop(gate_guard);
-                                if can_cache && is_cab_url(&full_http_url) && matches!(pw.status, 404 | 410 | 500 | 502 | 503 | 504) {
+                                if can_read_cache && is_cab_url(&full_http_url) && matches!(pw.status, 404 | 410 | 500 | 502 | 503 | 504) {
                                     if let Some(cached) = load_stale_cab(&state.data_dir, &full_http_url, user_agent).await {
                                         tracing::info!("serving stale cached CAB for {full_http_url} after upstream status {}", pw.status);
                                         return build_protoweb_http_response(cached, link_mode, "protoweb-cache-stale-cab", &full_http_url);
                                     }
                                 }
                                 state.stats.protoweb_hits.fetch_add(1, Ordering::Relaxed);
-                                if can_cache {
+                                if can_write_cache {
                                     let search_public_request = req.method.eq_ignore_ascii_case("GET")
                                         && !req.headers.keys().any(|h| h.starts_with("x-") || h == "origin" || h == "proxy-authorization");
                                     if let Err(error) = store_protoweb_cache(&state.data_dir, &full_http_url, user_agent, &pw, search_public_request).await {
@@ -1616,7 +1619,7 @@ pub async fn route_retro_http(
                     }
                     // An explicit host-missing result goes straight to Wayback;
                     // connection failures may still use the existing safe cache.
-                    if can_cache && !host_missing {
+                    if can_read_cache && !host_missing {
                         if let Some(cached) = load_protoweb_cache(&state.data_dir, &full_http_url, user_agent).await {
                             tracing::info!("serving cached ProtoWeb response for {full_http_url}");
                             return build_protoweb_http_response(cached, link_mode, "protoweb-cache", &full_http_url);
@@ -3958,4 +3961,113 @@ async fn egress_application_isolation() {
     }
     assert!(tokio::time::timeout(std::time::Duration::from_millis(100),canary.accept()).await.is_err());
     let _=std::fs::remove_dir_all(dir);
+}
+
+#[cfg(test)]
+mod protoweb_offline_cache_tests {
+    use super::*;
+    use crate::{config::{Config, PipelineStage}, http_wire::TargetKind};
+    use std::io::Write;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn protoweb_offline_cache_serves_public_copies_and_prefers_live() {
+        let dir = std::env::temp_dir().join(format!("retroweb-offline-cache-{}-{}", std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut cfg = Config::default();
+        cfg.data_dir = dir.to_string_lossy().to_string();
+        cfg.pipeline_order = vec![PipelineStage::RealProtoweb];
+        cfg.protoweb_timeout_secs = 2;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        cfg.protoweb_proxy = listener.local_addr().unwrap().to_string();
+        let state = AppState::new(&cfg, reqwest::Client::new()).unwrap();
+        let host = "cache-diagnostic.example";
+        let peer = "127.0.0.1:1234";
+        let mkreq = |path: &str, headers: &[(&str,&str)]| {
+            let mut req = ParsedRequest {method:"GET".into(),raw_target:path.into(),version:"HTTP/1.0".into(),headers: [("user-agent".into(),"RetroWeb diagnostic 1".into())].into_iter().collect(),body:vec![],target:TargetKind::Origin{path_and_query:path.into()}};
+            for (k,v) in headers {req.headers.insert(k.to_string(),v.to_string());}
+            req
+        };
+        let scenarios: &[(&str,&str,bool)] = &[
+            ("/plain","",true), ("/vary","Vary: Accept-Encoding, User-Agent\r\n",true),
+            ("/nocache","Cache-Control: no-cache\r\n",true), ("/setcookie","Set-Cookie: test=1\r\n",false),
+            ("/private","Cache-Control: private\r\n",false), ("/nostore","Cache-Control: no-store\r\n",false),
+            ("/vary-cookie","Vary: Cookie\r\n",false),
+        ];
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"TEST").unwrap();
+        let compressed = encoder.finish().unwrap();
+        let wire_compressed = compressed.clone();
+        let worker=tokio::spawn(async move {
+            for (_, extra, _) in scenarios {
+                let (mut sock,_)=listener.accept().await.unwrap();
+                let mut buf=vec![0;16384]; let _ = sock.read(&mut buf).await.unwrap();
+                sock.write_all(format!("HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n{extra}\r\nTEST").as_bytes()).await.unwrap();
+            }
+            let (mut sock,_)=listener.accept().await.unwrap();
+            let mut buf=vec![0;16384]; let _=sock.read(&mut buf).await.unwrap();
+            sock.write_all(format!("HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nVary: Accept-Encoding\r\nETag: \"encoded\"\r\nContent-Length: {}\r\n\r\n",wire_compressed.len()).as_bytes()).await.unwrap();
+            sock.write_all(&wire_compressed).await.unwrap();
+            drop(sock);
+            let (mut sock,_)=listener.accept().await.unwrap();
+            let mut buf=vec![0;16384]; let _=sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\n\r\nSESSION").await.unwrap();
+        });
+        for (path, _, expected) in scenarios {
+            let req=mkreq(path,&[]);
+            let response=route_retro_http(&state,host,path,&req,peer,LinkMode::ForwardProxy,None,None,None).await;
+            assert_eq!(response.source_tag,"real-protoweb");
+            let cached=load_protoweb_cache(&state.data_dir,&format!("http://{host}{path}"),req.header("user-agent")).await.is_some();
+            assert_eq!(cached,*expected,"{path}");
+        }
+        let req=mkreq("/gzip",&[("accept-encoding","gzip")]);
+        let response=route_retro_http(&state,host,"/gzip",&req,peer,LinkMode::ForwardProxy,None,None,None).await;
+        assert_eq!(response.body,compressed,"live response must remain encoded");
+        assert!(response.extra_headers.iter().any(|(k,v)| k.eq_ignore_ascii_case("content-encoding") && v=="gzip"));
+        let req=mkreq("/plain",&[("cookie","test=1")]);
+        let response=route_retro_http(&state,host,"/plain",&req,peer,LinkMode::ForwardProxy,None,None,None).await;
+        assert_eq!(response.body,b"SESSION","live cookie request still goes upstream");
+        worker.await.unwrap();
+        // An invalid endpoint should not change the cache key or disable fallback.
+        for upstream in ["not-a-proxy-address", "", "127.0.0.1:1"] {
+            state.settings.write().await.protoweb_proxy=upstream.into();
+            for (path, _, expected) in scenarios {
+                let req=mkreq(path,&[]);
+                let response=route_retro_http(&state,host,path,&req,peer,LinkMode::ForwardProxy,None,None,None).await;
+                assert_eq!(response.source_tag=="protoweb-cache",*expected,"{upstream} {path}");
+                if *expected {assert_eq!(response.body,b"TEST");}
+            }
+        }
+        let req=mkreq("/gzip",&[]);
+        let response=route_retro_http(&state,host,"/gzip",&req,peer,LinkMode::ForwardProxy,None,None,None).await;
+        assert_eq!(response.body,b"TEST");
+        assert!(!response.extra_headers.iter().any(|(k,_)| k.eq_ignore_ascii_case("content-encoding")||k.eq_ignore_ascii_case("etag")));
+        for (k,v) in [("pragma","no-cache"),("cache-control","no-cache"),("cookie","test=1"),("if-modified-since","Mon, 01 Jan 2001 00:00:00 GMT"),("if-none-match","\"old\""),("accept-encoding","gzip")] {
+            let req=mkreq("/plain",&[(k,v)]);
+            let response=route_retro_http(&state,host,"/plain",&req,peer,LinkMode::ForwardProxy,None,None,None).await;
+            assert_eq!(response.source_tag,"protoweb-cache","{k}");
+            assert_eq!(response.body,b"TEST","must not replay the logged-in response");
+        }
+        for (k,v) in [("authorization","Basic test"),("range","bytes=0-1"),("if-match","\"different\""),("cache-control","no-store"),("accept-encoding","gzip, identity;q=0"),("user-agent","different browser")] {
+            let req=mkreq("/plain",&[(k,v)]);
+            let response=route_retro_http(&state,host,"/plain",&req,peer,LinkMode::ForwardProxy,None,None,None).await;
+            assert_ne!(response.source_tag,"protoweb-cache","{k}");
+        }
+        // A newly configured live endpoint must override and refresh a cached copy.
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        state.settings.write().await.protoweb_proxy=listener.local_addr().unwrap().to_string();
+        let worker=tokio::spawn(async move {
+            let (mut sock,_)=listener.accept().await.unwrap();
+            let mut buf=vec![0;16384]; let _=sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\nNEW").await.unwrap();
+        });
+        let req=mkreq("/plain",&[("pragma","no-cache")]);
+        let response=route_retro_http(&state,host,"/plain",&req,peer,LinkMode::ForwardProxy,None,None,None).await;
+        assert_eq!(response.source_tag,"real-protoweb");
+        assert_eq!(response.body,b"NEW");
+        worker.await.unwrap();
+        state.settings.write().await.protoweb_proxy="".into();
+        let response=route_retro_http(&state,host,"/plain",&req,peer,LinkMode::ForwardProxy,None,None,None).await;
+        assert_eq!(response.body,b"NEW","a live refresh must update disk");
+        let _=std::fs::remove_dir_all(dir);
+    }
 }

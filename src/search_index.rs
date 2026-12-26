@@ -100,6 +100,10 @@ fn fingerprint(root:&Path,p:&Path)->Option<String> {
  let mut out=stamp(p)?;
  let s=p.strip_prefix(root).ok()?.to_string_lossy().replace('\\',"/");
  if s.ends_with(".meta.json") {let b=PathBuf::from(p.to_string_lossy().trim_end_matches(".meta.json").to_string()+".body");out.push('|');out.push_str(&stamp(&b)?);}
+ if s.starts_with("cache/raw-live/") {
+  let mut f=fs::File::open(p).ok()?;let mut head=[0;4];f.read_exact(&mut head).ok()?;let n=u32::from_be_bytes(head) as usize;if n>MAX_META{return None}let mut m=vec![0;n];f.read_exact(&mut m).ok()?;let meta:serde_json::Value=serde_json::from_slice(&m).ok()?;
+  if meta["external_body"].as_bool()==Some(true){let body=crate::raw_cache::external_path(p,meta["body_sha256"].as_str()?)?;out.push('|');out.push_str(&stamp(&body)?);}
+ }
  Some(out)
 }
 fn unlink_content(db:&Connection,id:i64)->Result<()> {
@@ -170,6 +174,11 @@ fn read_page(root:&Path,p:&Path)->Result<Option<Page>> {
   let u=meta["final_url"].as_str().unwrap_or("");let ct=meta["content_type"].as_str().unwrap_or("");if !safe_url(u)||!is_html(ct)||!headers_safe(&meta["headers"]){return Ok(None)}
   // The raw cache carries a checksum. Validate the whole response with bounded
   // buffers while retaining only the prefix needed for indexing.
+  if meta["external_body"].as_bool()==Some(true) {
+   let Some(body)=meta["body_sha256"].as_str().and_then(|digest|crate::raw_cache::external_path(p,digest)) else{return Ok(None)};
+   if stamp(&body).is_none(){return Ok(None)}
+   f=fs::File::open(body)?;
+  }
   let mut b=Vec::new();let mut hash=Sha256::new();let mut count=0usize;let mut chunk=[0u8;16384];
   loop {let n=f.read(&mut chunk)?;if n==0{break}count+=n;if count>crate::raw_cache::MAX_BODY{return Ok(None)}hash.update(&chunk[..n]);let keep=(MAX_PAGE+1).saturating_sub(b.len()).min(n);b.extend_from_slice(&chunk[..keep]);}
   if meta["body_sha256"].as_str()!=Some(hex::encode(hash.finalize()).as_str()){return Ok(None)}
@@ -248,4 +257,29 @@ fn search_db(root:&Path,query:&str,mode:LinkMode,settings:&crate::config::Runtim
   hits.push(Hit{url,target_url,title,snippet,badge});if hits.len()>=MAX_RESULTS{break}
  }
  hits.sort_by_key(|h|(!h.title.to_lowercase().contains(&query.to_lowercase()),h.title.to_lowercase()));Ok(hits)
+}
+
+#[cfg(test)]
+mod deduplicated_cache_tests {
+    use super::*;
+    #[tokio::test]
+    async fn raw_external_body_is_searchable_and_integrity_checked() {
+        let root = std::env::temp_dir().join(format!("retroweb-search-dedup-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let key = "c".repeat(64);
+        let entry = crate::raw_cache::Entry {
+            content_type: "text/html".into(), headers: vec![], final_url: "http://example.com/".into(),
+            body: b"<html><head><title>Deduplicated Page</title></head><body>Offline cached words</body></html>".to_vec(),
+        };
+        crate::raw_cache::store(&root,&key,&entry).await.unwrap();
+        let meta=crate::raw_cache::path(&root,&key);
+        assert!(fingerprint(&root,&meta).is_some());
+        let page=read_page(&root,&meta).unwrap().unwrap();
+        assert_eq!(page.title,"Deduplicated Page");
+        assert!(page.text.contains("Offline cached words"));
+        let body=crate::raw_cache::external_path(&meta,&hex::encode(Sha256::digest(&entry.body))).unwrap();
+        std::fs::remove_file(body).unwrap();
+        assert!(fingerprint(&root,&meta).is_none());
+        assert!(read_page(&root,&meta).unwrap().is_none());
+        let _=std::fs::remove_dir_all(root);
+    }
 }

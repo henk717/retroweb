@@ -107,9 +107,10 @@ pub async fn fetch_wayback_or_cache(
     if matches!(payload.meta.status,200|301|302|303|307|308) {
         if let Some(parent)=body_path.parent(){let _=tokio::fs::create_dir_all(parent).await;}
         if let Ok(meta_json)=serde_json::to_string_pretty(&payload.meta){
-            let _=tokio::fs::write(&meta_path,meta_json).await;
-            let _=tokio::fs::write(&body_path,&payload.body).await;
-            state.search_index.notify(meta_path.clone());
+            if crate::cache_dedup::write_body(&state.data_dir, &body_path, payload.body.clone()).await.is_ok() &&
+                tokio::fs::write(&meta_path,meta_json).await.is_ok() {
+                state.search_index.notify(meta_path.clone());
+            }
         }
     }
     Ok(Some(payload))
@@ -455,6 +456,7 @@ pub async fn clear_wayback_cache(data_dir: &Path) -> Result<()> {
         tokio::fs::remove_dir_all(&wb_root).await?;
     }
     tokio::fs::create_dir_all(&wb_root).await?;
+    crate::cache_dedup::forget_wayback(data_dir).await;
     Ok(())
 }
 

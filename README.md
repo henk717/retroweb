@@ -12,7 +12,7 @@ Drop `bin/retroweb.com` onto **Linux, macOS, or Windows** (`x86_64` & `aarch64`)
 RetroWeb listens on **`0.0.0.0:8080`** by default (standard Windows/IE/Netscape LAN proxy port) and executes a hot-configurable resolution pipeline (`pipeline_order` in `config.toml` or Studio):
 1. **`local_cache`** — Locally curated/edited sites (`data/sites/<host>/`).
 2. **`real_protoweb`** — Queries real upstream ProtoWeb (`wayback.protoweb.org:7851`); automatically detects *"Protoweb - Host Not Found"* / *"Page Not Found"* responses and falls through cleanly.
-3. **`archive_org`** — Pulls raw `id_` historical snapshots from the Internet Archive Wayback Machine and caches them to disk. The default target year is selected per request from the browser's Windows User-Agent; unknown clients use `default_era` (1998 by default). Cacheable ProtoWeb responses are stored under `data/cache/protoweb/<domain>/`: eligible requests use the last cached copy if ProtoWeb cannot be reached. A confirmed host-not-restored response instead falls through to Wayback. Session, authenticated, conditional, compressed-variant and range requests are not served from the shared cache; private, no-store, cookie-setting and varying responses are not cached.
+3. **`archive_org`** — Pulls raw `id_` historical snapshots from the Internet Archive Wayback Machine and caches them to disk. The default target year is selected per request from the browser's Windows User-Agent; unknown clients use `default_era` (1998 by default). Cacheable ProtoWeb responses are stored under `data/cache/protoweb/<domain>/`: eligible requests use the last cached copy if ProtoWeb cannot be reached. A confirmed host-not-restored response instead falls through to Wayback. Live replies remain authoritative. If the upstream cannot be reached, an anonymous saved copy can satisfy refreshes, ordinary conditional GETs, and cookie-bearing browsers without replaying session state. Range requests, strong preconditions, authorization and request no-store bypass the cache. Private, no-store, cookie-setting and unsupported Vary responses are not cached; gzip/deflate copies are decoded for disk storage without altering the live response. Confirmed host-not-restored responses still fall through to Wayback.
 4. **`browservice`** — For modern unarchived sites when the guest browser is suitably capable (IE 4+, Netscape 4+, RetroZilla, Opera, etc.), redirects to virtual proxy port **`:88`** for live interactive Chromium / Edge WebView2 rendering while keeping real URLs in the guest browser's native address bar.
 5. **`raw_live`** — Serves the upstream response unchanged when Browservice is unavailable or the guest browser is not eligible. `live` domain rules such as `en.wikipedia.org` try Browservice first, then use this raw fallback; live-page HTML/CSS/image conversion is disabled.
 
@@ -36,7 +36,7 @@ Raw dial profiles **3 (shaped)** and **4 (unshaped)** do not use transparent int
 
 On routed PPP profiles **1 and 2**, direct FTP connections to port **21** are transparently handled by RetroWeb; a browser FTP proxy is not required. The PPP FTP facade uses the same authoritative local host folder → enabled ProtoWeb → live FTP priority and `noproto.txt` bypass. It supports anonymous and username/password access, directory navigation, binary downloads, passive PASV/EPSV and active PORT data connections, and restart offsets. FTP login is accepted by the facade; a live server's credentials are checked when an item is requested. Listings are reconstructed from directory links, so original FTP file sizes, dates and permissions are not retained. It is a **read-only** compatibility gateway: uploads and other modifying FTP commands are not supported. FTPS on port 990 and nonstandard FTP ports are not intercepted; an explicit TLS upgrade on intercepted port 21 is not supported. Raw PPP profiles **3 and 4** bypass FTP interception, as do LAN connections without an explicitly configured FTP proxy.
 
-Safe anonymous ProtoWeb FTP listings and files up to 16 MiB are cached and can be used when the upstream connection fails. HTTP and FTP requests that advertise gzip can use a cached uncompressed representation when identity encoding is acceptable. Compressed responses, authenticated or session-dependent requests, and other unsafe variants are not shared. The exact URL and browser user agent must already have been cached; this is not a complete offline copy of ProtoWeb.
+Safe anonymous ProtoWeb FTP listings and files up to 16 MiB are cached and can be used when the upstream connection fails. HTTP and FTP requests that advertise gzip can use a cached uncompressed representation when identity encoding is acceptable. Gzip/deflate bodies are normalized to identity for offline storage, while live responses retain their original encoding. Forward-proxy requests with cookies never populate shared cache entries; FTP credentials and authorization are never cached. The exact URL and browser user agent must already have been cached; this is not a complete offline copy of ProtoWeb.
 
 ### ProtoWeb domain bypass list
 
@@ -577,3 +577,28 @@ on both ends. The modem's actual negotiated line speed can be different.
 ### Searching cached pages
 
 RetroWeb builds a compact, disk-backed search index in the background for eligible cached HTML and local-site pages. Google, MSN and the other startpage search interfaces use it automatically. The Control Panel shows indexing progress and database size. See Cached-page search for coverage, privacy safeguards, storage behavior and limitations.
+
+### Shared cache body deduplication
+
+ProtoWeb, Wayback and raw-live automatically reuse byte-identical response
+bodies through filesystem hard links, while keeping their URL, era, browser and
+HTTP metadata separate. They share an advisory SQLite index in
+`data/cache/.body-dedup.sqlite3`; it stores paths and hashes, not response
+content, and can be rebuilt. Updating or evicting an entry does not change or
+remove another entry's body. If the filesystem does not support hard links,
+normal independent cache files are used instead.
+
+To compact older cache entries and populate the index, stop RetroWeb and run
+`retroweb dedup-cache` with the usual configuration (or
+`./retroweb.com dedup-cache` for the portable binary). Existing ProtoWeb and
+Wayback body files keep their locations. Legacy raw-live entries are migrated
+from inline bodies to separate hashed body files; both formats are readable.
+The cache remains private to this data directory; Browservice's profile,
+locally edited sites and application databases are not modified. Do not edit
+cache bodies in place because several entries may share the same file.
+
+A downgrade to a RetroWeb build predating deduplication requires an independent
+copy of the cache files (copy without preserving hard links), or a fresh cache
+directory: older builds can overwrite a linked Wayback body in place and cannot
+read the new split raw-live entries. The current build reads both legacy and
+new formats.
