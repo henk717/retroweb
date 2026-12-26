@@ -34,7 +34,7 @@ pub(crate) struct OnlinePort<'a> {
 }
 impl<'a> OnlinePort<'a> {
     pub(crate) fn new(port:&'a mut dyn ModemPort,engine:&'a mut HayesCommandEngine,baud:u32,monitor_dsr:bool)->Self {
-        let now=Instant::now();let high=monitor_dsr && matches!(port.client_dsr(),Some(true));
+        let now=Instant::now();let high=matches!(port.client_dsr(),Some(true));
         let client_baud=port.client_baud().filter(|n|*n>0);
         tracing::debug!(dsr=high,"online serial caller status at connect");
         Self{port,engine,client_baud,configured_baud:baud,line_rate:None,output:Arc::new(Mutex::new(OutputState::default())),ready:VecDeque::with_capacity(1024),last_input:now,plus_at:now,pluses:0,monitor_dsr,dsr_seen_high:high,low_since:None,manage_carrier:false}
@@ -137,6 +137,13 @@ impl Write for OnlinePort<'_> {
     fn flush(&mut self)->io::Result<()> {let st=self.output.lock().map_err(|_|io::Error::other("online output lock poisoned"))?;if st.command {Ok(())}else{self.port.flush()}}
 }
 impl ModemPort for OnlinePort<'_> {
+    fn set_terminal_mode(&mut self, enabled: bool) {
+        self.monitor_dsr = enabled;
+        self.low_since = None;
+        if enabled && matches!(self.port.client_dsr(), Some(true)) {
+            self.dsr_seen_high = true;
+        }
+    }
     fn set_line_rate(&mut self, rate: Option<u32>) {
         self.line_rate = Some(rate.filter(|n| *n > 0));
     }

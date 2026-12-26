@@ -25,6 +25,8 @@ pub(crate) trait ModemPort: Read + Write + Send {
     fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>>;
     /// True if this transport knows that the caller has disconnected.
     fn disconnected(&self) -> bool { false }
+    /// Hybrid calls enable terminal DTR/DSR handling only during BBS mode.
+    fn set_terminal_mode(&mut self, _enabled: bool) {}
     /// True if the remote side asserts DTR, as presented on our DSR line.
     /// None means this port/driver cannot report a reliable modem status.
     fn client_dsr(&mut self) -> Option<bool> { None }
@@ -542,6 +544,7 @@ fn handle_modem_byte(
                     browservice_port,
                     serial_nat::egress::EgressPolicy::load(bbs_data_dir, retro_services_only),
                     Some((bbs_data_dir, retro_services_only, None)),
+                    dial_plan.hybrid_raw_profile(&number),
                     stop,
                 ) {
                     tracing::warn!(dial = %number, %err, "PPP session ended with an error");
@@ -567,6 +570,7 @@ fn handle_modem_byte(
                 browservice_port,
                 serial_nat::egress::EgressPolicy::load(bbs_data_dir, retro_services_only),
                 Some((bbs_data_dir, retro_services_only, None)),
+                None,
                 stop,
             ) {
                 tracing::warn!(%err, "answer-mode PPP session ended with an error");
@@ -593,6 +597,87 @@ pub(crate) fn raw_dial_available(policy: &serial_nat::egress::EgressPolicy) -> b
     }
 }
 
+fn policy_unchanged(
+    source: Option<(&std::path::Path, bool, Option<&crate::config::AppState>)>,
+    initial: &serial_nat::egress::EgressPolicy,
+) -> bool {
+    source.is_none_or(|(dir, retro_only, state)| {
+        let current = state.map_or(Some(retro_only), |s| s.settings.try_read().ok().map(|settings| settings.retro_services_only));
+        current.is_some_and(|retro| serial_nat::egress::EgressPolicy::load(dir, retro) == *initial)
+    })
+}
+
+struct ConnectedPort<'a> {
+    inner: &'a mut dyn ModemPort,
+    ready: std::collections::VecDeque<u8>,
+}
+impl Read for ConnectedPort<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.ready.is_empty() { return self.inner.read(buf); }
+        let n = buf.len().min(self.ready.len());
+        for b in &mut buf[..n] {
+            let item = self.ready.front_mut().unwrap();
+            *b = *item;
+            crate::modem_secret::wipe(std::slice::from_mut(item));
+            self.ready.pop_front();
+        }
+        Ok(n)
+    }
+}
+impl Write for ConnectedPort<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.inner.write(buf) }
+    fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
+}
+impl ModemPort for ConnectedPort<'_> {
+    fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>> { self.inner.try_clone_modem_port() }
+    fn disconnected(&self) -> bool { self.inner.disconnected() }
+    fn set_terminal_mode(&mut self, enabled: bool) { self.inner.set_terminal_mode(enabled); }
+    fn client_dsr(&mut self) -> Option<bool> { self.inner.client_dsr() }
+    fn client_baud(&mut self) -> Option<u32> { self.inner.client_baud() }
+    fn enable_sip_ppp_pacing(&mut self) -> Option<u32> { self.inner.enable_sip_ppp_pacing() }
+    fn sip_ppp_bps(&self) -> Option<u32> { self.inner.sip_ppp_bps() }
+    fn set_carrier(&mut self, active: bool) { self.inner.set_carrier(active); }
+    fn send_result(&mut self, code: u8) -> io::Result<()> { self.inner.send_result(code) }
+    fn set_line_rate(&mut self, rate: Option<u32>) { self.inner.set_line_rate(rate); }
+    fn connect_reply(&mut self) -> String { String::new() }
+}
+impl Drop for ConnectedPort<'_> {
+    fn drop(&mut self) {
+        let (a, b) = self.ready.as_mut_slices();
+        crate::modem_secret::wipe(a);
+        crate::modem_secret::wipe(b);
+    }
+}
+
+/// Wait for a valid, FCS-checked LCP Configure-Request rather than treating
+/// arbitrary binary/text input as PPP. Replay every byte to the chosen service.
+fn detect_hybrid_ppp(port: &mut ConnectedPort<'_>, stop: &AtomicBool, wait: Duration) -> io::Result<bool> {
+    use serial_nat::ppp::{PppDecoder, PROTO_LCP};
+    let mut decoder = PppDecoder::new(2048).sensitive();
+    decoder.set_rx_accm(0);
+    let deadline = Instant::now() + wait;
+    let mut buf = [0; 1024];
+    while Instant::now() < deadline && !stop.load(Ordering::Acquire) && !port.disconnected() {
+        match port.inner.read(&mut buf) {
+            Ok(0) => modem_pause(Duration::from_millis(5)),
+            Ok(n) => {
+                port.ready.extend(&buf[..n]);
+                let mut frames = decoder.push_bytes(&buf[..n]);
+                crate::modem_secret::wipe(&mut buf[..n]);
+                let ppp = frames.iter().any(|f| f.protocol == PROTO_LCP
+                    && f.payload.len() >= 4 && f.payload[0] == 1
+                    && usize::from(u16::from_be_bytes([f.payload[2], f.payload[3]])) == f.payload.len());
+                for f in &mut frames { crate::modem_secret::wipe(&mut f.payload); }
+                if ppp { return Ok(true); }
+                if port.ready.len() >= 8192 { return Ok(false); }
+            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {},
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
 /// Run a PPP session with the profile the dialling table asks for.
 ///
 /// The table describes *what* the session does; the link profile says how
@@ -609,6 +694,7 @@ pub(crate) fn run_ppp_profile(
     browservice_port: Option<u16>,
     policy: serial_nat::egress::EgressPolicy,
     policy_source: Option<(&std::path::Path, bool, Option<&crate::config::AppState>)>,
+    hybrid_raw: Option<crate::dial_plan::PppProfile>,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
     // The shaping comes from the modem's link profile; the table only says
@@ -633,6 +719,33 @@ pub(crate) fn run_ppp_profile(
             }
         }
     }
+    // Send CONNECT only once; either replay the detected PPP negotiation or
+    // enter the BBS and hand off the same live carrier on its X command.
+    let mut connected;
+    let port: &mut dyn ModemPort = if hybrid_raw.is_some() {
+        let connect = port.connect_reply();
+        port.write_all(connect.as_bytes())?;
+        port.flush()?;
+        connected = ConnectedPort { inner: port, ready: Default::default() };
+        let ppp = detect_hybrid_ppp(&mut connected, stop, Duration::from_secs(3))?;
+        if stop.load(Ordering::Acquire) || connected.disconnected() { return Ok(()); }
+        if !ppp {
+            let (dir, _, _) = policy_source.ok_or_else(|| anyhow::anyhow!("hybrid call missing BBS data directory"))?;
+            connected.set_terminal_mode(true);
+            let Some(remainder) = crate::bbs::run_hybrid(&mut connected, baud_rate, dir, stop)? else {
+                return Ok(());
+            };
+            connected.set_terminal_mode(false);
+            for b in remainder.into_iter().rev() { connected.ready.push_front(b); }
+        }
+        // The BBS may have been open for hours. Don't start a PPP session
+        // using an egress policy snapshot that is no longer authorized.
+        if !policy_unchanged(policy_source, &policy) {
+            connected.send_result(3)?;
+            return Ok(());
+        }
+        &mut connected
+    } else { port };
     let restricted = policy.restricted();
     let intercepted = !profile.direct_network;
     run_ppp_service_with_policy(
@@ -654,6 +767,7 @@ pub(crate) fn run_ppp_profile(
         },
         policy,
         policy_source,
+        hybrid_raw.map(|raw| if raw.shaped { LinkProfile::for_modem(link_profile) } else { None }),
         stop,
     )
 }
@@ -674,13 +788,13 @@ pub(crate) fn run_ppp_service(
     browservice_port: Option<u16>,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
-    run_ppp_service_with_policy(port, baud_rate, profile, transparent_http_proxy, proxy_8080, transparent_mail_proxy, direct_network, browservice_port, serial_nat::egress::EgressPolicy::Direct, None, stop)
+    run_ppp_service_with_policy(port, baud_rate, profile, transparent_http_proxy, proxy_8080, transparent_mail_proxy, direct_network, browservice_port, serial_nat::egress::EgressPolicy::Direct, None, None, stop)
 }
 
 pub(crate) fn run_ppp_service_with_policy(
     port: &mut dyn ModemPort,
     baud_rate: u32,
-    profile: Option<LinkProfile>,
+    mut profile: Option<LinkProfile>,
     transparent_http_proxy: Option<SocketAddrV4>,
     proxy_8080: bool,
     transparent_mail_proxy: Option<MailProxyPorts>,
@@ -688,6 +802,7 @@ pub(crate) fn run_ppp_service_with_policy(
     browservice_port: Option<u16>,
     egress_policy: serial_nat::egress::EgressPolicy,
     policy_source: Option<(&std::path::Path, bool, Option<&crate::config::AppState>)>,
+    hybrid_raw: Option<Option<LinkProfile>>,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
     let mut config = BridgeConfig::default();
@@ -699,7 +814,7 @@ pub(crate) fn run_ppp_service_with_policy(
     config.transparent_http_proxy_8080 = proxy_8080;
     config.transparent_mail_proxy = transparent_mail_proxy;
     config.direct_network = direct_network;
-    let browservice_port = if egress_policy.restricted() { None } else { browservice_port };
+    let mut browservice_port = if egress_policy.restricted() { None } else { browservice_port };
     let initial_policy = egress_policy.clone();
     let mut policy_checked = Instant::now();
     config.egress_policy = egress_policy;
@@ -717,6 +832,7 @@ pub(crate) fn run_ppp_service_with_policy(
     }
     let mut bridge = Bridge::new(config)?;
     bridge.set_browservice_port(browservice_port);
+    if hybrid_raw.is_some() { bridge.enable_ppp_pap_routing(); }
     let session_started = Instant::now();
     if let Some(bps) = port.sip_ppp_bps() {
         bridge.set_sip_window_members(1, profile.map_or(bps, |p| p.down_bps.min(bps)), session_started);
@@ -727,9 +843,9 @@ pub(crate) fn run_ppp_service_with_policy(
     port.flush()?;
     tracing::info!(result = %connect.trim(), "modem entered PPP data mode");
 
-    let simulate = profile.is_some();
-    let up_profile = profile;
-    let down_profile = profile.map(|mut p| { p.up_bps = p.down_bps; p });
+    let mut simulate = profile.is_some();
+    let mut up_profile = profile;
+    let mut down_profile = profile.map(|mut p| { p.up_bps = p.down_bps; p });
     let mut rx_frames = PppFrameShaper::new();
     let mut tx_frames = PppFrameShaper::new();
     let mut serial_pacing = false;
@@ -759,9 +875,38 @@ pub(crate) fn run_ppp_service_with_policy(
                 if serial_nat::egress::EgressPolicy::load(dir, retro_only) != initial_policy { return Ok(()); }
             }
         }
-        let pending_from_client = rx_frames.take_ready(now);
+        let mut pending_from_client = rx_frames.take_ready(now);
         if !pending_from_client.is_empty() {
             bridge.feed_serial_bytes(&pending_from_client, now);
+            if hybrid_raw.is_some() { crate::modem_secret::wipe(&mut pending_from_client); }
+        }
+
+        if let Some(raw) = bridge.ppp().and_then(|p| p.pending_pap_route()) {
+            let mut accept = true;
+            if raw && !bridge.config().direct_network {
+                accept = raw_dial_available(&initial_policy) && policy_unchanged(policy_source, &initial_policy);
+                if accept {
+                    if let Err(err) = bridge.select_raw_ppp_route() {
+                        tracing::warn!(%err, "could not initialize hybrid raw PPP bridge");
+                        accept = false;
+                    }
+                }
+                if accept {
+                    profile = hybrid_raw.flatten();
+                    browservice_port = None;
+                    simulate = profile.is_some();
+                    up_profile = profile;
+                    down_profile = profile.map(|mut p| { p.up_bps = p.down_bps; p });
+                    tracing::info!("hybrid PPP selected raw networking");
+                }
+            }
+            bridge.complete_ppp_pap_route(accept, now);
+            if !accept {
+                port.write_all(&bridge.take_tx_bytes())?;
+                port.flush()?;
+                port.send_result(3)?;
+                return Ok(());
+            }
         }
 
         if let Some(bps) = port.sip_ppp_bps() {
@@ -858,9 +1003,21 @@ pub(crate) fn run_ppp_service_with_policy(
                         crate::modem_secret::wipe(&mut input[..n]);
                         // Only an explicit peer MRRU option switches to MLPPP.
                         // A bundle is scoped to the exact service/NAT policy.
-                        let scope = format!("{:?}|{:?}|{:?}|{:?}|{:?}",
-                            policy_source.map(|(dir, _, _)| dir), bridge.config(),
-                            profile, browservice_port, initial_policy);
+                        let choose = |username: &[u8], mut bridge: Bridge| -> anyhow::Result<_> {
+                            let mut selected_profile = profile;
+                            let mut viewport = browservice_port;
+                            if let Some(raw_profile) = hybrid_raw.filter(|_| username.eq_ignore_ascii_case(b"noproxy")) {
+                                anyhow::ensure!(raw_dial_available(&initial_policy) && policy_unchanged(policy_source, &initial_policy),
+                                    "raw multilink has no permitted egress path");
+                                bridge = bridge.raw_ppp_bridge()?;
+                                selected_profile = raw_profile;
+                                viewport = None;
+                            }
+                            let scope = format!("{:?}|{:?}|{:?}|{:?}|{:?}",
+                                policy_source.map(|(dir, _, _)| dir), bridge.config(),
+                                selected_profile, viewport, initial_policy);
+                            Ok((bridge, scope, selected_profile))
+                        };
                         let valid = || {
                             if let Some((dir, retro_only, state)) = policy_source {
                                 let retro_only = match state {
@@ -874,8 +1031,15 @@ pub(crate) fn run_ppp_service_with_policy(
                             } else { true }
                         };
                         return crate::modem_multilink::serve_inbound(
-                            port, bridge, scope, frames, profile, valid, stop);
+                            port, bridge, frames, profile, choose, valid, stop);
                     }
+                }
+                // PAP/LCP frames must not sit in the data shaping queue or
+                // retain credentials. Before IPCP, feed hybrid control directly.
+                if hybrid_raw.is_some() && !ip_was_up {
+                    bridge.feed_serial_bytes(&input[..n], Instant::now());
+                    crate::modem_secret::wipe(&mut input[..n]);
+                    continue;
                 }
                 rx_frames.push_bytes(
                     &input[..n],
@@ -884,6 +1048,7 @@ pub(crate) fn run_ppp_service_with_policy(
                     simulate,
                     browservice_port, true,
                 );
+                if hybrid_raw.is_some() { crate::modem_secret::wipe(&mut input[..n]); }
             }
             Err(err) if err.kind() == io::ErrorKind::TimedOut => {}
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -911,10 +1076,14 @@ impl PppFrameShaper {
                 let data=is_ipv4_ppp_frame(&frame);
                 let bypass = browservice_port.is_some_and(|port| is_viewport_ppp_frame(&frame, port, from_guest));
                 self.queue.push(frame,now,if shape {profile} else {None},data && !bypass);
-            } else if self.partial.len()<8192 {self.partial.push(byte);} else {self.partial.clear();}
+            } else if self.partial.len()<8192 {self.partial.push(byte);} else {crate::modem_secret::wipe(&mut self.partial);self.partial.clear();}
         }
     }
     fn take_ready(&mut self,now:Instant)->Vec<u8> {self.queue.take_ready(now)}
+}
+
+impl Drop for PppFrameShaper {
+    fn drop(&mut self) { crate::modem_secret::wipe(&mut self.partial); }
 }
 
 fn is_ipv4_ppp_frame(frame: &[u8]) -> bool {
@@ -1169,7 +1338,7 @@ mod tests {
             ] {
                 let mut port = RecordingPort::default();
                 run_ppp_profile(&mut port, 115200, profile, link, local, None, Some(88),
-                    policy, None, &stop).unwrap();
+                    policy, None, None, &stop).unwrap();
                 assert_eq!(port.0, expected);
             }
         }
@@ -1178,13 +1347,96 @@ mod tests {
         for profile in [PppProfile::full_shaped(), PppProfile::transparent_only()] {
             let mut port = RecordingPort::default();
             run_ppp_profile(&mut port, 115200, profile, link, local, None, Some(88),
-                EgressPolicy::RetroOnly, None, &stop).unwrap();
+                EgressPolicy::RetroOnly, None, None, &stop).unwrap();
             assert_eq!(port.0, b"\r\nCONNECT\r\n");
         }
     }
 
     #[test]
+    fn hybrid_detects_valid_lcp_and_replays_early_bytes() {
+        use super::*;
+        use serial_nat::ppp::{encode_frame, PROTO_LCP};
+        struct Port(std::io::Cursor<Vec<u8>>);
+        impl Read for Port { fn read(&mut self, b: &mut [u8]) -> io::Result<usize> { self.0.read(b) } }
+        impl Write for Port {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> { Ok(b.len()) }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        impl ModemPort for Port {
+            fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>> { Err(io::ErrorKind::Unsupported.into()) }
+        }
+        let mut data = b"\r".to_vec();
+        data.extend(encode_frame(PROTO_LCP, &[1, 1, 0, 4], Default::default()));
+        for (input, expected) in [(data, true), (b"Hello ~ world\r".to_vec(), false)] {
+            let mut p = Port(std::io::Cursor::new(input.clone()));
+            let mut connected = ConnectedPort { inner: &mut p, ready: Default::default() };
+            assert_eq!(detect_hybrid_ppp(&mut connected, &AtomicBool::new(false), Duration::from_millis(20)).unwrap(), expected);
+            let mut replay = vec![0; input.len()];
+            connected.read_exact(&mut replay).unwrap();
+            assert_eq!(input, replay);
+            assert!(connected.connect_reply().is_empty());
+        }
+    }
+
+    #[test]
+    fn hybrid_pap_selects_policy_before_ipcp() {
+        use super::*;
+        use serial_nat::ppp::{encode_frame, PppDecoder, PROTO_LCP, PROTO_IPCP, PROTO_PAP};
+        let now = Instant::now();
+        for (username, raw, allowed) in [
+            ("ordinary", false, true), ("noproxy", true, true), ("noproxy", true, false),
+        ] {
+            let mut cfg = BridgeConfig::default();
+            cfg.link_mode = LinkMode::Ppp;
+            cfg.transparent_http_proxy = Some("127.0.0.1:8080".parse().unwrap());
+            cfg.transparent_http_proxy_8080 = true;
+            cfg.egress_policy = if allowed { serial_nat::egress::EgressPolicy::Direct } else { serial_nat::egress::EgressPolicy::RetroOnly };
+            let mut b = Bridge::new(cfg).unwrap();
+            b.enable_ppp_pap_routing();
+            b.poll_network(now);
+            let mut decoder = PppDecoder::new(2048);
+            let request = decoder.push_bytes(&b.take_tx_bytes()).remove(0);
+            assert_eq!(request.protocol, PROTO_LCP);
+            assert!(request.payload.windows(4).any(|w| w == [3, 4, 0xc0, 0x23]));
+            let mut ack = request.payload; ack[0] = 2;
+            b.feed_serial_bytes(&encode_frame(PROTO_LCP, &[1, 42, 0, 4], Default::default()), now);
+            b.feed_serial_bytes(&encode_frame(PROTO_LCP, &ack, Default::default()), now);
+            let frames = decoder.push_bytes(&b.take_tx_bytes());
+            assert!(b.ppp().unwrap().is_lcp_up());
+            assert!(!frames.iter().any(|f| f.protocol == PROTO_IPCP));
+            b.feed_serial_bytes(&encode_frame(PROTO_IPCP, &[1, 3, 0, 4], Default::default()), now);
+            assert!(b.take_tx_bytes().is_empty());
+            let mut pap = vec![1, 7, 0, 0, username.len() as u8];
+            pap.extend_from_slice(username.as_bytes());
+            pap.extend_from_slice(&[3, b'a', b'b', b'c']);
+            pap[2..4].copy_from_slice(&((5 + username.len() + 4) as u16).to_be_bytes());
+            b.feed_serial_bytes(&encode_frame(PROTO_PAP, &pap, Default::default()), now);
+            assert_eq!(b.ppp().unwrap().pending_pap_route(), Some(raw));
+            assert!(b.take_tx_bytes().is_empty());
+            let accept = !raw || raw_dial_available(&b.config().egress_policy);
+            if raw && accept { b.select_raw_ppp_route().unwrap(); }
+            b.complete_ppp_pap_route(accept, now);
+            let frames = decoder.push_bytes(&b.take_tx_bytes());
+            assert!(frames.iter().any(|f| f.protocol == PROTO_PAP && f.payload[0] == if allowed { 2 } else { 3 }));
+            assert_eq!(frames.iter().any(|f| f.protocol == PROTO_IPCP), allowed);
+            assert_eq!(b.config().direct_network, raw && allowed);
+            assert_eq!(b.config().transparent_http_proxy.is_none(), raw && allowed);
+        }
+    }
+
+    #[test]
     fn ppp_service_emits_connect_and_finishes_lcp_ipcp_handshake() {
+        ppp_service_handshake(false);
+    }
+
+    #[test]
+    fn hybrid_ppp_retains_legacy_clients_that_decline_pap() {
+        ppp_service_handshake(true);
+    }
+
+    fn ppp_service_handshake(hybrid: bool) {
+        use super::{run_ppp_profile, ModemProfile};
+        use crate::dial_plan::PppProfile;
         use crate::modem_runtime::{run_ppp_service, ModemPort};
         use serial_nat::ppp::{PppConfig, PppSession};
         use std::collections::VecDeque;
@@ -1245,6 +1497,13 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let worker = std::thread::spawn(move || {
+            if hybrid {
+                return run_ppp_profile(&mut service_port, 115_200,
+                    PppProfile::full_shaped(), ModemProfile::Unlimited,
+                    SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080), None, None,
+                    serial_nat::egress::EgressPolicy::Direct, None,
+                    Some(PppProfile::raw_shaped()), &worker_stop);
+            }
             run_ppp_service(
                 &mut service_port,
                 115_200,
@@ -1291,6 +1550,7 @@ mod tests {
             "missing CONNECT speed result in {output:?}"
         );
         assert!(client.is_ip_up(), "client did not finish PPP negotiation");
+        assert_eq!(output.windows(b"CONNECT\r\n".len()).filter(|w| *w == b"CONNECT\r\n").count(), 1);
         stop.store(true, Ordering::Release);
         worker
             .join()

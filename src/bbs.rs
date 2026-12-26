@@ -648,6 +648,17 @@ fn play_welcome_music(s: &mut Session<'_>, display: Display) -> io::Result<()> {
 /// Serial ownership remains with the modem worker. Only one session runs per port.
 pub(crate) fn run(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
                   data_dir: &Path, stop: &AtomicBool) -> anyhow::Result<()> {
+    run_inner(port, baud, data_dir, stop, false).map(|_| ())
+}
+
+/// A hybrid call may leave the BBS for PPP on the existing carrier.
+pub(crate) fn run_hybrid(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
+                  data_dir: &Path, stop: &AtomicBool) -> anyhow::Result<Option<Vec<u8>>> {
+    run_inner(port, baud, data_dir, stop, true)
+}
+
+fn run_inner(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
+                  data_dir: &Path, stop: &AtomicBool, allow_ppp: bool) -> anyhow::Result<Option<Vec<u8>>> {
     // `baud` is consumed by the DOS door menu, which only exists in door builds.
     #[cfg(not(any(feature = "dosemu-doors",
                   feature = "experimental-doors")))]
@@ -672,14 +683,14 @@ pub(crate) fn run(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
     let delay = Duration::from_millis(config.banner_delay_ms.min(30_000));
     let until = Instant::now() + delay;
     while Instant::now() < until {
-        if stop.load(Ordering::Acquire) || s.port.disconnected() { return Ok(()); }
+        if stop.load(Ordering::Acquire) || s.port.disconnected() { return Ok(None); }
         std::thread::park_timeout(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(40)));
     }
     s.last_input = Instant::now(); // idle policy starts with the visible prompt
     let board = data_dir.join("bbs");
     let mut display = display_from_settings(&config);
     if s.detect_rip()? { display = Display::Rip; }
-    if s.stop.load(Ordering::Acquire) { return Ok(()); }
+    if s.stop.load(Ordering::Acquire) { return Ok(None); }
     if display == Display::Rip { s.output("\x1b[2!")?; }
     let mut music = config.ansi_music;
     if display == Display::Ansi { show_art(&mut s, &board, "welcome.ans")?; }
@@ -707,6 +718,9 @@ pub(crate) fn run(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
             Display::Text => s.output("\r\n=== R E T R O W E B   E X C H A N G E ===\r\n")?,
         }
         s.output(&format!("\r\nCaller: {handle}   |   Node {}   |   Public board\r\n", s.node))?;
+        if allow_ppp {
+            s.output("\r\n[X] Start PPP Internet session\r\n")?;
+        }
         if display == Display::Rip {
             s.output("Click a panel or type its letter.\r\nCommand: ")?;
         } else {
@@ -845,6 +859,11 @@ pub(crate) fn run(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
                     if !pause_screen(&mut s)? { break; }
                 }
             },
+            Some('X') if allow_ppp => {
+                if display == Display::Rip { s.output("\x1b[1!")?; }
+                s.output("\r\nStarting PPP. Switch your client to PPP mode now.\r\n")?;
+                return Ok(Some(s.ready.drain(..).collect()));
+            }
             Some('G') | Some('Q') => { s.output("\r\nThanks for calling. Goodbye!\r\n")?; break; }
             _ => s.output("\r\nPlease choose a menu command.\r\n")?,
         }
@@ -852,14 +871,36 @@ pub(crate) fn run(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
     finish(&mut s)
 }
 
-fn finish(s: &mut Session<'_>) -> anyhow::Result<()> {
+fn finish(s: &mut Session<'_>) -> anyhow::Result<Option<Vec<u8>>> {
     if !s.stop.load(Ordering::Acquire) && !s.port.disconnected() { s.port.send_result(3)?; }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hybrid_bbs_promotes_to_ppp_without_hanging_up() {
+        struct TestPort { input: std::io::Cursor<Vec<u8>>, output: Vec<u8> }
+        impl Read for TestPort { fn read(&mut self, b: &mut [u8]) -> io::Result<usize> { self.input.read(b) } }
+        impl Write for TestPort {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> { self.output.extend_from_slice(b); Ok(b.len()) }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        impl crate::modem_runtime::ModemPort for TestPort {
+            fn try_clone_modem_port(&self) -> io::Result<Box<dyn crate::modem_runtime::ModemPort>> { Err(io::ErrorKind::Unsupported.into()) }
+        }
+        let dir = std::env::temp_dir().join(format!("retroweb-hybrid-bbs-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        seed_bbs_files(&dir).unwrap();
+        fs::write(dir.join("bbs/settings.toml"), "default_display = \"text\"\nbanner_delay_ms = 0\n").unwrap();
+        let mut p = TestPort { input: std::io::Cursor::new(b"N\rHybridTest\rUniquePW\rUniquePW\rX\r".to_vec()), output: Vec::new() };
+        let result = run_hybrid(&mut p, 115200, &dir, &AtomicBool::new(false)).unwrap();
+        let out = String::from_utf8_lossy(&p.output);
+        assert!(result.is_some(), "PPP handoff was not selected: {out}");
+        assert!(out.contains("[X] Start PPP Internet session"));
+        assert!(!out.contains("NO CARRIER"));
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn concurrent_messages_are_not_lost() {
         let path = std::env::temp_dir().join(format!("retroweb-message-race-{}-{}.json", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));

@@ -469,6 +469,35 @@ temporary application-owned credential buffers are erased on disconnect;
 no PPP credentials are written to settings or logs. Bundles are limited
 to eight active links, and follow the existing proxy/DoH policy.
 
+### Hybrid PPP and BBS extensions (1 and 2)
+
+The two built-in main extensions accept normal PPP or a terminal call by
+default, through both the serial modem and the SIP modem. PPP clients
+initiate LCP after CONNECT as usual; if no valid LCP request arrives within
+three seconds, the terminal is offered the BBS. Log in and choose **X —
+Start PPP Internet session** to switch the same carrier to PPP. Extension 5
+remains BBS-only.
+
+PPP clients can use PAP username `noproxy` (case-insensitive) to request
+the same policy as extension 3 when dialling 1, or extension 4 when dialling
+2. This removes proxy and mail interception, keeps the corresponding
+shaped/unshaped profile, and still obeys the configured egress/SOCKS
+policy. If raw networking is unavailable, the login is refused rather
+than silently using proxy access. Other usernames, or clients that decline
+PAP, keep the normal profile. Single-link PPP does not require an account;
+multilink continues to require matching nonempty credentials, and
+different passwords on the shared `noproxy` login create separate bundles.
+
+To revert to PPP-only behavior, set the following in `config.toml`:
+
+```toml
+modem_hybrid_main_numbers = false
+```
+
+If the override is absent, the saved `dial_plan.hybrid_main_numbers` in
+`data/runtime_state.json` controls the feature (default: true). Explicit
+dial-plan routes still override the built-in numbers.
+
 ### Pass a SIP call through to a VoIP number
 
 A number in the phone book with destination type **SIP call (VoIP)** is

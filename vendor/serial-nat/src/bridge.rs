@@ -271,6 +271,41 @@ impl Bridge {
         }
     }
 
+    pub fn enable_ppp_pap_routing(&mut self) {
+        if let LinkLayer::Ppp(ppp) = &mut self.link { ppp.enable_pap_routing(); }
+    }
+
+    /// Build the same unintercepted bridge as a dedicated raw dial.
+    pub fn raw_ppp_bridge(&self) -> io::Result<Self> {
+        let mut config = self.config.clone();
+        config.transparent_http_proxy = None;
+        config.transparent_http_proxy_8080 = false;
+        config.transparent_mail_proxy = None;
+        config.direct_network = true;
+        // Match a dedicated raw dial's bridge initialization (including
+        // selecting the current secure DNS target for its egress policy).
+        config.dns_target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        Self::new(config)
+    }
+
+    pub fn select_raw_ppp_route(&mut self) -> io::Result<()> {
+        if self.config.direct_network { return Ok(()); }
+        if !self.ppp().is_some_and(|p| p.pending_pap_route() == Some(true) && !p.is_ip_up()) {
+            return Err(io::Error::other("raw selection requires pending PAP and no IP session"));
+        }
+        let mut raw = self.raw_ppp_bridge()?;
+        std::mem::swap(&mut raw.link, &mut self.link);
+        std::mem::swap(&mut raw.tx_out, &mut self.tx_out);
+        *self = raw;
+        Ok(())
+    }
+
+    pub fn complete_ppp_pap_route(&mut self, accept: bool, now: Instant) {
+        if let LinkLayer::Ppp(ppp) = &mut self.link {
+            ppp.complete_pap_route(accept, now, &mut self.tx_out);
+        }
+    }
+
     /// Replace the pre-IP PPP link state with the network-level PPP
     /// state for an externally negotiated/authenticated multilink bundle.
     pub fn start_ppp_bundle(&mut self, now: Instant) -> io::Result<()> {

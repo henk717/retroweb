@@ -85,6 +85,9 @@ default_era = "1998"
 # Play the serial modem dialing recording on the server host before CONNECT.
 # Turn off for faster testing; WebUI changes are persisted and apply live.
 modem_dial_sound_enabled = true
+# Built-in extensions 1/2 auto-detect PPP or terminal/BBS; PAP username
+# noproxy selects the corresponding raw profile. Unset uses runtime_state.json.
+# modem_hybrid_main_numbers = false
 #   "unlimited", "isdn_128k", "v90_56k", "v34_33k", "v34_28k", "v32_14k", "bell_9600"
 modem_profile = "unlimited"
 

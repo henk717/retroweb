@@ -2202,6 +2202,7 @@ fn serve_caller(
         settings.browservice_enabled.then_some(settings.browservice_port),
         policy,
         Some((&state.data_dir, settings.retro_services_only, Some(state.as_ref()))),
+        dial_plan.hybrid_raw_profile(number),
         stop,
     );
     if let Err(err) = result {
@@ -2693,14 +2694,20 @@ mod tests {
         let handler = SipModemHandler::new(state, ModemDspSettings::default(), dir.clone(),
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080), None);
         let mut workers = Vec::new();
-        for number in ["1", "987654", "5"] {
+        for number in ["1", "2", "987654", "5"] {
             let pipe = Arc::new(BytePipe::default());
+            if number == "1" {
+                // A hybrid PPP caller initiates LCP; a silent caller on 2
+                // stays in protocol detection until the simulated disconnect.
+                pipe.push_from_modem(&serial_nat::ppp::encode_frame(
+                    serial_nat::ppp::PROTO_LCP, &[1, 1, 0, 4], Default::default()));
+            }
             let finished = Arc::new(AtomicBool::new(false));
             let worker = handler.spawn_data_service(number, pipe.clone(),
                 Arc::new(AtomicBool::new(true)), finished.clone());
             let deadline = Instant::now() + Duration::from_secs(3);
-            while pipe.to_modem.lock().unwrap().is_empty() {
-                assert!(Instant::now() < deadline, "no CONNECT for {number}");
+            while number != "2" && pipe.to_modem.lock().unwrap().is_empty() {
+                assert!(Instant::now() < deadline, "no data for {number}");
                 std::thread::sleep(Duration::from_millis(5));
             }
             workers.push((number, pipe, finished, worker));

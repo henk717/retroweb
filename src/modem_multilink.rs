@@ -1112,10 +1112,15 @@ fn join_bundle(
         paced_bps: None,
         scheduled_until: now,
     };
+    // Hybrid raw callers share the literal username "noproxy". Distinct
+    // passwords are distinct bundles, even without endpoint discriminators.
+    // A wrong password never joins an existing bundle.
+    let shared_username = key.user.eq_ignore_ascii_case(b"noproxy") && bridge.config().direct_network;
     if let Some(shared) = registry
         .iter()
-        .find(|(k, _)| *k == key)
-        .and_then(|(_, b)| b.upgrade())
+        .filter(|(k, _)| *k == key)
+        .filter_map(|(_, b)| b.upgrade())
+        .find(|b| !shared_username || b.lock().ok().is_some_and(|b| credentials_match(&b, creds)))
     {
         {
             let mut b = shared
@@ -1389,9 +1394,9 @@ impl Bundle {
 pub(crate) fn serve_inbound(
     port: &mut dyn ModemPort,
     bridge: Bridge,
-    scope: String,
     initial: Vec<PppFrame>,
-    profile: Option<LinkProfile>,
+    mut profile: Option<LinkProfile>,
+    choose: impl FnOnce(&[u8], Bridge) -> anyhow::Result<(Bridge, String, Option<LinkProfile>)>,
     policy_valid: impl Fn() -> bool,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
@@ -1414,6 +1419,7 @@ pub(crate) fn serve_inbound(
     let mut serial_pacing = false;
     let mut membership: Option<Membership> = None;
     let mut bridge = Some(bridge);
+    let mut choose = Some(choose);
     let mut input = [0u8; 4096];
     let mut up_queue = LinkQueue::new(NEXT_MEMBER.load(Ordering::Relaxed));
     let mut up_decoder = PppDecoder::new(2048).sensitive();
@@ -1461,15 +1467,14 @@ pub(crate) fn serve_inbound(
                         link.accept_local(id, true);
                     }
                 } else {
-                    let key = BundleKey {
-                        scope: scope.clone(),
-                        user: c.user.clone(),
-                        endpoint: link.peer.endpoint.clone(),
-                    };
-                    if !policy_valid() {
-                        return Ok(());
-                    }
-                    match join_bundle(key, &c, &link.peer, bridge.take().unwrap(), profile, now) {
+                    if !policy_valid() { return Ok(()); }
+                    let selected = choose.take().unwrap()(&c.user, bridge.take().unwrap());
+                    let joined = selected.and_then(|(bridge, scope, selected_profile)| {
+                        profile = selected_profile;
+                        let key = BundleKey { scope, user: c.user.clone(), endpoint: link.peer.endpoint.clone() };
+                        join_bundle(key, &c, &link.peer, bridge, profile, now)
+                    });
+                    match joined {
                         Ok((bundle, id_member)) => {
                             membership = Some(Membership {
                                 bundle,
@@ -1664,6 +1669,22 @@ mod integration_tests {
         assert_eq!(n, 296);
         let (_, n) = b.choose_fragment(&active, &packet, 296, now);
         assert_eq!(n, 258);
+    }
+
+    #[test]
+    fn hybrid_noproxy_passwords_create_separate_bundles() {
+        let now = Instant::now();
+        let key = BundleKey { scope: "hybrid-raw-test".into(), user: b"noproxy".to_vec(), endpoint: None };
+        let peer = Peer { mrru: Some(1500), ..Default::default() };
+        let first = Credentials { user: key.user.clone(), password: b"unique-one".to_vec() };
+        let second = Credentials { user: key.user.clone(), password: b"unique-two".to_vec() };
+        let (a, _) = join_bundle(key.clone(), &first, &peer, test_bridge().raw_ppp_bridge().unwrap(), None, now).unwrap();
+        let (b, _) = join_bundle(key.clone(), &second, &peer, test_bridge().raw_ppp_bridge().unwrap(), None, now).unwrap();
+        let (again, _) = join_bundle(key, &first, &peer, test_bridge().raw_ppp_bridge().unwrap(), None, now).unwrap();
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &again));
+        assert_eq!(a.lock().unwrap().members.len(), 2);
+        assert_eq!(b.lock().unwrap().members.len(), 1);
     }
 
     #[test]

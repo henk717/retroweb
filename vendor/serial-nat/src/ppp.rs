@@ -55,6 +55,7 @@ pub const PROTO_IPV6CP: u16 = 0x8057;
 pub const PROTO_CCP: u16 = 0x80FD;
 /// Link Control Protocol (`0xC021`).
 pub const PROTO_LCP: u16 = 0xC021;
+pub const PROTO_PAP: u16 = 0xC023;
 
 // --- RFC 1661 Control Protocol Packet Codes ---
 
@@ -601,6 +602,7 @@ pub struct PppSession {
     bundle_mode: bool,
     lcp_next_id: u8,
     lcp_conf_req_id: u8,
+    lcp_last_options: Vec<u8>,
     lcp_last_tx: Option<Instant>,
     lcp_echo_next_at: Option<Instant>,
     lcp_echo_outstanding: Option<(u8, Instant)>,
@@ -608,6 +610,12 @@ pub struct PppSession {
     lcp_echo_timed_out: bool,
     lcp_offer_mru: bool,
     lcp_offer_accm: bool,
+    // Optional PAP routing for callers who want the raw-network profile.
+    pap_routing: bool,
+    pap_offer: bool,
+    pap_pending: Option<(u8, bool)>,
+    pap_selected: Option<bool>,
+    pap_open: bool,
     local_mru: u16,
     local_rx_accm: u32,
     local_magic: u32,
@@ -635,6 +643,7 @@ impl PppSession {
             bundle_mode: false,
             lcp_next_id: 1,
             lcp_conf_req_id: 0,
+            lcp_last_options: Vec::new(),
             lcp_last_tx: None,
             lcp_echo_next_at: None,
             lcp_echo_outstanding: None,
@@ -642,6 +651,11 @@ impl PppSession {
             lcp_echo_timed_out: false,
             lcp_offer_mru: true,
             lcp_offer_accm: true,
+            pap_routing: false,
+            pap_offer: false,
+            pap_pending: None,
+            pap_selected: None,
+            pap_open: false,
             local_mru,
             local_rx_accm: 0,
             local_magic: 0,
@@ -654,6 +668,66 @@ impl PppSession {
             ipcp_offer_ip: true,
             assigned_guest_ip: None,
             stats: PppStats::default(),
+        }
+    }
+
+    /// Ask for PAP, but permit clients which reject authentication to keep
+    /// the normal proxy profile. No passwords are retained on single links.
+    pub fn enable_pap_routing(&mut self) {
+        self.pap_routing = true;
+        self.pap_offer = true;
+        self.decoder = PppDecoder::new(usize::from(self.local_mru).max(1500) + 64).sensitive();
+    }
+
+    /// The caller asked for raw (true) or proxied (false) service. IPCP is
+    /// held closed until the bridge has made the policy decision.
+    pub fn pending_pap_route(&self) -> Option<bool> {
+        self.pap_pending.map(|(_, raw)| raw)
+    }
+
+    pub fn complete_pap_route(&mut self, accept: bool, now: Instant, tx_out: &mut Vec<u8>) {
+        let Some((id, raw)) = self.pap_pending.take() else { return; };
+        self.send_pap_reply(id, accept, tx_out);
+        if accept {
+            self.pap_selected = Some(raw);
+            self.pap_open = true;
+            self.start_ipcp(now, tx_out);
+        } else {
+            self.on_lcp_down();
+            self.set_lcp_state(CpState::Closed);
+        }
+    }
+
+    fn send_pap_reply(&mut self, id: u8, accept: bool, tx_out: &mut Vec<u8>) {
+        let packet = build_cp_packet(if accept { 2 } else { 3 }, id, &[0]);
+        encode_frame_into(PROTO_PAP, &packet, self.tx_encode_options(), tx_out);
+        self.stats.frames_tx += 1;
+    }
+
+    fn handle_pap(&mut self, payload: &[u8], tx_out: &mut Vec<u8>) {
+        if self.lcp_state != CpState::Opened || !self.pap_offer { return; }
+        let Some(pkt) = parse_cp_packet(payload) else { return; };
+        if pkt.code != 1 { return; }
+        let Some(&user_len) = pkt.data.first() else { return; };
+        let user_len = usize::from(user_len);
+        let Some(&pass_len) = pkt.data.get(1 + user_len) else { return; };
+        if pkt.data.len() != 2 + user_len + usize::from(pass_len) { return; }
+        let raw = pkt.data[1..1 + user_len].eq_ignore_ascii_case(b"noproxy");
+        if let Some(selected) = self.pap_selected {
+            // PAP retransmissions are fine, but a live connection must not
+            // renegotiate into a different network policy.
+            if selected != raw {
+                self.send_pap_reply(pkt.id, false, tx_out);
+                self.on_lcp_down();
+                self.set_lcp_state(CpState::Closed);
+            } else if !self.pap_open {
+                // LCP was renegotiated; the application must re-open IPCP.
+                self.pap_pending = Some((pkt.id, raw));
+            } else {
+                self.send_pap_reply(pkt.id, true, tx_out);
+            }
+        } else {
+            self.pap_pending = Some((pkt.id, raw));
         }
     }
 
@@ -931,6 +1005,8 @@ impl PppSession {
                     .then(|| format!("0x{:08x}", self.local_rx_accm))
             );
         }
+        if self.pap_offer { opts.extend_from_slice(&[LCP_OPT_AUTH_PROTO, 4, 0xc0, 0x23]); }
+        if self.pap_routing { self.lcp_last_options = opts.clone(); }
         self.lcp_last_tx = Some(now);
         self.send_lcp(CODE_CONF_REQ, self.lcp_conf_req_id, &opts, tx_out);
     }
@@ -973,7 +1049,24 @@ impl PppSession {
                 self.active_peer_lcp.acfc
             );
         }
-        // Start IPCP immediately upon LCP reaching Opened.
+        // A hybrid call must choose its network policy before IPCP.
+        if self.pap_offer {
+            self.pap_open = false;
+            return;
+        }
+        if self.pap_routing {
+            if self.pap_selected == Some(true) {
+                self.on_lcp_down();
+                self.set_lcp_state(CpState::Closed);
+                return;
+            }
+            self.pap_selected = Some(false);
+            self.pap_open = true;
+        }
+        self.start_ipcp(now, tx_out);
+    }
+
+    fn start_ipcp(&mut self, now: Instant, tx_out: &mut Vec<u8>) {
         self.ipcp_offer_ip = true;
         self.assigned_guest_ip = None;
         self.send_ipcp_conf_req(now, tx_out, true);
@@ -981,6 +1074,8 @@ impl PppSession {
     }
 
     fn on_lcp_down(&mut self) {
+        self.pap_pending = None;
+        self.pap_open = false;
         self.lcp_echo_next_at = None;
         self.lcp_echo_outstanding = None;
         self.lcp_echo_missed = 0;
@@ -996,13 +1091,14 @@ impl PppSession {
     fn reset_local_lcp_offers(&mut self) {
         self.lcp_offer_mru = true;
         self.lcp_offer_accm = true;
+        self.pap_offer = self.pap_routing;
         self.local_mru = self.config.mru.clamp(MIN_PPP_MRU, MAX_PPP_MRU);
         self.local_rx_accm = 0;
     }
 
     fn handle_frame(
         &mut self,
-        frame: PppFrame,
+        mut frame: PppFrame,
         now: Instant,
         tx_out: &mut Vec<u8>,
         ipv4_out: &mut Vec<Vec<u8>>,
@@ -1012,8 +1108,13 @@ impl PppSession {
                 self.stats.lcp_rx += 1;
                 self.handle_lcp(&frame.payload, now, tx_out);
             }
+            PROTO_PAP if self.pap_routing => {
+                self.handle_pap(&frame.payload, tx_out);
+                for byte in &mut frame.payload { unsafe { std::ptr::write_volatile(byte, 0) }; }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            }
             PROTO_IPCP => {
-                if self.lcp_state != CpState::Opened {
+                if self.lcp_state != CpState::Opened || (self.pap_routing && !self.pap_open) {
                     // RFC 1661 §3.6: discard non-LCP frames before LCP is Opened.
                     return;
                 }
@@ -1255,7 +1356,7 @@ impl PppSession {
     }
 
     fn handle_lcp_conf_ack(&mut self, pkt: CpPacket<'_>, now: Instant, tx_out: &mut Vec<u8>) {
-        if pkt.id != self.lcp_conf_req_id {
+        if pkt.id != self.lcp_conf_req_id || (self.pap_routing && pkt.data != self.lcp_last_options) {
             return;
         }
         if self.config.verbose {
@@ -1295,6 +1396,7 @@ impl PppSession {
                     self.local_mru = suggested.clamp(MIN_PPP_MRU, MAX_PPP_MRU);
                     self.lcp_offer_mru = true;
                 }
+                LCP_OPT_AUTH_PROTO if self.pap_offer => self.pap_offer = false,
                 LCP_OPT_ACCM if opt.data.len() == 4 => {
                     let suggested =
                         u32::from_be_bytes([opt.data[0], opt.data[1], opt.data[2], opt.data[3]]);
@@ -1333,6 +1435,7 @@ impl PppSession {
         }
         for opt in options {
             match opt.opt_type {
+                LCP_OPT_AUTH_PROTO if self.pap_offer => self.pap_offer = false,
                 LCP_OPT_MRU => self.lcp_offer_mru = false,
                 LCP_OPT_ACCM => {
                     self.lcp_offer_accm = false;

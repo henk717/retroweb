@@ -326,6 +326,9 @@ pub struct Config {
     /// Play the dial recording on the server before entering data mode.
     #[serde(default = "default_true")]
     pub modem_dial_sound_enabled: bool,
+    /// Optional config.toml override for the persisted dial-plan setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modem_hybrid_main_numbers: Option<bool>,
     #[serde(default)]
     pub retro_services_only: bool,
     #[serde(default = "default_true")]
@@ -397,6 +400,7 @@ impl Default for Config {
             auto_era: true,
             modem_profile: ModemProfile::Unlimited,
             modem_dial_sound_enabled: true,
+            modem_hybrid_main_numbers: None,
             retro_services_only: false,
             https_interception_enabled: true,
             https_sslv3_enabled: true,
@@ -677,7 +681,10 @@ impl RuntimeSettings {
             sip_server: SipServerSettings::default(),
             sip_lines: Vec::new(),
             modem_dsp: ModemDspSettings::default(),
-            dial_plan: crate::dial_plan::DialPlan::default(),
+            dial_plan: crate::dial_plan::DialPlan {
+                hybrid_main_numbers: cfg.modem_hybrid_main_numbers.unwrap_or(true),
+                ..Default::default()
+            },
         }
     }
 
@@ -819,6 +826,9 @@ impl AppState {
         } else {
             RuntimeSettings::from_config(cfg)
         };
+        if let Some(enabled) = cfg.modem_hybrid_main_numbers {
+            settings.dial_plan.hybrid_main_numbers = enabled;
+        }
         migrate_startpage_slugs(&mut settings.emulated_startpages);
         if settings.pipeline_order.is_empty() {
             settings.pipeline_order = default_pipeline_order();

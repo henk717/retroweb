@@ -53,10 +53,13 @@ impl LinkQueue {
  pub fn take_ready(&mut self,now:Instant)->Vec<u8> {
   let mut out=Vec::new();
   while self.queued.front().is_some_and(|(due,_,_)|*due<=now) {
-   let (_,frame,data)=self.queued.pop_front().unwrap();if data {self.queued_data_bytes-=frame.len();}out.extend(frame);
+   let (_,mut frame,data)=self.queued.pop_front().unwrap();if data {self.queued_data_bytes-=frame.len();}out.extend_from_slice(&frame);if !data {crate::modem_secret::wipe(&mut frame);}
   }
   out
  }
+}
+impl Drop for LinkQueue {
+ fn drop(&mut self) { for (_,frame,data) in &mut self.queued { if !*data {crate::modem_secret::wipe(frame);} } }
 }
 #[cfg(test)] mod tests {
  use super::*;

@@ -94,17 +94,28 @@ pub struct DialRoute {
 }
 
 /// The dialling plan.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DialPlan {
     /// How the built-in numbers are interpreted.
     #[serde(default)]
     pub mode: DialPlanMode,
+    /// Main extensions accept PPP or terminal/BBS and the noproxy PAP login.
+    #[serde(default = "default_hybrid_main_numbers")]
+    pub hybrid_main_numbers: bool,
     /// Explicit routes, which win over the built-in table.
     #[serde(default)]
     pub routes: Vec<DialRoute>,
     /// Extra numbers that reach the bulletin board system.
     #[serde(default)]
     pub bbs_numbers: Vec<String>,
+}
+
+fn default_hybrid_main_numbers() -> bool { true }
+
+impl Default for DialPlan {
+    fn default() -> Self {
+        Self { mode: DialPlanMode::default(), hybrid_main_numbers: true, routes: Vec::new(), bbs_numbers: Vec::new() }
+    }
 }
 
 /// The resolved outcome of a dialled number.
@@ -196,6 +207,19 @@ pub struct DialPlanWarning {
 }
 
 impl DialPlan {
+    /// Optional raw profile for the built-in hybrid numbers. Explicit routes
+    /// and configured BBS numbers retain their existing priority.
+    pub fn hybrid_raw_profile(&self, number: &str) -> Option<PppProfile> {
+        if !self.hybrid_main_numbers || self.explicit_route(number).is_some() || self.is_bbs_number(number) {
+            return None;
+        }
+        match number.trim() {
+            "1" => Some(PppProfile::raw_shaped()),
+            "2" => Some(PppProfile::raw_unshaped()),
+            _ => None,
+        }
+    }
+
     /// Resolve a dialled number.
     ///
     /// `None` means "no explicit action": the caller falls back to the
@@ -348,6 +372,23 @@ mod tests {
         assert_eq!(plan.resolve("5"), Some(DialKind::Bbs));
         assert_eq!(plan.resolve("1"), None);
         assert_eq!(plan.resolve("5551234"), None);
+    }
+
+    #[test]
+    fn hybrid_is_default_on_and_respects_explicit_routes() {
+        let mut plan: DialPlan = serde_json::from_str("{}").unwrap();
+        assert_eq!(plan.hybrid_raw_profile("1"), Some(PppProfile::raw_shaped()));
+        assert_eq!(plan.hybrid_raw_profile("2"), Some(PppProfile::raw_unshaped()));
+        assert_eq!(plan.hybrid_raw_profile("3"), None);
+        plan.hybrid_main_numbers = false;
+        assert_eq!(plan.hybrid_raw_profile("1"), None);
+        assert_eq!(plan.hybrid_raw_profile("2"), None);
+        let mut plan: DialPlan = serde_json::from_str(r#"{"routes":[{"number":"1","action":"bbs"}]}"#).unwrap();
+        assert_eq!(plan.hybrid_raw_profile("1"), None);
+        plan.bbs_numbers.push("2".into());
+        assert_eq!(plan.hybrid_raw_profile("2"), None);
+        let cfg: crate::config::Config = toml::from_str("modem_hybrid_main_numbers = false").unwrap();
+        assert!(!crate::config::RuntimeSettings::from_config(&cfg).dial_plan.hybrid_main_numbers);
     }
 
     #[test]
