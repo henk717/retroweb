@@ -27,6 +27,12 @@ pub(crate) trait ModemPort: Read + Write + Send {
     fn disconnected(&self) -> bool { false }
     /// Hybrid calls enable terminal DTR/DSR handling only during BBS mode.
     fn set_terminal_mode(&mut self, _enabled: bool) {}
+    /// The hybrid BBS terminal has authenticated: stop recognizing PPP
+    /// frames as a protocol selection, and enable terminal hangup handling.
+    fn finish_hybrid_probe(&mut self) {}
+    /// Keep a hybrid probe alive during the BBS banner delay, before
+    /// terminal output begins. Ordinary BBS calls have no probe.
+    fn poll_hybrid_probe(&mut self) -> io::Result<()> { Ok(()) }
     /// True if the remote side asserts DTR, as presented on our DSR line.
     /// None means this port/driver cannot report a reliable modem status.
     fn client_dsr(&mut self) -> Option<bool> { None }
@@ -615,13 +621,105 @@ fn policy_unchanged(
     })
 }
 
+const HYBRID_PPP_GRACE: Duration = Duration::from_secs(12);
+const HYBRID_LCP_PROBE_ID: u8 = 0xfe;
+
+/// During the grace period and unauthenticated BBS login, hold candidate
+/// HDLC frames until their FCS and LCP header can be checked. Never echo
+/// PPP control bytes into the login or lose a frame split at the cutoff.
+struct HybridPppProbe {
+    decoder: serial_nat::ppp::PppDecoder,
+    frame: Vec<u8>,
+    discarding: bool,
+    sent_request: bool,
+}
+
+impl HybridPppProbe {
+    fn new() -> Self {
+        let mut decoder = serial_nat::ppp::PppDecoder::new(2048).sensitive();
+        decoder.set_rx_accm(0);
+        Self { decoder, frame: Vec::new(), discarding: false, sent_request: false }
+    }
+
+    fn feed(&mut self, bytes: &[u8], ready: &mut std::collections::VecDeque<u8>) -> bool {
+        use serial_nat::ppp::PROTO_LCP;
+        for (i, &byte) in bytes.iter().enumerate() {
+            if byte == 0x7e {
+                if self.frame.len() > 1 && !self.discarding {
+                    self.frame.push(byte);
+                    let mut frames = self.decoder.push_bytes(&self.frame);
+                    let ppp = frames.iter().any(|f| f.protocol == PROTO_LCP
+                        && f.payload.len() >= 4
+                        && usize::from(u16::from_be_bytes([f.payload[2], f.payload[3]])) == f.payload.len()
+                        && (f.payload[0] == 1 || (self.sent_request
+                            && f.payload == [2, HYBRID_LCP_PROBE_ID, 0, 4])));
+                    for f in &mut frames { crate::modem_secret::wipe(&mut f.payload); }
+                    if ppp {
+                        ready.extend(&self.frame);
+                        ready.extend(&bytes[i+1..]);
+                        return true;
+                    }
+                }
+                crate::modem_secret::wipe(&mut self.frame);
+                self.frame.clear();
+                self.frame.push(byte); // a closing flag may open the next frame
+                self.discarding = false;
+            } else if self.discarding {
+                // A frame larger than the maximum escaped frame length is
+                // invalid. Ignore its contents until the next boundary.
+            } else if self.frame.is_empty() {
+                ready.push_back(byte);
+            } else if self.frame.len() == 1 && !matches!(byte, 0xff | 0xc0 | 0x7d) {
+                // Ordinary terminal tilde followed by typed text, not the
+                // beginning of an uncompressed or ACFC LCP frame.
+                ready.push_back(0x7e);
+                ready.push_back(byte);
+                self.frame.clear();
+            } else if self.frame.len() < 4100 {
+                self.frame.push(byte);
+            } else {
+                crate::modem_secret::wipe(&mut self.frame);
+                self.frame.clear();
+                self.discarding = true;
+            }
+        }
+        false
+    }
+}
+impl Drop for HybridPppProbe {
+    fn drop(&mut self) { crate::modem_secret::wipe(&mut self.frame); }
+}
+
 struct ConnectedPort<'a> {
     inner: &'a mut dyn ModemPort,
     ready: std::collections::VecDeque<u8>,
+    probe: Option<HybridPppProbe>,
+    late_ppp: bool,
 }
+
+impl ConnectedPort<'_> {
+    fn poll_probe(&mut self) -> io::Result<bool> {
+        let mut input = [0; 1024];
+        let n = self.inner.read(&mut input)?;
+        let ppp = self.probe.as_mut().expect("active hybrid probe").feed(&input[..n], &mut self.ready);
+        crate::modem_secret::wipe(&mut input[..n]);
+        // Bounded pre-negotiation text buffering. A valid LCP frame is
+        // always retained, even after a noisy or unusually chatty caller.
+        while self.ready.len() > 8192 {
+            if let Some(front) = self.ready.front_mut() { crate::modem_secret::wipe(std::slice::from_mut(front)); }
+            self.ready.pop_front();
+        }
+        Ok(ppp)
+    }
+}
+
 impl Read for ConnectedPort<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.ready.is_empty() { return self.inner.read(buf); }
+        if buf.is_empty() { return Ok(0); }
+        if self.ready.is_empty() {
+            if self.probe.is_none() { return self.inner.read(buf); }
+            self.poll_hybrid_probe()?;
+        }
         let n = buf.len().min(self.ready.len());
         for b in &mut buf[..n] {
             let item = self.ready.front_mut().unwrap();
@@ -640,6 +738,24 @@ impl ModemPort for ConnectedPort<'_> {
     fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>> { self.inner.try_clone_modem_port() }
     fn disconnected(&self) -> bool { self.inner.disconnected() }
     fn set_terminal_mode(&mut self, enabled: bool) { self.inner.set_terminal_mode(enabled); }
+    fn finish_hybrid_probe(&mut self) {
+        self.probe = None;
+        self.inner.set_terminal_mode(true);
+    }
+    fn poll_hybrid_probe(&mut self) -> io::Result<()> {
+        if self.probe.is_some() {
+            match self.poll_probe() {
+                Ok(true) => {
+                    self.late_ppp = true;
+                    return Err(io::Error::other("late hybrid PPP selection"));
+                }
+                Ok(false) => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
     fn client_dsr(&mut self) -> Option<bool> { self.inner.client_dsr() }
     fn client_baud(&mut self) -> Option<u32> { self.inner.client_baud() }
     fn enable_sip_ppp_pacing(&mut self) -> Option<u32> { self.inner.enable_sip_ppp_pacing() }
@@ -657,30 +773,41 @@ impl Drop for ConnectedPort<'_> {
     }
 }
 
-/// Wait for a valid, FCS-checked LCP Configure-Request rather than treating
-/// arbitrary binary/text input as PPP. Replay every byte to the chosen service.
+/// Wait for a valid, FCS-checked LCP Configure-Request (or a reply to our
+/// probe). Timeout offers the BBS but leaves the same streaming detector
+/// active through login.
 fn detect_hybrid_ppp(port: &mut ConnectedPort<'_>, stop: &AtomicBool, wait: Duration) -> io::Result<bool> {
-    use serial_nat::ppp::{PppDecoder, PROTO_LCP};
-    let mut decoder = PppDecoder::new(2048).sensitive();
-    decoder.set_rx_accm(0);
-    let deadline = Instant::now() + wait;
-    let mut buf = [0; 1024];
+    let start = Instant::now();
+    let deadline = start + wait;
+    let probe_at = start + wait / 4;
     while Instant::now() < deadline && !stop.load(Ordering::Acquire) && !port.disconnected() {
-        match port.inner.read(&mut buf) {
-            Ok(0) => modem_pause(Duration::from_millis(5)),
-            Ok(n) => {
-                port.ready.extend(&buf[..n]);
-                let mut frames = decoder.push_bytes(&buf[..n]);
-                crate::modem_secret::wipe(&mut buf[..n]);
-                let ppp = frames.iter().any(|f| f.protocol == PROTO_LCP
-                    && f.payload.len() >= 4 && f.payload[0] == 1
-                    && usize::from(u16::from_be_bytes([f.payload[2], f.payload[3]])) == f.payload.len());
-                for f in &mut frames { crate::modem_secret::wipe(&mut f.payload); }
-                if ppp { return Ok(true); }
-                if port.ready.len() >= 8192 { return Ok(false); }
+        match port.poll_probe() {
+            Ok(true) => {
+                port.probe = None;
+                return Ok(true);
             }
-            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {},
+            Ok(false) => modem_pause(Duration::from_millis(5)),
+            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                modem_pause(Duration::from_millis(5));
+            }
             Err(e) => return Err(e),
+        }
+        let now = Instant::now();
+        if now >= probe_at && now < deadline {
+            let probe = port.probe.as_mut().expect("active hybrid probe");
+            // A passive PPP implementation may wait for the access server's
+            // first LCP request (as on the old PPP-only extensions). Nudge
+            // a silent peer once, but never send binary to a typing terminal
+            // or interrupt a partial inbound frame. The real PPP engine
+            // negotiates its own options after protocol selection.
+            if !probe.sent_request && probe.frame.len() <= 1 && !probe.discarding
+                && port.ready.iter().all(|b| b.is_ascii_whitespace()) {
+                let frame = serial_nat::ppp::encode_frame(serial_nat::ppp::PROTO_LCP,
+                    &[1, HYBRID_LCP_PROBE_ID, 0, 4], Default::default());
+                probe.sent_request = true;
+                port.write_all(&frame)?;
+                port.flush()?;
+            }
         }
     }
     Ok(false)
@@ -734,17 +861,26 @@ pub(crate) fn run_ppp_profile(
         let connect = port.connect_reply();
         port.write_all(connect.as_bytes())?;
         port.flush()?;
-        connected = ConnectedPort { inner: port, ready: Default::default() };
-        let ppp = detect_hybrid_ppp(&mut connected, stop, Duration::from_secs(3))?;
+        connected = ConnectedPort { inner: port, ready: Default::default(),
+            probe: Some(HybridPppProbe::new()), late_ppp: false };
+        let ppp = detect_hybrid_ppp(&mut connected, stop, HYBRID_PPP_GRACE)?;
         if stop.load(Ordering::Acquire) || connected.disconnected() { return Ok(()); }
         if !ppp {
             let (dir, _, _) = policy_source.ok_or_else(|| anyhow::anyhow!("hybrid call missing BBS data directory"))?;
-            connected.set_terminal_mode(true);
-            let Some(remainder) = crate::bbs::run_hybrid(&mut connected, baud_rate, dir, stop)? else {
-                return Ok(());
-            };
+            // Do not enable terminal-specific DTR/DSR handling until
+            // the caller actually authenticates as a terminal user.
+            let result = crate::bbs::run_hybrid(&mut connected, baud_rate, dir, stop);
             connected.set_terminal_mode(false);
-            for b in remainder.into_iter().rev() { connected.ready.push_front(b); }
+            connected.probe = None;
+            if connected.late_ppp {
+                if stop.load(Ordering::Acquire) || connected.disconnected() { return Ok(()); }
+                tracing::info!("late hybrid PPP request detected during BBS login");
+            } else {
+                let Some(remainder) = result? else { return Ok(()); };
+                for b in remainder.into_iter().rev() { connected.ready.push_front(b); }
+            }
+        } else {
+            tracing::debug!("hybrid PPP request detected during grace period");
         }
         // The BBS may have been open for hours. Don't start a PPP session
         // using an egress policy snapshot that is no longer authorized.
@@ -1377,13 +1513,126 @@ mod tests {
         data.extend(encode_frame(PROTO_LCP, &[1, 1, 0, 4], Default::default()));
         for (input, expected) in [(data, true), (b"Hello ~ world\r".to_vec(), false)] {
             let mut p = Port(std::io::Cursor::new(input.clone()));
-            let mut connected = ConnectedPort { inner: &mut p, ready: Default::default() };
+            let mut connected = ConnectedPort { inner: &mut p, ready: Default::default(), probe: Some(HybridPppProbe::new()), late_ppp: false };
             assert_eq!(detect_hybrid_ppp(&mut connected, &AtomicBool::new(false), Duration::from_millis(20)).unwrap(), expected);
             let mut replay = vec![0; input.len()];
             connected.read_exact(&mut replay).unwrap();
             assert_eq!(input, replay);
             assert!(connected.connect_reply().is_empty());
         }
+    }
+
+    #[test]
+    fn hybrid_late_lcp_takes_over_bbs_login_without_hangup_or_echo() {
+        use super::*;
+        use serial_nat::ppp::{encode_frame, PROTO_LCP};
+        struct Port {
+            first: Option<Vec<u8>>,
+            second: Option<Vec<u8>>,
+            output: Vec<u8>,
+            terminal_mode: bool,
+        }
+        impl Read for Port {
+            fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+                let chunk = self.first.take().or_else(|| {
+                    // Simulate a slow RAS client that finishes sending its
+                    // LCP only after the BBS has begun its login screen.
+                    if self.output.windows(b"Choice: ".len()).any(|x| x == b"Choice: ") {
+                        self.second.take()
+                    } else { None }
+                });
+                if let Some(chunk) = chunk {
+                    b[..chunk.len()].copy_from_slice(&chunk);
+                    Ok(chunk.len())
+                } else {
+                    Err(io::ErrorKind::WouldBlock.into())
+                }
+            }
+        }
+        impl Write for Port {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.output.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        impl ModemPort for Port {
+            fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>> { Err(io::ErrorKind::Unsupported.into()) }
+            fn set_terminal_mode(&mut self, enabled: bool) { self.terminal_mode = enabled; }
+        }
+        let dir = std::env::temp_dir().join(format!("retroweb-late-hybrid-{}-{}",
+            std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        crate::bbs::seed_bbs_files(&dir).unwrap();
+        std::fs::write(dir.join("bbs/settings.toml"), "default_display = \"text\"\nbanner_delay_ms = 0\n").unwrap();
+        let lcp = encode_frame(PROTO_LCP, &[1, 25, 0, 4], Default::default());
+        let split = lcp.len()/2;
+        let mut p = Port { first: Some(lcp[..split].to_vec()), second: Some(lcp[split..].to_vec()),
+            output: Vec::new(), terminal_mode: false };
+        let mut connected = ConnectedPort { inner: &mut p, ready: Default::default(),
+            probe: Some(HybridPppProbe::new()), late_ppp: false };
+        let stop = AtomicBool::new(false);
+        assert!(!detect_hybrid_ppp(&mut connected, &stop, Duration::from_millis(30)).unwrap());
+        assert!(connected.ready.is_empty(), "partial PPP header leaked to BBS");
+        let result = crate::bbs::run_hybrid(&mut connected, 57600, &dir, &stop);
+        assert!(result.is_err());
+        assert!(connected.late_ppp);
+        connected.probe = None;
+        let mut replay = vec![0; lcp.len()];
+        connected.read_exact(&mut replay).unwrap();
+        assert_eq!(lcp, replay, "late PPP must replay the complete request");
+        drop(connected);
+        assert!(!p.terminal_mode);
+        assert!(p.output.windows(b"Choice: ".len()).any(|x| x == b"Choice: "));
+        assert!(!p.output.windows(b"NO CARRIER".len()).any(|x| x == b"NO CARRIER"));
+        assert!(!p.output.contains(&0xff), "PPP bytes were echoed into login");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hybrid_passive_ppp_caller_can_answer_server_probe() {
+        use super::*;
+        use serial_nat::ppp::{encode_frame, PROTO_LCP};
+        struct Port { output: Vec<u8>, answer: Option<Vec<u8>> }
+        impl Read for Port {
+            fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+                if self.output.is_empty() { return Err(io::ErrorKind::WouldBlock.into()); }
+                let Some(answer) = self.answer.take() else { return Err(io::ErrorKind::WouldBlock.into()); };
+                b[..answer.len()].copy_from_slice(&answer);
+                Ok(answer.len())
+            }
+        }
+        impl Write for Port {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> { self.output.extend_from_slice(b); Ok(b.len()) }
+            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        impl ModemPort for Port {
+            fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>> { Err(io::ErrorKind::Unsupported.into()) }
+        }
+        let reply = encode_frame(PROTO_LCP, &[2, HYBRID_LCP_PROBE_ID, 0, 4], Default::default());
+        let mut p = Port { output: Vec::new(), answer: Some(reply.clone()) };
+        let mut connected = ConnectedPort { inner: &mut p, ready: Default::default(),
+            probe: Some(HybridPppProbe::new()), late_ppp: false };
+        assert!(detect_hybrid_ppp(&mut connected, &AtomicBool::new(false), Duration::from_millis(100)).unwrap());
+        let mut replay = vec![0; reply.len()];
+        connected.read_exact(&mut replay).unwrap();
+        assert_eq!(replay, reply);
+        drop(connected);
+        assert_eq!(p.output, encode_frame(PROTO_LCP, &[1, HYBRID_LCP_PROBE_ID, 0, 4], Default::default()));
+    }
+
+    #[test]
+    fn hybrid_invalid_lcp_does_not_select_ppp_or_leak_into_login() {
+        use super::*;
+        use serial_nat::ppp::{encode_frame, PROTO_LCP};
+        let mut probe = HybridPppProbe::new();
+        let mut invalid = encode_frame(PROTO_LCP, &[1, 1, 0, 4], Default::default());
+        invalid[4] ^= 1;
+        let mut ready = std::collections::VecDeque::new();
+        assert!(!probe.feed(&invalid, &mut ready));
+        assert!(ready.is_empty());
+        let lcp = encode_frame(PROTO_LCP, &[1, 2, 0, 4], Default::default());
+        assert!(probe.feed(&lcp, &mut ready));
+        assert_eq!(ready.into_iter().collect::<Vec<_>>(), lcp);
     }
 
     #[test]

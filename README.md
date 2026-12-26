@@ -481,9 +481,11 @@ to eight active links, and follow the existing proxy/DoH policy.
 The two built-in main extensions accept normal PPP or a terminal call by
 default, through both the serial modem and the SIP modem. PPP clients
 initiate LCP after CONNECT as usual; if no valid LCP request arrives within
-three seconds, the terminal is offered the BBS. Log in and choose **X —
-Start PPP Internet session** to switch the same carrier to PPP. Extension 5
-remains BBS-only.
+12 seconds, the terminal is offered the BBS. Silent callers receive one LCP
+probe after three seconds for clients that wait for the server to initiate
+PPP. A late valid LCP request can still take over the same carrier during
+BBS login, before authentication. Log in and choose **X — Start PPP Internet
+session** to switch the same carrier to PPP. Extension 5 remains BBS-only.
 
 PPP clients can use PAP username `noproxy` (case-insensitive) to request
 the same policy as extension 3 when dialling 1, or extension 4 when dialling

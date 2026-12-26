@@ -684,8 +684,10 @@ fn run_inner(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
     let until = Instant::now() + delay;
     while Instant::now() < until {
         if stop.load(Ordering::Acquire) || s.port.disconnected() { return Ok(None); }
+        if allow_ppp { s.port.poll_hybrid_probe()?; }
         std::thread::park_timeout(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(40)));
     }
+    if allow_ppp { s.port.poll_hybrid_probe()?; }
     s.last_input = Instant::now(); // idle policy starts with the visible prompt
     let board = data_dir.join("bbs");
     let mut display = display_from_settings(&config);
@@ -701,6 +703,9 @@ fn run_inner(port: &mut dyn crate::modem_runtime::ModemPort, baud: u32,
         s.output(&format!("\r\n+------------------------------------------------------+\r\n|               R E T R O W E B   B B S               |\r\n|          Your doorway to the online world             |\r\n+------------------------------------------------------+\r\nDial 5 or {phone}  /  8-N-1\r\n"))?;
     }
     let Some(handle) = accounts::authenticate(&mut s, &board, &mut display)? else { return finish(&mut s); };
+    // The automatic hybrid PPP fallback is only for uncommitted callers.
+    // Once authenticated, binary transfers and typed text belong to the BBS.
+    if allow_ppp { s.port.finish_hybrid_probe(); }
     let Some(_online) = OnlineHandle::acquire(&handle) else {
         s.output("\r\nThat account is already online. Please try again later.\r\n")?;
         return finish(&mut s);
