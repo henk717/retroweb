@@ -600,6 +600,7 @@ mod tests {
         assert_eq!(call.pipe.take_to_modem(from_pc.len()), from_pc);
         call.pipe.push_from_modem(b"\xfe\0GAME");
         wait(|| client.saw(b"\xfe\0GAME"));
+        assert!(!client.saw(from_pc), "online data must not be echoed even with E1");
         call.close();
         worker.join().unwrap();
         assert!(client.saw(b"NO CARRIER"));

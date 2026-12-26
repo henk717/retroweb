@@ -87,10 +87,10 @@ impl Default for HayesCommandEngine {
             registers,
             line: Vec::with_capacity(128),
             last_line: Vec::new(),
-            // Windows XP and 9x modem setup probes commonly begin with bare AT
-            // and expect a clean result line; start with E0 to avoid echo-driven
-            // timing/line-parsing quirks on virtual serial ports.
-            echo: false,
+            // Hayes-style command echo lets terminal users see what they type.
+            // Dialers that require silent commands can use E0. Online data is
+            // handled separately and is never echoed by the command engine.
+            echo: true,
             quiet: false,
             verbose: true,
             x_result: 4,
@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn default_at_and_result_format() {
         let mut modem = HayesCommandEngine::default();
-        assert!(!modem.echo_enabled());
+        assert!(modem.echo_enabled());
         assert_eq!(run(&mut modem, "AT").bytes, b"\r\nOK\r\n");
     }
 
@@ -572,7 +572,9 @@ mod tests {
     #[test]
     fn empty_line_echo_depends_on_echo_setting_not_result_mode() {
         let mut modem = HayesCommandEngine::default();
-        assert!(modem.feed_byte(b'\r').unwrap().bytes.is_empty());
+        assert_eq!(modem.feed_byte(b'\r').unwrap().bytes, b"\r\n");
+        assert_eq!(modem.feed_byte(b'\r').unwrap().bytes, b"\r\n");
+        assert_eq!(run(&mut modem, "ATE0V0").bytes, b"0\r");
         assert!(modem.feed_byte(b'\r').unwrap().bytes.is_empty());
         assert_eq!(run(&mut modem, "ATE1V0").bytes, b"0\r");
         assert_eq!(modem.feed_byte(b'\r').unwrap().bytes, b"\r\n");
@@ -773,15 +775,47 @@ mod tests {
         assert_eq!(completed.as_deref(), Some("ATD3"));
     }
 
+    fn serial_command(modem: &mut HayesCommandEngine, input: &[u8]) -> Vec<u8> {
+        input
+            .iter()
+            .filter_map(|&byte| modem.feed_byte(byte))
+            .flat_map(|reply| reply.bytes)
+            .collect()
+    }
+
     #[test]
     fn command_byte_input_uses_s3_and_s5() {
         let mut modem = HayesCommandEngine::default();
-        let mut response = Vec::new();
-        for b in b"AT\r" {
-            if let Some(r) = modem.feed_byte(*b) {
-                response.extend(r.bytes);
-            }
+        assert_eq!(modem.feed_byte(b'A').unwrap().bytes, b"A");
+        assert_eq!(
+            serial_command(&mut modem, b"X\x08T\r"),
+            b"X\x08 \x08T\r\nOK\r\n"
+        );
+    }
+
+    #[test]
+    fn serial_echo_can_be_disabled_and_restored() {
+        let mut modem = HayesCommandEngine::default();
+        assert_eq!(serial_command(&mut modem, b"AT\r"), b"AT\r\nOK\r\n");
+        assert_eq!(serial_command(&mut modem, b"ATE0\r"), b"ATE0\r\nOK\r\n");
+        assert!(!modem.echo_enabled());
+        assert_eq!(serial_command(&mut modem, b"AT\r"), b"\r\nOK\r\n");
+        assert_eq!(serial_command(&mut modem, b"ATE1\r"), b"\r\nOK\r\n");
+        assert!(modem.echo_enabled());
+        assert_eq!(serial_command(&mut modem, b"AT\r"), b"AT\r\nOK\r\n");
+    }
+
+    #[test]
+    fn reset_restores_echo_and_init_string_can_override_it() {
+        let mut modem = HayesCommandEngine::default();
+        for reset in [b"ATZ\r".as_slice(), b"AT&F\r".as_slice()] {
+            serial_command(&mut modem, b"ATE0\r");
+            assert!(!modem.echo_enabled());
+            assert_eq!(serial_command(&mut modem, reset), b"\r\nOK\r\n");
+            assert!(modem.echo_enabled());
         }
-        assert_eq!(response, b"\r\nOK\r\n");
+        assert_eq!(serial_command(&mut modem, b"AT&FE0V0\r"), b"AT&FE0V0\r\n0\r");
+        assert!(!modem.echo_enabled());
+        assert_eq!(serial_command(&mut modem, b"AT\r"), b"0\r");
     }
 }
