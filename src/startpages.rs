@@ -102,7 +102,7 @@ pub fn classify_host(host: &str) -> Option<StartpageKind> {
         "aol.com" | "www.aol.com" => Some(StartpageKind::Aol),
         "mindspring.com" | "www.mindspring.com" | "mindspring.net" | "www.mindspring.net"
         | "mindscape.com" | "www.mindscape.com" => Some(StartpageKind::MindSpring),
-        "home.netscape.com" | "www.home.netscape.com"
+        "home.netscape.com" | "www.home.netscape.com" | "netscape.com" | "www.netscape.com"
         | "search.netscape.com" | "directory.netscape.com" | "news.netscape.com"
         | "my.netscape.com" | "webmail.netscape.com" | "dailynews.netscape.com" => {
             Some(StartpageKind::Netscape)
@@ -720,12 +720,12 @@ mod msn_agent_tests {
     }
 
     #[test]
-    fn netscape_company_site_uses_normal_proxy_routing() {
+    fn netscape_aliases_reach_the_emulated_startpage() {
         use super::{classify_host, StartpageKind};
         assert_eq!(classify_host("home.netscape.com"), Some(StartpageKind::Netscape));
         assert_eq!(classify_host("www.home.netscape.com"), Some(StartpageKind::Netscape));
-        assert_eq!(classify_host("netscape.com"), None);
-        assert_eq!(classify_host("www.netscape.com"), None);
+        assert_eq!(classify_host("netscape.com"), Some(StartpageKind::Netscape));
+        assert_eq!(classify_host("www.netscape.com"), Some(StartpageKind::Netscape));
         assert_eq!(classify_host("search.netscape.com"), Some(StartpageKind::Netscape));
     }
 

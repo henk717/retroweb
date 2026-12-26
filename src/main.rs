@@ -581,7 +581,7 @@ async fn server_main() -> Result<()> {
                 mp.smtp, mp.pop3, mp.imap
             );
             info!("  * Emulated Startpages & Mail     : msn.com | hotmail.com | yahoo.com | google.com");
-            info!("                                     prodigy.com | aol.com | mindspring.com | home.netscape.com");
+            info!("                                     prodigy.com | aol.com | mindspring.com | netscape.com");
             info!("  * Proxy Pipeline Order     : {}", pipe_names.join(" -> "));
             info!("======================================================================");
 
