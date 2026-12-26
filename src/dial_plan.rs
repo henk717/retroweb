@@ -102,6 +102,12 @@ pub struct DialPlan {
     /// Main extensions accept PPP or terminal/BBS and the noproxy PAP login.
     #[serde(default = "default_hybrid_main_numbers")]
     pub hybrid_main_numbers: bool,
+    /// Unassigned serial dial numbers alias this extension. Empty rejects.
+    #[serde(default = "default_serial_fallback")]
+    pub serial_fallback: String,
+    /// Unassigned SIP dial numbers alias this extension. Empty rejects.
+    #[serde(default)]
+    pub sip_fallback: String,
     /// Explicit routes, which win over the built-in table.
     #[serde(default)]
     pub routes: Vec<DialRoute>,
@@ -111,10 +117,18 @@ pub struct DialPlan {
 }
 
 fn default_hybrid_main_numbers() -> bool { true }
+fn default_serial_fallback() -> String { "1".into() }
 
 impl Default for DialPlan {
     fn default() -> Self {
-        Self { mode: DialPlanMode::default(), hybrid_main_numbers: true, routes: Vec::new(), bbs_numbers: Vec::new() }
+        Self {
+            mode: DialPlanMode::default(),
+            hybrid_main_numbers: true,
+            serial_fallback: default_serial_fallback(),
+            sip_fallback: String::new(),
+            routes: Vec::new(),
+            bbs_numbers: Vec::new(),
+        }
     }
 }
 
@@ -220,10 +234,9 @@ impl DialPlan {
         }
     }
 
-    /// Resolve a dialled number.
-    ///
-    /// `None` means "no explicit action": the caller falls back to the
-    /// default PPP session, exactly as in RetroWeb 0.3.0.
+    /// Resolve a dialled number against the original route table.
+    /// Number 1 uses the existing default PPP profile; unknown numbers
+    /// are resolved separately by the transport's fallback.
     pub fn resolve(&self, number: &str) -> Option<DialKind> {
         let trimmed = number.trim();
         if trimmed.is_empty() {
@@ -274,6 +287,35 @@ impl DialPlan {
             (DialPlanMode::Sip, "4") => Some(DialKind::Ppp(PppProfile::raw_unshaped())),
             _ => None,
         }
+    }
+
+    /// Resolve aliases once, before selecting any service or SIP destination.
+    /// Invalid fallback destinations fail closed instead of looping or
+    /// silently establishing a PPP session. Known numbers always win.
+    fn effective_number<'a>(
+        &'a self,
+        routes: &[crate::config::DialProgramRoute],
+        number: &'a str,
+        fallback: &'a str,
+    ) -> Option<&'a str> {
+        let known = |n: &str| {
+            !n.is_empty() && (n == "1" || self.resolve(n).is_some()
+                || crate::modem_inbound::number_target(self, routes, n).is_some()
+                || crate::modem_runtime::find_program_route(routes, n).is_some())
+        };
+        let number = number.trim();
+        if number.is_empty() { return None; }
+        if known(number) { return Some(number); }
+        let fallback = fallback.trim();
+        known(fallback).then_some(fallback)
+    }
+
+    pub fn serial_number<'a>(&'a self, routes: &[crate::config::DialProgramRoute], number: &'a str) -> Option<&'a str> {
+        self.effective_number(routes, number, &self.serial_fallback)
+    }
+
+    pub fn sip_number<'a>(&'a self, routes: &[crate::config::DialProgramRoute], number: &'a str) -> Option<&'a str> {
+        self.effective_number(routes, number, &self.sip_fallback)
     }
 
     /// The explicit route for a number, if the operator configured one.
@@ -372,6 +414,47 @@ mod tests {
         assert_eq!(plan.resolve("5"), Some(DialKind::Bbs));
         assert_eq!(plan.resolve("1"), None);
         assert_eq!(plan.resolve("5551234"), None);
+    }
+
+    #[test]
+    fn unknown_number_fallbacks_are_transport_specific_and_nonrecursive() {
+        let mut plan: DialPlan = serde_json::from_str("{}").unwrap();
+        let routes = vec![
+            crate::config::DialProgramRoute {
+                dial_number: "777".into(), route_type: "sip".into(),
+                command: "sip:modem@example.org".into(), ..Default::default()
+            },
+            crate::config::DialProgramRoute {
+                dial_number: "888".into(), route_type: "serial".into(),
+                command: "COM3".into(), ..Default::default()
+            },
+        ];
+        assert_eq!(plan.serial_number(&routes, "345847"), Some("1"));
+        assert_eq!(plan.sip_number(&routes, "345847"), None);
+        for n in ["1", "2", "3", "4", "5", "777", "888", "2025550144"] {
+            assert_eq!(plan.serial_number(&routes, n), Some(n));
+            assert_eq!(plan.sip_number(&routes, n), Some(n));
+        }
+        plan.serial_fallback.clear();
+        plan.sip_fallback = " 5 ".into();
+        assert_eq!(plan.serial_number(&routes, "5551234"), None);
+        assert_eq!(plan.sip_number(&routes, "5551234"), Some("5"));
+        for n in ["1", "2", "3", "4", "5", "777", "888", "2025550144"] {
+            assert_eq!(plan.serial_number(&routes, n), Some(n));
+            assert_eq!(plan.sip_number(&routes, n), Some(n));
+        }
+        plan.sip_fallback = "1".into();
+        assert_eq!(plan.sip_number(&routes, "345847"), Some("1"));
+        plan.sip_fallback = "777".into();
+        assert_eq!(plan.sip_number(&routes, "5551234"), Some("777"));
+        plan.serial_fallback = "888".into();
+        assert_eq!(plan.serial_number(&routes, "5551234"), Some("888"));
+        plan.sip_fallback = "999".into();
+        assert_eq!(plan.sip_number(&routes, "999"), None);
+        assert_eq!(plan.sip_number(&routes, "5551234"), None);
+        assert_eq!(plan.serial_number(&routes, ""), None);
+        let saved: DialPlan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        assert_eq!(saved, plan);
     }
 
     #[test]

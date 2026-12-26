@@ -1618,8 +1618,8 @@ impl BrowserviceEngine {
             cdp_port,
             ws_url,
             Some(expected_url.to_string()),
-            init_w.clamp(320, 3840),
-            init_h.clamp(240, 2160),
+            init_w.clamp(1, 3840),
+            init_h.clamp(1, 2160),
             dl_dir,
             self.windows.clone(),
             self.claimed_targets.clone(),
@@ -1838,16 +1838,7 @@ impl BrowserviceEngine {
             .filter(|s| !s.is_empty())
             .cloned()
             .unwrap_or_else(|| format!("noscript_{}", short_hash(u)));
-        let w = params
-            .get("w")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(1024)
-            .clamp(320, 3840);
-        let h = params
-            .get("h")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(768)
-            .clamp(240, 2160);
+        let (w, h) = viewport_dimensions(params);
         let poll = params.get("poll").map(|s| s == "1").unwrap_or(false);
         let stream_id = params
             .get("s")
@@ -1876,9 +1867,8 @@ impl BrowserviceEngine {
             .and_then(|m| m.get(&stream_id).copied())
             .unwrap_or(0);
 
-        let delta = routed_ppp && params.get("delta").map(String::as_str) == Some("1");
         let matches_viewport = |snap: &FrameSnapshot| {
-            snap.width == w && snap.height == h && (!delta || jpeg_matches_viewport(&snap.jpeg, w, h))
+            snap.width == w && snap.height == h && jpeg_matches_viewport(&snap.jpeg, w, h)
         };
         let mut rx = tab.frame_rx.clone();
 
@@ -1918,7 +1908,7 @@ impl BrowserviceEngine {
                 }
             }
             let snap = rx.borrow().clone();
-            if !snap.jpeg.is_empty() && (!delta || matches_viewport(&snap)) {
+            if !snap.jpeg.is_empty() && matches_viewport(&snap) {
                 if let Ok(mut m) = tab.last_stream_seq.lock() {
                     m.insert(stream_id, snap.seq);
                 }
@@ -2005,16 +1995,7 @@ impl BrowserviceEngine {
             .cloned()
             .unwrap_or_else(|| format!("noscript_{}", short_hash(u)));
         let op = params.get("op").map(|s| s.as_str()).unwrap_or("poll");
-        let w = params
-            .get("w")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(1024)
-            .clamp(320, 3840);
-        let h = params
-            .get("h")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(768)
-            .clamp(240, 2160);
+        let (w, h) = viewport_dimensions(params);
 
         let tab = match self.ensure_window_tab(&wid, u, w, h).await {
             Ok(t) => t,
@@ -2345,6 +2326,13 @@ impl BrowserviceEngine {
 // During startup CDP can report the requested viewport before the JPEG
 // catches up. A wrong-size baseline disables delta updates for the session.
 // Inspect only the header, leaving the full decode to Streams::reset.
+fn viewport_dimensions(params: &HashMap<String, String>) -> (u32, u32) {
+    let dimension = |key: &str, default: u32, max: u32| {
+        params.get(key).and_then(|s| s.parse::<u32>().ok()).unwrap_or(default).clamp(1, max)
+    };
+    (dimension("w", 1024, 3840), dimension("h", 768, 2160))
+}
+
 fn jpeg_matches_viewport(jpeg: &[u8], w: u32, h: u32) -> bool {
     image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg)
         .into_dimensions().ok() == Some((w, h))
@@ -2799,9 +2787,9 @@ async fn spawn_tab_worker(
                                     for f in feats {
                                         if let Some(s) = f.as_str() {
                                             if let Some(val) = s.strip_prefix("width=") {
-                                                pw = val.parse::<u32>().ok().map(|v| v.clamp(320, 3840));
+                                                pw = val.parse::<u32>().ok().map(|v| v.clamp(1, 3840));
                                             } else if let Some(val) = s.strip_prefix("height=") {
-                                                ph = val.parse::<u32>().ok().map(|v| v.clamp(240, 2160));
+                                                ph = val.parse::<u32>().ok().map(|v| v.clamp(1, 2160));
                                             }
                                         }
                                     }
@@ -4223,10 +4211,15 @@ html, body {{
 
   function bvDims() {{
     var de = document.documentElement;
-    var w = window.innerWidth || (de && de.clientWidth) || document.body.clientWidth || 1024;
-    var h = window.innerHeight || (de && de.clientHeight) || document.body.clientHeight || 768;
-    if (w < 320) w = 320;
-    if (h < 240) h = 240;
+    // The local stage has the iframe's dimensions, not the outer window's.
+    // Older IE may report outer-window metrics; use the embedding element
+    // when it is accessible, without crossing origin boundaries.
+    var frame = null;
+    try {{ if (window.parent !== window) frame = window.frameElement; }} catch (e) {{}}
+    var w = (frame && frame.clientWidth) || (stage && (stage.clientWidth || stage.offsetWidth)) || (de && de.clientWidth) || document.body.clientWidth || window.innerWidth || 1024;
+    var h = (frame && frame.clientHeight) || (stage && (stage.clientHeight || stage.offsetHeight)) || (de && de.clientHeight) || document.body.clientHeight || window.innerHeight || 768;
+    w = Math.max(1, Math.min(3840, w));
+    h = Math.max(1, Math.min(2160, h));
     return {{ w: Math.round(w), h: Math.round(h) }};
   }}
 
@@ -4998,6 +4991,31 @@ mod tests {
         assert_eq!(mouse_move_button_name(2), "right");
         assert_eq!(mouse_move_button_name(4), "middle");
         assert_eq!(mouse_move_button_name(3), "left");
+    }
+
+    #[test]
+    fn test_embedded_viewport_dimensions_are_not_clamped_to_a_desktop() {
+        let mut params = HashMap::new();
+        assert_eq!(viewport_dimensions(&params), (1024, 768));
+        for (w, h) in [(468, 60), (728, 90), (125, 125), (1, 1), (1024, 768)] {
+            params.insert("w".into(), w.to_string());
+            params.insert("h".into(), h.to_string());
+            assert_eq!(viewport_dimensions(&params), (w, h));
+        }
+        params.insert("w".into(), "9999".into());
+        params.insert("h".into(), "0".into());
+        assert_eq!(viewport_dimensions(&params), (3840, 1));
+        for html in [
+            render_browservice_client_html("https://example.com/", "Example", None, 88, ""),
+            render_browservice_win98_client_html("https://example.com/", "Example", None, 88, ""),
+            render_browservice_win311_client_html("https://example.com/", "Example", None, 88, "", false),
+            render_browservice_win311_client_html("https://example.com/", "Example", None, 88, "", true),
+        ] {
+            assert!(html.contains("frame && frame.clientWidth"));
+            assert!(html.contains("stage.clientHeight || stage.offsetHeight"));
+            assert!(!html.contains("if (h < 240)"));
+            assert!(!html.contains("if (w < 320)"));
+        }
     }
 
     #[test]

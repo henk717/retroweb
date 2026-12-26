@@ -87,10 +87,15 @@ function codeUnit(ch) {
 
   function bvDims() {
     var de = document.documentElement;
-    var w = window.innerWidth || (de && de.clientWidth) || document.body.clientWidth || 1024;
-    var h = window.innerHeight || (de && de.clientHeight) || document.body.clientHeight || 768;
-    if (w < 320) w = 320;
-    if (h < 240) h = 240;
+    // The local stage has the iframe's dimensions, not the outer window's.
+    // Older IE may report outer-window metrics; use the embedding element
+    // when it is accessible, without crossing origin boundaries.
+    var frame = null;
+    try { if (window.parent !== window) frame = window.frameElement; } catch (e) {}
+    var w = (frame && frame.clientWidth) || (stage && (stage.clientWidth || stage.offsetWidth)) || (de && de.clientWidth) || document.body.clientWidth || window.innerWidth || 1024;
+    var h = (frame && frame.clientHeight) || (stage && (stage.clientHeight || stage.offsetHeight)) || (de && de.clientHeight) || document.body.clientHeight || window.innerHeight || 768;
+    w = Math.max(1, Math.min(3840, w));
+    h = Math.max(1, Math.min(2160, h));
     return { w: Math.round(w), h: Math.round(h) };
   }
 

@@ -643,14 +643,19 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
           <label>Shaped PPP line: <select id="cfgModemLinkProfile"><option value="v90_56k">56k V.90 (~46.4k down / 32k up)</option><option value="v34_33k">33.6k V.34</option><option value="v34_28k">28.8k V.34</option><option value="v32_14k">14.4k V.32bis</option><option value="bell_9600">9.6k V.32</option><option value="isdn_128k">128k ISDN</option></select></label>
         </div>
         <button class="win-btn" style="margin-top:6px;" onclick="document.getElementById('phoneDirectory').scrollIntoView({behavior:'smooth'})">📞 Manage Phone Numbers</button>
-        <div style="font-size:11px;color:#333;margin-top:3px;">Serial baud is the local port speed, not modem line speed. The PPP line selector sets dial 1, dial 3 and answer mode; 56k is the default. The selected profile automatically models latency and retries. Built-in PPP: dial 1 is shaped with RetroWeb routing, dial 2 is unshaped, dial 3 is shaped raw network access, and dial 4 is unshaped raw network access; both raw options bypass RetroWeb interception. Direct :88 viewport connections on routed PPP bypass line simulation; DNS and normal traffic remain shaped. A browser using an explicit HTTP proxy does not use the :88 fast lane. Other numbers use configured custom routes or the default shaped profile. Custom routes bridge to a Telnet server or host program (not PPP).</div>
+        <div style="font-size:11px;color:#333;margin-top:3px;">Serial baud is the local port speed, not modem line speed. The PPP line selector sets dial 1, dial 3 and answer mode; 56k is the default. The selected profile automatically models latency and retries. Built-in PPP: dial 1 is shaped with RetroWeb routing, dial 2 is unshaped, dial 3 is shaped raw network access, and dial 4 is unshaped raw network access; both raw options bypass RetroWeb interception. Direct :88 viewport connections on routed PPP bypass line simulation; DNS and normal traffic remain shaped. A browser using an explicit HTTP proxy does not use the :88 fast lane. Other numbers use configured custom routes or the unassigned serial number fallback below. Custom routes bridge to a Telnet server or host program (not PPP).</div>
         <div class="cat-save"><button class="win-btn primary save-sec" data-save="global" onclick="saveFromSection(this)" title="Save this category. RetroWeb keeps one settings document, so this commits every pending change on the page.">💾 Save<span class="dot"></span></button><span class="cat-save-hint">saves every RetroWeb setting</span></div>
       </div>
 
       <div id="phoneDirectory" class="groupbox">
         <h3>📞 Phone Numbers</h3>
         <p>Assign a number to a Telnet BBS, SIP call, serial modem or host program. Dial it using your normal modem software, for example <b>ATDT5551234</b>.</p>
-        <p>Built-in numbers: <b>1</b> shaped Internet, <b>2</b> unshaped Internet, <b>3</b> shaped direct network, <b>4</b> unshaped direct network, <b>5</b> RetroWeb BBS (also 202-555-0144). Other unassigned numbers retain the existing Internet behavior.</p>
+        <p>Built-in numbers: <b>1</b> shaped Internet, <b>2</b> unshaped Internet, <b>3</b> shaped direct network, <b>4</b> unshaped direct network, <b>5</b> RetroWeb BBS (also 202-555-0144).</p>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;margin-bottom:8px;">
+          <label>Unassigned serial numbers map to<br><input id="cfgSerialFallback" type="text" maxlength="64" placeholder="Leave empty to reject" style="width:100%"></label>
+          <label>Unassigned SIP numbers map to<br><input id="cfgSipFallback" type="text" maxlength="64" placeholder="Leave empty to reject" style="width:100%"></label>
+        </div>
+        <p>Enter a built-in or configured phone number, or leave empty to reject unassigned calls (NO CARRIER on serial, 404 on SIP). Existing number mappings always take priority; an unconfigured fallback destination also rejects the call.</p>
         <div style="overflow:auto;"><table class="win-table"><thead><tr><th>Number</th><th>Name</th><th>Destination</th><th>Address / Command</th><th>Actions</th></tr></thead><tbody id="phoneRoutesBody"></tbody></table></div>
         <div class="cat-save"><button class="win-btn primary save-sec" data-save="global" onclick="saveFromSection(this)" title="Save this category. RetroWeb keeps one settings document, so this commits every pending change on the page.">💾 Save<span class="dot"></span></button><span class="cat-save-hint">saves every RetroWeb setting</span></div>
       </div>
@@ -1641,6 +1646,8 @@ async function refreshStatus() {
   document.getElementById('cfgModemPort').value = st.settings.modem_serial_port || '';
   document.getElementById('cfgModemBaud').value = st.settings.modem_baud_rate || 115200;
   document.getElementById('cfgModemLinkProfile').value = st.settings.modem_link_profile ?? 'v90_56k';
+  document.getElementById('cfgSerialFallback').value = st.settings.dial_plan?.serial_fallback ?? '1';
+  document.getElementById('cfgSipFallback').value = st.settings.dial_plan?.sip_fallback ?? '';
   renderPhoneRoutes(st.settings.modem_custom_dials || []);
   loadSipControls(st);
 
@@ -2098,6 +2105,10 @@ async function saveGlobalSettings() {
   s.modem_serial_port = document.getElementById('cfgModemPort').value.trim();
   s.modem_baud_rate = parseInt(document.getElementById('cfgModemBaud').value || '115200', 10);
   s.modem_link_profile = document.getElementById('cfgModemLinkProfile').value;
+  s.dial_plan = {
+    serial_fallback: document.getElementById('cfgSerialFallback').value.trim(),
+    sip_fallback: document.getElementById('cfgSipFallback').value.trim()
+  };
   s.weather_city = document.getElementById('cfgWeatherCity').value.trim();
   var swf = document.getElementById('cfgWeatherFromIp'); if (swf) s.weather_from_ip = swf.checked;
   var stf = document.getElementById('cfgTrustForwarded'); if (stf) s.trust_forwarded_headers = stf.checked;
@@ -2562,6 +2573,8 @@ pub async fn handle_web_ui_or_api(
                 #[serde(default)]
                 modem_custom_dials: Option<Vec<DialProgramRoute>>,
                 #[serde(default)]
+                dial_plan: Option<IncomingDialFallbacks>,
+                #[serde(default)]
                 https_interception_enabled: bool,
                 #[serde(default = "default_https_sslv3_enabled")]
                 https_sslv3_enabled: bool,
@@ -2586,6 +2599,11 @@ pub async fn handle_web_ui_or_api(
                 sip_lines: Option<Vec<crate::config::SipLineSettings>>,
                 #[serde(default)]
                 modem_dsp: Option<crate::config::ModemDspSettings>,
+            }
+            #[derive(serde::Deserialize)]
+            struct IncomingDialFallbacks {
+                serial_fallback: Option<String>,
+                sip_fallback: Option<String>,
             }
             let inc = match serde_json::from_slice::<IncomingSettings>(&req.body) {
                 Ok(settings) => settings,
@@ -2696,6 +2714,14 @@ pub async fn handle_web_ui_or_api(
                 }
                 if let Some(loss) = inc.modem_loss_percent {
                     cur.modem_loss_percent = loss.min(10);
+                }
+                if let Some(fallbacks) = inc.dial_plan {
+                    if let Some(number) = fallbacks.serial_fallback {
+                        cur.dial_plan.serial_fallback = number.trim().chars().take(64).collect();
+                    }
+                    if let Some(number) = fallbacks.sip_fallback {
+                        cur.dial_plan.sip_fallback = number.trim().chars().take(64).collect();
+                    }
                 }
                 if let Some(mut routes) = inc.modem_custom_dials {
                     // Blank password keeps the stored one: passwords are
@@ -2971,6 +2997,9 @@ fn redact_settings(settings: &mut crate::config::RuntimeSettings) {
     // /_api/status already says whether one is set through auth_required.
     settings.admin_token_override = None;
     for route in &mut settings.modem_custom_dials {
+        route.sip_trunk.password.clear();
+    }
+    for route in &mut settings.dial_plan.routes {
         route.sip_trunk.password.clear();
     }
     for line in &mut settings.sip_lines {

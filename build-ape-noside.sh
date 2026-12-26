@@ -6,6 +6,11 @@
 #   ./build-ape.sh              # debug APE   -> target/ape/debug/retroweb.com + bin/retroweb.com
 #   ./build-ape.sh --release    # release APE -> target/ape/release/retroweb.com + bin/retroweb.com
 #   ./build-ape.sh --release --tiny
+# Sanitize before bootstrapping the SDK, compiling sidecars, or invoking Cargo.
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$HERE/tools/ape-clean-env.sh" || exit 1
+ape_clean_environment "${BASH_SOURCE[0]}" "$@"
+
 if [[ -e /proc/sys/fs/binfmt_misc/WSLInterop ]]; then
   sudo sh -c 'echo -1 > /proc/sys/fs/binfmt_misc/WSLInterop'
 fi
@@ -18,7 +23,6 @@ fi
 
 set -euo pipefail
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SDK_COMMIT="0e2d0a89f4c089c7f21377a9c7ce51a6e82c2791"
 SDK="${RUST_APE_HOME:-$HOME/.cache/retroweb-rust-ape-${SDK_COMMIT:0:12}}"
 SDK_REPO="${RUST_APE_REPO:-https://github.com/starccy/rust-ape.git}"

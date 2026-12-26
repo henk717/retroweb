@@ -9,6 +9,10 @@ CARGO_BUILD_JOBS=1 ./build-ape.sh --release
 The result is `bin/retroweb.com`. Without `--release`, the script makes a
 debug build at the same location. If an extractor does not preserve executable
 permissions, run `chmod +x build-ape.sh` or `bash build-ape.sh --release`.
+The APE build discards inherited compiler/linker flags and cross-toolchain
+overrides (including Conda's) before initializing the SDK. It preserves
+`PATH`, the SDK location, and `CARGO_BUILD_JOBS`; it does not change your
+interactive shell or Conda environment. Cosmopolitan supplies its own flags.
 
 The build host needs a Linux shell with `git`, a C compiler, `curl`, `unzip`,
 `patch`, `tar`, `xz`, `cmake`, `make`, `perl` and binutils (`ar`, `ranlib`).

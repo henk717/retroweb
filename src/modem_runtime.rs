@@ -421,6 +421,15 @@ fn handle_modem_byte(
             // table is RetroWeb 0.3.0's, so an upgrade never changes the
             // meaning of a number a caller already uses; the operator has to
             // ask for the SIP table explicitly.
+            let Some(destination) = dial_plan.serial_number(routes, &number) else {
+                tracing::info!(dial = %number, "unassigned serial dial number rejected");
+                let _ = port.write_all(&engine.incoming_result(3)).and_then(|()| port.flush());
+                return true;
+            };
+            if destination != number {
+                tracing::info!(dial = %number, destination, "serial dial fallback");
+            }
+            let number = destination.to_owned();
             let planned = dial_plan.resolve(&number);
             let explicit = dial_plan.explicit_route(&number);
             // DTR can pulse or stay low during Windows PPP setup; do not treat
@@ -527,9 +536,8 @@ fn handle_modem_byte(
                     Err(err) => tracing::warn!(dial = %number, %err, "outbound SIP call failed"),
                 }
             } else {
-                // Everything else is a PPP session. Dial 1 and the
-                // unconfigured numbers use the shaped proxy profile; the
-                // table decides the rest.
+                // The effective extension determines the PPP profile,
+                // including the hybrid behavior of extensions 1 and 2.
                 let profile = match planned {
                     Some(DialKind::Ppp(profile)) => profile,
                     _ => crate::dial_plan::PppProfile::full_shaped(),

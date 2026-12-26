@@ -425,6 +425,13 @@ byte-for-byte stock image is upgraded; customized artwork is preserved.
 
 In Studio, open **Proxy & Vintage Setup → Phone Numbers** to add, edit, or delete a dial number. Select a Telnet host and optional port (default 23), an interactive console command (Windows 10 1809+ or Linux, ANSI/CP437 terminal, 80x25), or a host program using stdin/stdout pipes. On Windows console mode runs an executable with arguments directly; on Linux it runs a shell command. Commands run with RetroWeb’s user permissions. The Telnet connection is unencrypted. Changes restart the virtual modem and disconnect the current call. Built-in numbers 1–5 and the BBS aliases remain reserved. Existing custom program routes are preserved. While online, pause for at least one second, type `+++` without Enter, and pause another second to enter modem command mode; then use `ATH` or `ATZ` to hang up, or `ATO` to return online. For text/console calls a virtual null-modem can also disconnect when the caller drops DTR if its driver maps that signal to the RetroWeb port’s DSR; unsupported or permanently low DSR is ignored. PPP uses LCP termination/timeout instead because some PPP dialers toggle DTR during setup.
 
+Unassigned dial numbers can be redirected in **Phone Numbers** using separate
+serial and SIP fallback boxes. The defaults are serial `1` (shaped PPP) and
+SIP empty (404). For example, setting the SIP fallback to `1` lets an ATA caller
+dial an otherwise unassigned number such as `345847` to reach extension 1.
+Known built-in and custom numbers are unaffected. A blank or unassigned
+fallback destination rejects the call; a fallback is followed only once.
+
 ### SIP modem speeds
 
 **Automatic** detects RetroWeb Native and then offers V.92 (up to 56,000

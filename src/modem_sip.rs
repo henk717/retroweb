@@ -514,6 +514,22 @@ impl SipCallHandler for SipModemHandler {
             Ok(settings) => settings.clone(),
             Err(_) => { let _ = call.respond(503); return; }
         };
+        // Resolve an unassigned SIP number before ringing, taking off-hook,
+        // starting a modem or opening an outbound SIP leg. Only a configured
+        // external line may specify a serial device directly.
+        let number = if self.fixed_number.as_deref().is_some_and(crate::modem_inbound::looks_like_serial_target) {
+            number
+        } else {
+            let Some(destination) = settings.dial_plan.sip_number(&settings.modem_custom_dials, &number) else {
+                tracing::info!(dial = %number, "unassigned SIP dial number rejected");
+                let _ = call.respond(404);
+                return;
+            };
+            if destination != number {
+                tracing::info!(dial = %number, destination, "SIP dial fallback");
+            }
+            destination.to_owned()
+        };
         // A serial device is always chosen by the trusted phone book, not
         // by the SIP Request-URI itself. External lines resolve the attached
         // internal extension in precisely the same way. Retain the former
@@ -2435,7 +2451,7 @@ mod tests {
         let state = AppState::new(&cfg, reqwest::Client::new()).unwrap();
         let dsp = ModemDspSettings { enabled: false, ..Default::default() };
         let handler = SipModemHandler::new(
-            state, dsp, dir.clone(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080), None,
+            Arc::clone(&state), dsp, dir.clone(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080), None,
         );
         let mut server = SipServer::start(SipServerConfig {
             bind_address: "127.0.0.1:0".parse().unwrap(),
@@ -2453,6 +2469,22 @@ mod tests {
             assert!(message.contains("503") || (matches!(number, "3" | "4") && message.contains("486")),
                 "number {number} did not reach its local handler: {message}");
         }
+        let call_unknown = || {
+            let mut client = SipClient::new(SipClientConfig {
+                server: format!("127.0.0.1:{}", server.local_port()).parse().unwrap(),
+                domain: "127.0.0.1".into(), response_timeout: Duration::from_secs(3),
+                ..Default::default()
+            }).unwrap();
+            let Err(err) = client.call("345847", &AtomicBool::new(false)) else {
+                panic!("disabled DSP answered unknown number");
+            };
+            err.to_string()
+        };
+        assert!(call_unknown().contains("404"));
+        state.settings.try_write().unwrap().dial_plan.sip_fallback = "1".into();
+        assert!(call_unknown().contains("503"));
+        state.settings.try_write().unwrap().dial_plan.sip_fallback = "999".into();
+        assert!(call_unknown().contains("404"));
         server.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
