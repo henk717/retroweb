@@ -41,6 +41,8 @@ pub struct HayesCommandEngine {
     line: Vec<u8>,
     last_line: Vec<u8>,
     echo: bool,
+    // An explicit E0/E1 command takes precedence over bare-AT auto-detection.
+    echo_explicit: bool,
     quiet: bool,
     verbose: bool,
     x_result: u8,
@@ -91,6 +93,7 @@ impl Default for HayesCommandEngine {
             // Dialers that require silent commands can use E0. Online data is
             // handled separately and is never echoed by the command engine.
             echo: true,
+            echo_explicit: false,
             quiet: false,
             verbose: true,
             x_result: 4,
@@ -181,6 +184,13 @@ impl HayesCommandEngine {
         if commands.len() < 2 || !commands[..2].eq_ignore_ascii_case(b"AT") {
             return self.result(4, None);
         }
+        // Old Windows dialers probe with bare AT and can retry indefinitely
+        // if command echo is enabled. Keep the first command's character
+        // echo, but make subsequent probes silent unless E1 was requested.
+        // Do not change echo on dial, query or initialization commands.
+        if commands.eq_ignore_ascii_case(b"AT") && !self.echo_explicit {
+            self.echo = false;
+        }
         let mut i = 2usize;
         let mut action = None;
         let mut error = false;
@@ -232,7 +242,10 @@ impl HayesCommandEngine {
                     i += 1;
                     let value = read_optional_digit(commands, &mut i).unwrap_or(0);
                     match c {
-                        b'E' => self.echo = value != 0,
+                        b'E' => {
+                            self.echo = value != 0;
+                            self.echo_explicit = true;
+                        }
                         b'Q' => self.quiet = value != 0,
                         b'V' => self.verbose = value != 0,
                         b'X' => self.x_result = value.min(4),
@@ -553,6 +566,7 @@ mod tests {
         let mut modem = HayesCommandEngine::default();
         assert!(modem.echo_enabled());
         assert_eq!(run(&mut modem, "AT").bytes, b"\r\nOK\r\n");
+        assert!(!modem.echo_enabled());
     }
 
     #[test]
@@ -794,15 +808,37 @@ mod tests {
     }
 
     #[test]
+    fn bare_at_probe_disables_default_echo_for_retries() {
+        let mut modem = HayesCommandEngine::default();
+        assert_eq!(serial_command(&mut modem, b"at\r"), b"at\r\nOK\r\n");
+        assert!(!modem.echo_enabled());
+        for _ in 0..3 {
+            assert_eq!(serial_command(&mut modem, b"AT\r"), b"\r\nOK\r\n");
+        }
+        assert_eq!(serial_command(&mut modem, b"ATI0\r"), b"28800\r\n\r\nOK\r\n");
+    }
+
+    #[test]
+    fn only_bare_at_disables_default_echo() {
+        let mut modem = HayesCommandEngine::default();
+        assert_eq!(serial_command(&mut modem, b"ATS0=0\r"), b"ATS0=0\r\nOK\r\n");
+        assert!(modem.echo_enabled());
+        assert_eq!(serial_command(&mut modem, b"ATDT1\r"), b"ATDT1\r\n");
+        assert!(modem.echo_enabled());
+    }
+
+    #[test]
     fn serial_echo_can_be_disabled_and_restored() {
         let mut modem = HayesCommandEngine::default();
-        assert_eq!(serial_command(&mut modem, b"AT\r"), b"AT\r\nOK\r\n");
         assert_eq!(serial_command(&mut modem, b"ATE0\r"), b"ATE0\r\nOK\r\n");
         assert!(!modem.echo_enabled());
         assert_eq!(serial_command(&mut modem, b"AT\r"), b"\r\nOK\r\n");
         assert_eq!(serial_command(&mut modem, b"ATE1\r"), b"\r\nOK\r\n");
         assert!(modem.echo_enabled());
-        assert_eq!(serial_command(&mut modem, b"AT\r"), b"AT\r\nOK\r\n");
+        for _ in 0..3 {
+            assert_eq!(serial_command(&mut modem, b"AT\r"), b"AT\r\nOK\r\n");
+            assert!(modem.echo_enabled());
+        }
     }
 
     #[test]
@@ -813,7 +849,10 @@ mod tests {
             assert!(!modem.echo_enabled());
             assert_eq!(serial_command(&mut modem, reset), b"\r\nOK\r\n");
             assert!(modem.echo_enabled());
+            assert_eq!(serial_command(&mut modem, b"AT\r"), b"AT\r\nOK\r\n");
+            assert!(!modem.echo_enabled());
         }
+        serial_command(&mut modem, b"ATE1\r");
         assert_eq!(serial_command(&mut modem, b"AT&FE0V0\r"), b"AT&FE0V0\r\n0\r");
         assert!(!modem.echo_enabled());
         assert_eq!(serial_command(&mut modem, b"AT\r"), b"0\r");
