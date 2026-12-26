@@ -290,6 +290,12 @@ impl RtpEndpoint {
         self.source_wait_started = None;
     }
 
+    /// Repeated SDP (e.g. 183 followed by 200) must not reset a working
+    /// symmetric RTP latch just as the destination starts its answer tone.
+    pub fn update_remote(&mut self, address: SocketAddrV4) {
+        if self.remote_address != Some(address) { self.set_remote(address); }
+    }
+
     /// Enable controlled symmetric RTP for a known signalling peer.
     pub fn enable_nat_traversal(&mut self, peer: Ipv4Addr) {
         self.nat_peer = Some(peer);
@@ -371,6 +377,16 @@ impl RtpEndpoint {
 
     /// Receive one RTP packet, skipping unrelated media without ending the drain.
     pub fn recv(&mut self) -> io::Result<Option<RtpPacket>> {
+        self.recv_validated(None)
+    }
+
+    /// The original datagram, after the same RTP/source validation as recv().
+    pub fn recv_raw(&mut self) -> io::Result<Option<Vec<u8>>> {
+        let mut raw = Vec::new();
+        Ok(self.recv_validated(Some(&mut raw))?.map(|_| raw))
+    }
+
+    fn recv_validated(&mut self, raw: Option<&mut Vec<u8>>) -> io::Result<Option<RtpPacket>> {
         let mut buffer = [0u8; 2048];
         for _ in 0..64 {
             match self.socket.recv_from(&mut buffer) {
@@ -397,6 +413,7 @@ impl RtpEndpoint {
                     }
                     if self.accept_source(addr, Instant::now()) {
                         self.observe_nat_source(addr, &packet);
+                        if let Some(raw) = raw { raw.extend_from_slice(&buffer[..len]); }
                         return Ok(Some(packet));
                     }
                 }
@@ -427,9 +444,11 @@ impl RtpEndpoint {
     /// is not one of those.
     pub fn send_raw(&mut self, packet: &[u8]) -> io::Result<()> {
         let destination = self
-            .remote_address
+            .nat_destination.or(self.remote_address)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no RTP peer address"))?;
-        self.socket.send_to(packet, destination).map(|_| ())
+        let result = self.socket.send_to(packet, destination);
+        if result.is_ok() { self.arrival.sent += 1; }
+        result.map(|_| ())
     }
 
     /// Set the read timeout used by `recv`.
@@ -545,7 +564,7 @@ fn bind_in_range(
 }
 
 /// Generate a random RTP synchronisation source.
-pub(crate) fn generate_ssrc() -> u32 {
+fn generate_ssrc() -> u32 {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -649,6 +668,41 @@ mod tests {
         assert_eq!(packet.payload, vec![0x55;160]);
         endpoint.set_remote(advertised);
         assert!(endpoint.nat_destination.is_none());
+    }
+
+    #[test]
+    fn raw_rtp_relay_preserves_datagram_and_uses_validated_nat_destination() {
+        let caller = UdpSocket::bind("127.0.0.1:0").unwrap();
+        caller.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let wrong_port = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(advertised) = wrong_port.local_addr().unwrap() else { panic!() };
+        let mut endpoint = RtpEndpoint::bind(&RtpEndpointConfig {
+            advertise_address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            port_range_start: 46251, port_range_end: 46299, ..Default::default()
+        }).unwrap();
+        endpoint.set_remote(advertised);
+        endpoint.enable_nat_traversal(Ipv4Addr::LOCALHOST);
+        endpoint.set_receive_payload(0);
+        endpoint.start_playout();
+        endpoint.source_wait_started = Some(Instant::now() - Duration::from_millis(250));
+        for seq in 0..3 {
+            // Header includes CSRC, extension and padding; reserializing the
+            // parsed packet would lose them and corrupt the padding bit.
+            let mut raw = build_g711(0, seq, 160 * u32::from(seq), 42, true, &[0x7f; 160]);
+            raw[0] = 0xb1;
+            raw.splice(12..12, [0, 0, 0, 9, 0xbe, 0xde, 0, 1, 0x11, 0x22, 0, 0]);
+            raw.extend_from_slice(&[0, 2]);
+            caller.send_to(&raw, endpoint.advertised()).unwrap();
+            assert_eq!(endpoint.recv_raw().unwrap(), Some(raw.clone()));
+            if seq == 2 {
+                endpoint.update_remote(advertised);
+                endpoint.send_raw(&raw).unwrap();
+                let mut buf = [0; 2048];
+                let (len, from) = caller.recv_from(&mut buf).unwrap();
+                assert_eq!(&buf[..len], raw.as_slice());
+                assert_eq!(from, SocketAddr::V4(endpoint.advertised()));
+            }
+        }
     }
 
     #[test]

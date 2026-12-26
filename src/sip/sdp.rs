@@ -98,36 +98,35 @@ impl SdpSession {
         self.media.iter().find(|m| m.media.eq_ignore_ascii_case("audio"))
     }
 
+    /// Static G.711 formats that can be relayed verbatim, without a codec
+    /// conversion or payload-type rewrite. Do not accept a mismatched rtpmap.
+    pub fn static_g711(&self) -> Vec<u8> {
+        let Some(media) = self.audio_media() else { return Vec::new(); };
+        if media.port == 0 || !media.protocol.eq_ignore_ascii_case("RTP/AVP") {
+            return Vec::new();
+        }
+        let mut codecs = Vec::new();
+        for &pt in &media.formats {
+            let expected = match pt { 0 => "PCMU/8000", 8 => "PCMA/8000", _ => continue };
+            if !codecs.contains(&pt) && media.rtpmap.iter().find(|(p, _)| *p == pt)
+                .map_or(true, |(_, name)| name.eq_ignore_ascii_case(expected) ||
+                    name.eq_ignore_ascii_case(&format!("{expected}/1")))
+            {
+                codecs.push(pt);
+            }
+        }
+        codecs
+    }
+
     /// The RTP payload type to use for audio.
     ///
     /// G.711 is mandatory for dial-up modem audio: the carrier must carry the
     /// tones untouched, so a transcoded or compressed codec is rejected.
     pub fn audio_payload(&self) -> Option<u8> {
-        let media = self.audio_media()?;
-        // Honour the offerer's preference order: RFC 3264 says the m-line
-        // formats are listed most-preferred first. For each format in that
-        // order, accept static G.711 directly or a dynamic PT whose rtpmap
-        // names PCMU/PCMA. Answering anything but the preferred codec makes
-        // the far-side SBC transcode and wrecks modem training.
-        for pt in &media.formats {
-            if *pt == PAYLOAD_PCMU || *pt == PAYLOAD_PCMA {
-                return Some(*pt);
-            }
-            if let Some((_, name)) = media.rtpmap.iter().find(|(p, _)| p == pt) {
-                let upper = name.to_ascii_uppercase();
-                if upper.starts_with("PCMU") || upper.starts_with("PCMA") {
-                    return Some(*pt);
-                }
-            }
-        }
-        // Fall back to any dynamic PCMU/PCMA declared in an rtpmap.
-        for (pt, name) in &media.rtpmap {
-            let upper = name.to_ascii_uppercase();
-            if upper.starts_with("PCMU") || upper.starts_with("PCMA") {
-                return Some(*pt);
-            }
-        }
-        None
+        // Both existing modem endpoints and the passthrough relay use the
+        // static G.711 IDs. Dynamic mappings need explicit mapping support
+        // on both legs before they can safely be used.
+        self.static_g711().first().copied()
     }
 
     /// True when the description advertises G.711 in either A-law or mu-law.
@@ -173,6 +172,21 @@ impl SdpSession {
                         session.session_name = Some(value.to_string());
                     }
                     if kind == b'a' {
+                        if let Some(media) = current.as_mut() {
+                            if let Some((attribute, dest)) = if let Some(value) = value.strip_prefix("rtpmap:") {
+                                Some((value, &mut media.rtpmap))
+                            } else if let Some(value) = value.strip_prefix("fmtp:") {
+                                Some((value, &mut media.fmtp))
+                            } else {
+                                None
+                            } {
+                                if let Some((pt, name)) = attribute.split_once(char::is_whitespace) {
+                                    if let Ok(pt) = pt.parse::<u8>() {
+                                        dest.push((pt, name.trim().to_owned()));
+                                    }
+                                }
+                            }
+                        }
                         match value {
                             "sendrecv" => {
                                 if let Some(media) = current.as_mut() {
@@ -241,11 +255,15 @@ impl SdpSession {
     pub fn to_text(&self) -> String {
         let mut out = String::new();
         out.push_str("v=0\r\n");
-        out.push_str("o=- 0 0 IN IP4 127.0.0.1\r\n");
+        // The socket's advertised address is part of the offer/answer.
+        // Hardcoding loopback here made the outbound INVITE ask a remote
+        // provider to send RTP to its own host instead of RetroWeb.
+        let connection = self.connection.as_deref().unwrap_or("IN IP4 127.0.0.1");
+        out.push_str(&format!("o=- 0 0 {connection}\r\n"));
         out.push_str("s=-");
         out.push_str(self.session_name.as_deref().unwrap_or(""));
         out.push_str("\r\n");
-        out.push_str("c=IN IP4 127.0.0.1\r\n");
+        out.push_str(&format!("c={connection}\r\n"));
         out.push_str("t=0 0\r\n");
         for media in &self.media {
             out.push_str(&format!("m={} {} {} ", media.media, media.port, media.protocol));
@@ -280,6 +298,14 @@ impl SdpSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn passthrough_offers_only_actual_static_g711_formats() {
+        let sdp = SdpSession::parse(b"v=0\r\nm=audio 4000 RTP/AVP 18 8 0 101 8\r\na=rtpmap:8 PCMA/8000\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/8000\r\n").unwrap();
+        assert_eq!(sdp.static_g711(), vec![8, 0]);
+        let sdp = SdpSession::parse(b"v=0\r\nm=audio 4000 RTP/AVP 0 96\r\na=rtpmap:0 PCMA/8000\r\na=rtpmap:96 PCMU/8000\r\n").unwrap();
+        assert!(sdp.static_g711().is_empty());
+    }
+
     use super::*;
 
     #[test]
@@ -287,9 +313,12 @@ mod tests {
         let offer = SdpSession::audio(PAYLOAD_PCMU, 4000, "192.0.2.5");
         let text = offer.to_text();
         assert!(text.contains("m=audio 4000 RTP/AVP 0"));
+        assert!(text.contains("o=- 0 0 IN IP4 192.0.2.5\r\n"));
+        assert!(text.contains("c=IN IP4 192.0.2.5\r\n"));
         assert!(text.contains("a=rtpmap:0 PCMU/8000"));
         let parsed = SdpSession::parse(text.as_bytes()).unwrap();
         assert_eq!(parsed.audio_payload(), Some(PAYLOAD_PCMU));
+        assert_eq!(parsed.connection_address().as_deref(), Some("192.0.2.5"));
         assert!(parsed.has_g711());
     }
 

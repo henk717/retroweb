@@ -492,14 +492,15 @@ transcode, so a caller and a destination that cannot agree on G.711 mu-law
 or A-law will not work, just as between two ordinary SIP proxies. The
 bridge ends as soon as either side hangs up, and clears down both.
 
-Choosing by transport rather than by number is deliberate. One number could
-not serve both shapes without the negotiated codec silently deciding which
-one a caller actually got.
+Only SIP-mapped numbers use passthrough. Internal numbers (including 1–5)
+and local service or serial-device destinations retain the existing answering
+modem behavior. Serial-originated calls are unchanged.
 
-A SIP call to a number that has no VoIP destination is refused with `404
-Not Found` rather than answered by a modem emulation the caller is not
-expecting. Serial behaviour is unchanged: a call on a serial port is always
-the DSP-emulated modem.
+The bridge relays early media (including in-band ringing) and confirmed
+media in both directions. It negotiates a common static G.711 codec across
+both legs and refuses incompatible media rather than transcoding. RTP
+datagrams retain their original payload, sequence, timestamp and SSRC;
+RetroWeb does not inject synthetic audio or apply a playout buffer.
 
 ### Answer incoming SIP calls on a serial port
 

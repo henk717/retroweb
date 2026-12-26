@@ -205,7 +205,25 @@ impl SipClient {
         self.call_with_progress(target, stop, None)
     }
 
-    pub fn call_with_progress(&mut self, target: &str, stop: &AtomicBool, mut progress: Option<&mut dyn FnMut(Option<&super::rtp::RtpPacket>)>) -> io::Result<OutboundCall> {
+    pub fn call_with_progress(&mut self, target: &str, stop: &AtomicBool, progress: Option<&mut dyn FnMut(Option<&super::rtp::RtpPacket>)>) -> io::Result<OutboundCall> {
+        self.call_impl(target, stop, progress, None, false, None)
+    }
+
+    /// The caller's actual G.711 offer constrains the outbound offer.
+    /// The relay gets access to the media socket as soon as early SDP arrives.
+    pub fn call_passthrough(
+        &mut self, target: &str, stop: &AtomicBool, codecs: &[u8],
+        nat_traversal: bool, relay: &mut dyn FnMut(&mut RtpEndpoint, u8),
+    ) -> io::Result<OutboundCall> {
+        self.call_impl(target, stop, None, Some(codecs), nat_traversal, Some(relay))
+    }
+
+    fn call_impl(
+        &mut self, target: &str, stop: &AtomicBool,
+        mut progress: Option<&mut dyn FnMut(Option<&super::rtp::RtpPacket>)>,
+        codecs: Option<&[u8]>, nat_traversal: bool,
+        mut relay: Option<&mut dyn FnMut(&mut RtpEndpoint, u8)>,
+    ) -> io::Result<OutboundCall> {
         // Choose the media address the far end can actually reach. With no
         // explicit setting, prefer a real local interface on the SIP
         // server's own subnet: the server is the far end of this call, so
@@ -227,6 +245,11 @@ impl SipClient {
             read_timeout: Duration::from_millis(20),
         };
         let mut media = RtpEndpoint::bind(&rtp_config)?;
+        if nat_traversal {
+            if let SocketAddr::V4(peer) = self.config.server {
+                media.enable_nat_traversal(*peer.ip());
+            }
+        }
         // A socket bound to 0.0.0.0 cannot discover its own address;
         // advertise the interface the signalling socket resolves to, or the
         // peer sends its audio nowhere and the modems never train.
@@ -249,13 +272,19 @@ impl SipClient {
         let offer_payload = if self.config.alaw { 8u8 } else { 0u8 };
         // Offer both G.711 laws (preferred first) so either-law SBCs can
         // pick one; the answer decides the law actually used.
-        let sdp = SdpSession::audio_dual(offer_payload, media.port(), &media_ip);
+        let sdp = match codecs {
+            Some([pt]) if matches!(*pt, 0 | 8) => SdpSession::audio(*pt, media.port(), &media_ip),
+            Some([first, second]) if matches!((*first, *second), (0, 8) | (8, 0)) =>
+                SdpSession::audio_dual(*first, media.port(), &media_ip),
+            Some(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "no supported G.711 offer")),
+            None => SdpSession::audio_dual(offer_payload, media.port(), &media_ip),
+        };
 
         self.branch = format!("z9hG4bK{}", unique_token());
         let mut invite_cseq = self.cseq;
         let mut invite = self.build_invite(&invite_uri, sdp.to_text().into_bytes());
         let mut cancel = self.build_cancel(&invite, &invite_uri, invite_cseq);
-        let mut response = self.send_invite(&mut invite, &cancel, stop, &mut media, &mut progress)?;
+        let mut response = self.send_invite(&mut invite, &cancel, stop, &mut media, &mut progress, codecs, &mut relay)?;
 
         if matches!(response.status, Some(401) | Some(407)) {
             // Most providers challenge INVITE as well as REGISTER. Ask once
@@ -271,7 +300,7 @@ impl SipClient {
                     "the SIP server rejected the call credentials",
                 ));
             }
-            response = self.send_invite(&mut invite, &cancel, stop, &mut media, &mut progress)?;
+            response = self.send_invite(&mut invite, &cancel, stop, &mut media, &mut progress, codecs, &mut relay)?;
         }
 
         let status = response.status.ok_or_else(|| {
@@ -282,7 +311,7 @@ impl SipClient {
         })?;
         if !(200..=299).contains(&status) {
             return Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
+                if codecs.is_some() && status == 488 { io::ErrorKind::InvalidData } else { io::ErrorKind::ConnectionRefused },
                 format!("SIP call rejected with {status} {}", reason_phrase(status)),
             ));
         }
@@ -301,13 +330,16 @@ impl SipClient {
                     });
                 let remote = SocketAddrV4::new(address, port);
                 tracing::info!(%remote, "the far end's RTP address from the SDP");
-                media.set_remote(remote);
+                if codecs.is_some() { media.update_remote(remote); } else { media.set_remote(remote); }
             }
         }
-        let payload_type = answer
+        let strict_payload = codecs.and_then(|offered| {
+            answer.as_ref()?.static_g711().into_iter().find(|pt| offered.contains(pt))
+        });
+        let payload_type = strict_payload.or_else(|| answer
             .as_ref()
             .and_then(|answer| answer.audio_payload())
-            .filter(|payload| matches!(payload, 0 | 8))
+            .filter(|payload| matches!(payload, 0 | 8)))
             .unwrap_or(offer_payload);
         // Which law this leg will actually carry. A bridging provider that puts
         // the two legs on different laws delivers untranscoded audio, so this
@@ -354,6 +386,10 @@ impl SipClient {
             ack,
             invite_cseq,
         };
+        if codecs.is_some() && strict_payload.is_none() {
+            let _ = self.hangup(&call);
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "destination did not negotiate a common G.711 codec"));
+        }
         if self.cancelled_invite || stop.load(Ordering::Acquire) {
             self.hangup(&call)?;
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled SIP dialog cleared"));
@@ -408,27 +444,38 @@ impl SipClient {
         stop: &AtomicBool,
         media: &mut RtpEndpoint,
         progress: &mut Option<&mut dyn FnMut(Option<&super::rtp::RtpPacket>)>,
+        codecs: Option<&[u8]>,
+        relay: &mut Option<&mut dyn FnMut(&mut RtpEndpoint, u8)>,
     ) -> io::Result<SipMessage> {
-        let mut early = false;
+        let mut early = None;
         let mut early_sdp = None;
         let server = self.config.server;
         let mut tick = |response: Option<&SipMessage>| {
             if let Some(response) = response {
                 if let Some(sdp) = SdpSession::parse(&response.body) {
-                    if let (Some(port), Some(pt)) = (sdp.audio_port(), sdp.audio_payload()) {
+                    let selected = match codecs {
+                        Some(offered) => sdp.static_g711().into_iter().find(|pt| offered.contains(pt)),
+                        None => sdp.audio_payload(),
+                    };
+                    if let (Some(port), Some(pt)) = (sdp.audio_port(), selected) {
                         if port != 0 && matches!(pt, 0 | 8) {
                             let ip = sdp.connection_address().and_then(|v| v.parse::<std::net::Ipv4Addr>().ok()).filter(|v| !v.is_unspecified()).unwrap_or_else(|| match server { SocketAddr::V4(v) => *v.ip(), _ => std::net::Ipv4Addr::LOCALHOST });
-                            media.set_remote(SocketAddrV4::new(ip, port));
+                            let remote = SocketAddrV4::new(ip, port);
+                            if codecs.is_some() { media.update_remote(remote); } else { media.set_remote(remote); }
                             media.set_receive_payload(pt);
                             media.start_playout();
-                            early = true;
+                            early = Some(pt);
                             early_sdp = Some(response.body.clone());
                         }
                     }
                 }
             } else {
-                let packet = if early { media.recv().ok().flatten() } else { None };
-                if let Some(play) = progress.as_mut() { play(packet.as_ref()); }
+                if let Some(bridge) = relay.as_mut() {
+                    if let Some(pt) = early { bridge(media, pt); }
+                } else if let Some(play) = progress.as_mut() {
+                    let packet = if early.is_some() { media.recv().ok().flatten() } else { None };
+                    play(packet.as_ref());
+                }
             }
         };
         let result = self.send_request_progress(invite, "INVITE", Some(stop), Some(&mut tick));

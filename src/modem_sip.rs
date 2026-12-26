@@ -8,10 +8,11 @@
 //!   turning the analog line into SIP. The modem behind the terminal then
 //!   dials a number and RetroWeb's modem answers it.
 //!
-//! For the SIP path RetroWeb runs a real modem: the DSP in
-//! `crate::modem_dsp` answers the tones, demodulates the caller's data and
-//! hands the octets to the same PPP, proxy and BBS services the serial path
-//! uses. Nothing about the data path is duplicated.
+//! For a local service the DSP in `crate::modem_dsp` answers the tones,
+//! demodulates the caller's data and hands the octets to the same PPP,
+//! proxy and BBS services the serial path uses. A SIP-mapped destination
+//! instead relays G.711 media directly between the caller and destination,
+//! leaving the caller's own modem in charge of modulation.
 //!
 //! The SIP transaction state and the modem line state are kept apart on
 //! purpose. A call can be confirmed while the modem is still negotiating,
@@ -540,26 +541,14 @@ impl SipCallHandler for SipModemHandler {
             return;
         }
 
-        // A call that arrives over SIP is passed through, and a call that
-        // arrives on a serial port is answered by the modem DSP. The choice
-        // is the transport, never the number: a SIP caller is expected to
-        // carry the modem itself, so RetroWeb joins the two legs at the audio
-        // and never demodulates. Branch before the DSP is required, because
-        // this shape needs no DSP and must work on a host that has none
-        // installed.
-        if let Some(route) = passthrough_route(&settings, &number) {
-            self.handle_passthrough(call, &settings, &route, &number);
-            return;
+        // A mapped SIP destination is handled above the modem layer.
+        // All other numbers keep the existing local modem/service path.
+        if serial.is_none() {
+            if let Some(route) = passthrough_route(&settings, &number) {
+                self.handle_passthrough(call, &settings, &route, &number);
+                return;
+            }
         }
-        // No VoIP destination for this number, so there is nothing to pass
-        // the call on to. Say so rather than quietly answering it with a
-        // modem emulation the caller is not expecting.
-        tracing::info!(
-            call_id = %call.call_id,
-            number = %number,
-            "no VoIP destination is configured for this number, and SIP calls are passed through rather than answered by the modem"
-        );
-        let _ = call.respond(404);
 
         let Some(program) = self.dsp_program() else {
             tracing::warn!(
@@ -1820,45 +1809,29 @@ pub(crate) fn run_sip_dial(
     Ok(())
 }
 
-/// How long a passthrough leg may go without a single RTP packet before it
-/// is taken as dead.
-///
-/// A modem that has nothing to say can go quiet for a while, so this is
-/// deliberately much longer than any plausible pause in a real call, and
-/// well inside the interval at which a SIP session expires without a
-/// re-INVITE. It exists only so that a far end which vanished without a BYE
-/// — a dropped VPN, a crashed softphone, a provider that gave up mid-call —
-/// cannot leave the call, and the inbound leg parked behind it, alive
-/// forever.
-///
-/// It is counted from the later of the two legs, not per leg. A modem that
-/// has trained and is sitting idle genuinely transmits nothing, so a leg
-/// with no inbound traffic is not by itself evidence the call has died; if
-/// the other leg is still carrying packets the bridge is plainly working,
-/// and tearing it down would drop a live call. Only when *both* directions
-/// have gone silent does the call count as lost.
+/// Bound the lifetime of an abandoned call with no SIP BYE. A live call
+/// is not discarded merely because one leg is temporarily silent; both
+/// directions must stop delivering RTP for this entire interval.
 const PASSTHROUGH_MEDIA_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Bridge two SIP dialogs by copying RTP payloads between them: a plain
-/// call passthrough, with no modem emulation anywhere in the path.
-///
-/// This is the other half of RetroWeb's VoIP support. The modem DSP dial
-/// ([`run_sip_dial`]) puts a RetroWeb modem on the outbound leg, so the
-/// caller needs nothing but a phone number. Here the caller *is* the modem:
-/// an external phone or modem dials one of RetroWeb's numbers, RetroWeb
-/// places the outbound VoIP call, and the two legs are joined at the audio.
-/// The client does the modulation on its side and RetroWeb carries the
-/// samples, which is what makes a real modem, an adapter or a softphone on
-/// the caller's side reach a number in the phone book.
-///
-/// The copy is deliberately dumb. Payload bytes cross unchanged, so the
-/// codec the caller offered is the codec the destination hears, and RetroWeb
-/// never transcodes, resamples, paces or fills. The one thing it does add is
-/// a bare RTP header on an inbound packet that arrived without one, because
-/// a caller whose audio reaches a modem has to be clocked: without a
-/// sequence number the far end's jitter buffer discards everything.
-///
-/// Returns as soon as either leg clears down, and ends both.
+/// Relay a bounded batch of original RTP datagrams without reconstructing
+/// headers, changing the sample clock, or altering any G.711 bytes.
+fn relay_rtp(
+    source: &mut crate::sip::media::RtpEndpoint,
+    destination: &mut crate::sip::media::RtpEndpoint,
+) -> io::Result<u64> {
+    let mut count = 0;
+    for _ in 0..64 {
+        let Some(packet) = source.recv_raw()? else { break; };
+        destination.send_raw(&packet)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Bridge a mapped SIP destination, including two-way early media before
+/// the far end answers. The endpoints must agree on one static G.711 law;
+/// a codec mismatch is a failed call, never a payload relabel/transcode.
 pub(crate) fn run_sip_passthrough(
     inbound: &mut SipCall,
     context: &SipDialContext,
@@ -1867,291 +1840,120 @@ pub(crate) fn run_sip_passthrough(
     trunk: Option<&crate::config::SipTrunkSettings>,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
-    let (dial_target, config) = originate_config(context, target, trunk)?;
-    let mut client = SipClient::new(config)?;
-    // No dialpad and no ringback: nothing here is audible to anybody on the
-    // RetroWeb host, and the caller's own progress tones come from its side
-    // of the audio path.
-    let mut outbound = match client.call_with_progress(&dial_target, stop, None) {
+    let codecs = inbound.offered_g711.clone();
+    if codecs.is_empty() {
+        inbound.respond(488)?;
+        anyhow::bail!("the passthrough caller did not offer static G.711");
+    }
+    let (dial_target, config) = match originate_config(context, target, trunk) {
+        Ok(route) => route,
+        Err(err) => { inbound.respond(480)?; return Err(err); }
+    };
+    let mut client = match SipClient::new(config) {
+        Ok(client) => client,
+        Err(err) => { inbound.respond(480)?; return Err(err.into()); }
+    };
+    inbound.media.start_playout();
+    let mut early_pt = None;
+    let mut early_error = None;
+    let mut forward_in = 0u64;
+    let mut forward_out = 0u64;
+    let mut early = |media: &mut crate::sip::media::RtpEndpoint, pt: u8| {
+        if early_error.is_some() { return; }
+        let result = (|| -> io::Result<()> {
+            match early_pt {
+                None => {
+                    inbound.payload_type = pt;
+                    inbound.media.set_receive_payload(pt);
+                    inbound.respond_audio(183)?;
+                    early_pt = Some(pt);
+                }
+                Some(previous) if previous != pt => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "destination changed early media codec"));
+                }
+                _ => {}
+            }
+            forward_in += relay_rtp(&mut inbound.media, media)?;
+            forward_out += relay_rtp(media, &mut inbound.media)?;
+            Ok(())
+        })();
+        if let Err(err) = result { early_error = Some(err); }
+    };
+    let result = client.call_passthrough(
+        &dial_target, stop, &codecs, context.sip.nat_traversal, &mut early,
+    );
+    let mut outbound = match result {
         Ok(call) => call,
         Err(err) => {
-            tracing::warn!(
-                number,
-                target = %dial_target,
-                %err,
-                "the passthrough destination could not be reached"
-            );
-            let _ = inbound.respond(480);
+            if !stop.load(Ordering::Acquire) {
+                let _ = inbound.respond(if err.kind() == io::ErrorKind::InvalidData { 488 } else { 480 });
+            }
             return Err(err.into());
         }
     };
-    tracing::info!(
-        number,
-        target = %dial_target,
-        call_id = %outbound.call_id,
-        inbound_call_id = %inbound.call_id,
-        media = ?outbound.media.advertised(),
-        "the passthrough leg is up"
-    );
-    // The caller has been ringing while the destination was being dialled;
-    // it now hears the destination's own ringback or answer tone, so answer
-    // with the media this side negotiated rather than a synthesized tone.
-    if inbound.answer().is_err() {
+    if early_error.is_some() || early_pt.is_some_and(|pt| pt != outbound.payload_type) {
+        let _ = inbound.respond(488);
+        let _ = client.hangup(&outbound);
+        anyhow::bail!("the destination changed codec during early media or the early media relay failed: {:?}", early_error);
+    }
+    inbound.payload_type = outbound.payload_type;
+    inbound.media.set_receive_payload(outbound.payload_type);
+    outbound.media.set_receive_payload(outbound.payload_type);
+    outbound.media.start_playout();
+    if stop.load(Ordering::Acquire) || inbound.answer().is_err() {
         let _ = client.hangup(&outbound);
         anyhow::bail!("the passthrough caller went away while the destination was dialling");
     }
+    tracing::info!(
+        number, call_id = %inbound.call_id, outbound_call_id = %outbound.call_id,
+        payload_type = outbound.payload_type, "the SIP passthrough is up"
+    );
 
-    // Each leg answers in the law its own SDP negotiated. Payloads are
-    // forwarded with the type the receiving leg used, so a mu-law caller
-    // reaching an A-law destination is the two endpoints' problem to solve,
-    // exactly as it would be between two proxies — and RetroWeb stays out of
-    // the audio, which is the whole point of a passthrough.
-    let inbound_pt = inbound.payload_type;
-    let outbound_pt = outbound.payload_type;
-    inbound.media.set_receive_payload(inbound_pt);
-    outbound.media.set_receive_payload(outbound_pt);
-    let mut last_inbound_rx = Instant::now();
-    let mut last_outbound_rx = Instant::now();
-    let mut forward_in = 0u64;
-    let mut forward_out = 0u64;
-    let mut rebuilt_headers = 0u64;
-    // Sequence number, timestamp and synchronisation source for a packet
-    // that arrives without a usable RTP header, and for the keepalive that
-    // follows one.
-    let mut relay_ssrc: u32 = 0;
-    let mut relay_seq: u16 = 0;
-    let mut relay_clock: u32 = 0;
-    let mut reported_in = false;
-    let mut reported_out = false;
-    // The nominal media clock, so a forwarded packet's timestamp advances in
-    // step with real time. The far end is a modem: it recovers a bit stream
-    // from the spacing of the packets, so timestamps that jump about because
-    // the scheduler hiccupped are worse than a slightly late packet.
-    let media_clock = Duration::from_millis(20);
-    let mut next_tick = Instant::now();
-    let bridge_opened = Instant::now();
-    // Whether the caller has been heard from at all. Until it has, the
-    // keepalive below keeps the destination's return path open.
-    let mut caller_is_talking = false;
-
+    let mut last_rx = Instant::now();
+    let mut remote_ended = false;
     let outcome = loop {
-        if stop.load(Ordering::Acquire) {
-            break "RetroWeb is shutting down";
-        }
-        // Either side can clear the call down: the caller hangs up, or the
-        // destination does. Both end the bridge.
-        if inbound.control.hangup_requested() {
-            break "the passthrough caller cleared the call down";
+        if stop.load(Ordering::Acquire) || inbound.control.hangup_requested() {
+            break "the caller cleared the call down";
         }
         if client.poll_hangup(&outbound) {
-            break "the passthrough destination cleared the call down";
+            remote_ended = true;
+            break "the destination cleared the call down";
         }
-        if last_inbound_rx.elapsed() > PASSTHROUGH_MEDIA_TIMEOUT
-            && last_outbound_rx.elapsed() > PASSTHROUGH_MEDIA_TIMEOUT
-        {
-            break "no RTP has arrived on either passthrough leg";
+        if last_rx.elapsed() > PASSTHROUGH_MEDIA_TIMEOUT {
+            break "no RTP arrived on either leg";
         }
-
-        // Caller → destination.
-        let mut bridge_down = None;
-        loop {
-            match inbound.media.recv() {
-                Ok(Some(packet)) => {
-                    last_inbound_rx = Instant::now();
-                    if !reported_in {
-                        reported_in = true;
-                        tracing::info!(
-                            call_id = %inbound.call_id,
-                            "RTP audio is arriving from the passthrough caller"
-                        );
-                    }
-                    if packet.payload.is_empty() {
-                        continue;
-                    }
-                    let sent = if packet.version == 2 && packet.payload_type == inbound_pt {
-                        // A well-formed packet crosses unchanged, header and
-                        // all: the caller's own clock is the best clock
-                        // available, and RetroWeb has no business rewriting
-                        // the stream it is only carrying.
-                        caller_is_talking = true;
-                        outbound.media.send_raw(&packet.to_bytes())
-                    } else {
-                        // A packet with no header this side can honour: give
-                        // the destination a real RTP stream of its own, on
-                        // the bridge clock, rather than forwarding something
-                        // its jitter buffer would throw away.
-                        rebuilt_headers += 1;
-                        relay_seq = relay_seq.wrapping_add(1);
-                        outbound.media.send_raw(&crate::sip::rtp::build_g711(
-                            outbound_pt,
-                            relay_seq,
-                            relay_clock,
-                            relay_ssrc_of(&mut relay_ssrc),
-                            packet.marker,
-                            &packet.payload,
-                        ))
-                    };
-                    match sent {
-                        Ok(()) => forward_in += 1,
-                        // No peer media address yet: the destination has not
-                        // opened its path. Keep the bridge up and try again.
-                        Err(err) if err.kind() == io::ErrorKind::NotConnected => {}
-                        Err(err) => {
-                            tracing::debug!(%err, "the passthrough send to the destination failed");
-                            bridge_down = Some("the RTP send to the passthrough destination failed");
-                            break;
-                        }
-                    }
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    tracing::debug!(%err, "the passthrough caller's RTP receive failed");
-                    bridge_down = Some("the passthrough caller's RTP receive failed");
-                    break;
-                }
+        match relay_rtp(&mut inbound.media, &mut outbound.media)
+            .and_then(|to_destination| {
+                forward_in += to_destination;
+                let to_caller = relay_rtp(&mut outbound.media, &mut inbound.media)?;
+                forward_out += to_caller;
+                Ok(to_destination + to_caller)
+            }) {
+            Ok(0) => crate::modem_runtime::modem_pause(Duration::from_millis(1)),
+            Ok(_) => last_rx = Instant::now(),
+            Err(err) => {
+                tracing::warn!(%err, "SIP passthrough RTP relay failed");
+                break "media relay failed";
             }
-        }
-        if let Some(reason) = bridge_down {
-            break reason;
-        }
-
-        // Destination → caller.
-        loop {
-            match outbound.media.recv() {
-                Ok(Some(packet)) => {
-                    last_outbound_rx = Instant::now();
-                    if !reported_out {
-                        reported_out = true;
-                        tracing::info!(
-                            call_id = %outbound.call_id,
-                            "RTP audio is arriving from the passthrough destination"
-                        );
-                    }
-                    if packet.payload.is_empty() {
-                        continue;
-                    }
-                    match inbound.media.send_raw(&packet.to_bytes()) {
-                        Ok(()) => forward_out += 1,
-                        Err(err) if err.kind() == io::ErrorKind::NotConnected => {}
-                        Err(err) => {
-                            tracing::debug!(%err, "the passthrough send to the caller failed");
-                            bridge_down = Some("the RTP send to the passthrough caller failed");
-                            break;
-                        }
-                    }
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    tracing::debug!(%err, "the passthrough destination's RTP receive failed");
-                    bridge_down = Some("the passthrough destination's RTP receive failed");
-                    break;
-                }
-            }
-        }
-        if let Some(reason) = bridge_down {
-            break reason;
-        }
-
-        // Advance the bridge clock by one nominal frame's worth of samples,
-        // whether or not anything was forwarded.
-        relay_clock = relay_clock.wrapping_add(
-            (media_clock.as_micros() as u64 * 8 / 1000) as u32
-        );
-        // A modem needs a carrier, and a NAT binding needs traffic. Once the
-        // caller has been heard from, its own packets do both, and RetroWeb
-        // stays out of the audio entirely. Until then — and for as long as
-        // the caller is the silent party — send one frame of line silence so
-        // the destination's path opens and its modem sees an open line.
-        // Silence, not nothing: G.711 silence is 0xFF (mu-law) or 0xD5
-        // (A-law); a zero byte is full-scale and reads as a loud click.
-        if !caller_is_talking && bridge_opened.elapsed() < PASSTHROUGH_KEEPALIVE {
-            let frame = if leg_is_alaw(outbound_pt, "passthrough") {
-                &PASSTHROUGH_SILENCE_ALAW[..]
-            } else {
-                &PASSTHROUGH_SILENCE_MULAW[..]
-            };
-            relay_seq = relay_seq.wrapping_add(1);
-            if let Err(err) = outbound.media.send_raw(&crate::sip::rtp::build_g711(
-                outbound_pt,
-                relay_seq,
-                relay_clock,
-                relay_ssrc_of(&mut relay_ssrc),
-                false,
-                frame,
-            )) {
-                if err.kind() != io::ErrorKind::NotConnected {
-                    tracing::debug!(%err, "the passthrough keepalive send failed");
-                    break "the RTP keepalive send to the passthrough destination failed";
-                }
-            }
-        }
-
-        // Run the bridge on the media clock. Receiving both legs every 20 ms
-        // bounds the queue without busy-spinning, and keeps the timestamp
-        // above honest.
-        next_tick += media_clock;
-        let now = Instant::now();
-        if next_tick > now {
-            crate::modem_runtime::modem_pause(next_tick - now);
-        } else {
-            // The loop fell behind. Resynchronise instead of bursting the
-            // catch-up frames at the destination, which would hand its jitter
-            // buffer a spike and its modem a rate it cannot follow.
-            next_tick = now;
         }
     };
 
-    tracing::info!(
-        number,
-        target = %dial_target,
-        to_destination = forward_in,
-        to_caller = forward_out,
-        rebuilt_headers,
-        %outcome,
-        "the SIP passthrough finished"
-    );
-    // End the outbound dialog first: it is the one RetroWeb originated, and
-    // leaving it up would keep the destination's channel open and billed.
-    if !client.poll_hangup(&outbound) {
-        if let Err(err) = client.hangup(&outbound) {
-            tracing::warn!(%err, "outbound passthrough termination unconfirmed");
-        }
-    }
+    tracing::info!(number, to_destination = forward_in, to_caller = forward_out,
+        %outcome, "the SIP passthrough finished");
     if !remote_cleared(&inbound.control) {
         if let Err(err) = inbound.send_bye() {
             tracing::warn!(%err, "inbound passthrough termination unconfirmed");
         }
     }
+    if remote_ended || client.poll_hangup(&outbound) {
+        if let Err(err) = client.retain_bye_responder(&outbound) {
+            tracing::warn!(%err, "could not retain outbound SIP BYE responder");
+        }
+    } else if let Err(err) = client.hangup(&outbound) {
+        tracing::warn!(%err, "outbound passthrough termination unconfirmed");
+    }
     Ok(())
 }
-
-/// How long after the bridge opens RetroWeb keeps sending line silence on an
-/// otherwise silent outbound leg.
-///
-/// Two reasons, both time-bounded. A destination's NAT binding needs traffic
-/// arriving before it will let traffic out, and a modem at the destination
-/// needs to hear an open line rather than digital silence before it will
-/// accept a carrier. Once the caller has started sending, its own packets do
-/// both and RetroWeb stops adding anything at all — a bridge that keeps
-/// injecting frames into a live modem conversation is a bridge that is no
-/// longer transparent.
-const PASSTHROUGH_KEEPALIVE: Duration = Duration::from_secs(10);
-
-/// One 20 ms frame of G.711 line silence, mu-law and A-law.
-const PASSTHROUGH_SILENCE_MULAW: [u8; FRAME_SAMPLES] = [0xFF; FRAME_SAMPLES];
-const PASSTHROUGH_SILENCE_ALAW: [u8; FRAME_SAMPLES] = [0xD5; FRAME_SAMPLES];
-
-/// The synchronisation source of a stream RetroWeb has to build itself,
-/// chosen once per bridge. A constant is fine — it only has to be distinct
-/// from the endpoints' own sources, which it is by construction, since this
-/// one never appears on a leg RetroWeb did not originate.
-fn relay_ssrc_of(source: &mut u32) -> u32 {
-    if *source == 0 {
-        *source = crate::sip::media::generate_ssrc();
-    }
-    *source
-}
-
 
 /// Cheap content digest for the audio-block diagnostics: full-stream
 /// identity without logging 160 bytes per block.
@@ -2239,11 +2041,8 @@ pub(crate) fn passthrough_route(
             trunk: route.sip_trunk.clone(),
         });
     }
-    settings
-        .modem_custom_dials
-        .iter()
-        .find(|route| route.dial_number.trim() == number.trim() && route.route_type == "sip")
-        .filter(|route| !route.command.trim().is_empty())
+    crate::modem_runtime::find_program_route(&settings.modem_custom_dials, number)
+        .filter(|route| route.route_type == "sip")
         .map(|route| PassthroughRoute {
             target: route.command.clone(),
             trunk: route.sip_trunk.clone(),
@@ -2551,9 +2350,7 @@ mod tests {
         let route = passthrough_route(&settings, "5551234").expect("the number has a destination");
         assert_eq!(route.target, "0044123456789");
         assert_eq!(route.trunk.server, "sip.example.org");
-        // A number nobody configured has no destination, so a SIP call to it
-        // is refused rather than answered by a modem emulation the caller is
-        // not expecting.
+        // Other numbers continue down the local modem/service path.
         assert!(passthrough_route(&settings, "5559999").is_none());
     }
 
@@ -2584,7 +2381,15 @@ mod tests {
         });
         assert!(passthrough_route(&settings, "1337").is_none());
         assert!(passthrough_route(&settings, "5550000").is_none());
-        assert!(passthrough_route(&settings, "5").is_none());
+        for number in ["1", "2", "3", "4", "5"] {
+            assert!(passthrough_route(&settings, number).is_none());
+        }
+        // Legacy phone-book entries cannot shadow the reserved PPP numbers.
+        settings.modem_custom_dials.push(DialProgramRoute {
+            dial_number: "1".into(), route_type: "sip".into(),
+            command: "sip:bob@example.org".into(), ..Default::default()
+        });
+        assert!(passthrough_route(&settings, "1").is_none());
 
         // The dial-plan table wins, and only a `sip` action has a VoIP
         // destination to pass through to.
@@ -2613,6 +2418,153 @@ mod tests {
         // A `sip` route with nothing to dial is not a destination either.
         settings.dial_plan.routes.push(route("5553333", DialAction::Sip, "   "));
         assert!(passthrough_route(&settings, "5553333").is_none());
+    }
+
+    #[test]
+    fn sip_internal_numbers_reach_local_modem_handler() {
+        use super::*;
+        // Disable the DSP deliberately: local destinations must reach its
+        // availability check (503) or the raw-route policy (486), never
+        // get a final 404 from the SIP passthrough dispatcher.
+        let dir = std::env::temp_dir().join(format!(
+            "retroweb-sip-local-routing-{}", std::process::id()
+        ));
+        let mut cfg = crate::config::Config::default();
+        cfg.data_dir = dir.to_string_lossy().into();
+        let state = AppState::new(&cfg, reqwest::Client::new()).unwrap();
+        let dsp = ModemDspSettings { enabled: false, ..Default::default() };
+        let handler = SipModemHandler::new(
+            state, dsp, dir.clone(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080), None,
+        );
+        let mut server = SipServer::start(SipServerConfig {
+            bind_address: "127.0.0.1:0".parse().unwrap(),
+            enable_tcp: false, ..Default::default()
+        }, Arc::new(handler)).unwrap();
+        for number in ["1", "2", "3", "4", "5"] {
+            let mut client = SipClient::new(SipClientConfig {
+                server: format!("127.0.0.1:{}", server.local_port()).parse().unwrap(),
+                domain: "127.0.0.1".into(), response_timeout: Duration::from_secs(3),
+                ..Default::default()
+            }).unwrap();
+            let result = client.call(number, &AtomicBool::new(false));
+            let Err(err) = result else { panic!("disabled DSP answered local number {number}"); };
+            let message = err.to_string();
+            assert!(message.contains("503") || (matches!(number, "3" | "4") && message.contains("486")),
+                "number {number} did not reach its local handler: {message}");
+        }
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sip_passthrough_relays_early_and_answered_media_in_both_directions() {
+        use super::*;
+        use crate::sip::media::RtpEndpoint;
+        use crate::sip::rtp::build_g711;
+
+        fn packet(pt: u8, seq: u16, source: u32) -> Vec<u8> {
+            build_g711(pt, seq, u32::from(seq) * 160, source, false, &[seq as u8; 160])
+        }
+        fn wait_packet(media: &mut RtpEndpoint, expected: &[u8]) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(raw) = media.recv_raw().unwrap() {
+                    assert_eq!(raw, expected);
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for RTP");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        struct Provider { pt: u8, offered: Vec<u8> }
+        impl SipCallHandler for Provider {
+            fn handle_invite(&self, call: &mut SipCall) {
+                let pt = self.pt;
+                // The gateway must offer only the law accepted by the ATA.
+                assert_eq!(call.offered_g711, self.offered);
+                call.payload_type = pt;
+                call.media.set_receive_payload(pt);
+                call.media.start_playout();
+                call.respond_audio(183).unwrap();
+                wait_packet(&mut call.media, &packet(pt, 1, 123));
+                call.media.send_raw(&packet(pt, 2, 456)).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                call.answer().unwrap();
+                wait_packet(&mut call.media, &packet(pt, 3, 123));
+                call.media.send_raw(&packet(pt, 4, 456)).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !call.control.hangup_requested() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            fn handle_bye(&self, _: &str) {}
+        }
+
+        struct Gateway { context: SipDialContext, target: String }
+        impl SipCallHandler for Gateway {
+            fn handle_invite(&self, call: &mut SipCall) {
+                call.respond(100).unwrap();
+                call.respond(180).unwrap();
+                let stop = call.control.hangup_flag();
+                run_sip_passthrough(call, &self.context, &self.target, "5551234", None, &stop).unwrap();
+            }
+            fn handle_bye(&self, _: &str) {}
+        }
+
+        for (pt, offered) in [(0, vec![0]), (8, vec![8]), (8, vec![0, 8])] {
+            let server_config = SipServerConfig {
+                bind_address: "127.0.0.1:0".parse().unwrap(),
+                enable_tcp: false,
+                ..Default::default()
+            };
+            let mut provider = SipServer::start(server_config.clone(), Arc::new(Provider { pt, offered: offered.clone() })).unwrap();
+            let context = SipDialContext {
+                data_dir: PathBuf::new(), dsp: ModemDspSettings::default(),
+                sip: SipServerSettings::default(), lines: Vec::new(),
+                speaker: Arc::new(crate::modem_sound::SpeakerSettings::default()),
+                sound: false, latency_ms: 0,
+            };
+            let mut gateway = SipServer::start(server_config, Arc::new(Gateway {
+                context, target: format!("sip:bob@127.0.0.1:{}", provider.local_port()),
+            })).unwrap();
+            let mut client = SipClient::new(SipClientConfig {
+                server: format!("127.0.0.1:{}", gateway.local_port()).parse().unwrap(),
+                domain: "127.0.0.1".into(), response_timeout: Duration::from_secs(5),
+                // Intentionally prefer the opposite codec to catch independent negotiation.
+                alaw: pt == 0,
+                ..Default::default()
+            }).unwrap();
+            let mut sent = false;
+            let mut heard = false;
+            let mut early = |media: &mut RtpEndpoint, negotiated: u8| {
+                assert_eq!(negotiated, pt);
+                if !sent {
+                    media.send_raw(&packet(pt, 1, 123)).unwrap();
+                    sent = true;
+                }
+                if let Some(raw) = media.recv_raw().unwrap() {
+                    assert_eq!(raw, packet(pt, 2, 456));
+                    heard = true;
+                }
+            };
+            let mut call = client.call_passthrough(
+                "5551234", &AtomicBool::new(false), &offered, true, &mut early,
+            ).unwrap();
+            assert!(sent && heard, "early media was not relayed prior to answer");
+            assert_eq!(call.payload_type, pt);
+            call.media.start_playout();
+            call.media.send_raw(&packet(pt, 3, 123)).unwrap();
+            wait_packet(&mut call.media, &packet(pt, 4, 456));
+            client.hangup(&call).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while gateway.active_calls() != 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(gateway.active_calls(), 0);
+            gateway.shutdown();
+            provider.shutdown();
+        }
     }
 
     #[test]

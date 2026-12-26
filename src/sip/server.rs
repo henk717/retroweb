@@ -237,6 +237,8 @@ pub struct SipCall {
     pub media: RtpEndpoint,
     /// The negotiated G.711 payload type.
     pub payload_type: u8,
+    /// Static G.711 laws actually offered by the caller, in preference order.
+    pub offered_g711: Vec<u8>,
     /// Shared control block.
     pub control: CallControl,
     /// Local contact URI for this call.
@@ -288,13 +290,14 @@ impl SipCall {
 
     /// Answer the call with an SDP offer describing our media endpoint.
     pub fn answer(&mut self) -> io::Result<()> {
-        let sdp = SdpSession::audio(self.payload_type, self.media.port(), "127.0.0.1");
-        let mut body = sdp.to_text().into_bytes();
-        // Replace the placeholder address with the advertised one.
-        let advertised = self.media.advertised().ip().to_string();
-        let text = String::from_utf8_lossy(&body).replace("127.0.0.1", &advertised);
-        body = text.into_bytes();
-        self.respond_with_body(200, body)
+        self.respond_audio(200)
+    }
+
+    /// Send SDP for the same selected codec in early and confirmed media.
+    pub fn respond_audio(&mut self, status: u16) -> io::Result<()> {
+        let address = self.media.advertised().ip().to_string();
+        let sdp = SdpSession::audio(self.payload_type, self.media.port(), &address);
+        self.respond_with_body(status, sdp.to_text().into_bytes())
     }
 
     /// End an answered call.
@@ -1166,6 +1169,7 @@ fn handle_invite(
         transport: peer.transport,
         media,
         payload_type,
+        offered_g711: offer.as_ref().map(SdpSession::static_g711).unwrap_or_default(),
         control: control.clone(),
         local_tag: super::client::unique_token(),
         local_contact,
