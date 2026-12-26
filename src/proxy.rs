@@ -33,7 +33,7 @@ use crate::mail_server::MailProvider;
 use crate::protoweb_upstream::{
     fetch_from_real_protoweb, is_cab_url, load_protoweb_cache, load_stale_cab, request_cache_safe, store_protoweb_cache, ProtoWebResult,
 };
-use crate::startpages::{classify_host, google_path_not_emulated, resolve_active_startpage, serve_emulated_startpage, StartpageKind};
+use crate::startpages::{classify_host, google_path_not_emulated, live_search_path_not_emulated, resolve_active_startpage, serve_emulated_startpage, StartpageKind};
 use crate::throttle::ModemProfile;
 use crate::wayback::{fetch_wayback_or_cache, WaybackPayload};
 use crate::web_ui::handle_web_ui_or_api;
@@ -1427,10 +1427,9 @@ pub async fn route_retro_http(
         && ie_assistant_scope
     {
         if let Some(kind) = resolve_active_startpage(state, &host_low).await {
-            if google_path_not_emulated(&host_low, path_and_query) {
-                // Only the protoweb Google pages we copied are served locally; every
-                // other google.com path falls through to the real pipeline and comes
-                // back from ProtoWeb instead of something we wrote ourselves.
+            if google_path_not_emulated(&host_low, path_and_query)
+                || live_search_path_not_emulated(&host_low, path_and_query) {
+                // Non-emulated paths fall through to the usual proxy pipeline.
             } else {
                 let page_url = format!(
                     "http://{}{}",

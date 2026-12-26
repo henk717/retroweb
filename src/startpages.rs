@@ -11,6 +11,8 @@
 mod aim_today;
 #[path = "google_site.rs"]
 mod google_site;
+#[path = "live_search.rs"]
+mod live_search;
 #[path = "xfire_ad.rs"]
 mod xfire_ad;
 
@@ -94,7 +96,8 @@ pub fn classify_host(host: &str) -> Option<StartpageKind> {
         | "dir.yahoo.com" | "help.yahoo.com" | "weather.yahoo.com" => {
             Some(StartpageKind::Yahoo)
         }
-        "msn.com" | "www.msn.com" | "home.microsoft.com" | "msnbc.com" | "www.msnbc.com" | "search.msn.com" | "www.search.msn.com" | "auto.search.msn.com" | "ie.search.msn.com" => {
+        "msn.com" | "www.msn.com" | "home.microsoft.com" | "msnbc.com" | "www.msnbc.com" | "search.msn.com" | "www.search.msn.com" | "auto.search.msn.com" | "ie.search.msn.com"
+        | "search.live.com" | "www.search.live.com" | "api.search.live.com" | "www.live.com" | "live.com" => {
             Some(StartpageKind::Msn)
         }
         "prodigy.com" | "www.prodigy.com" | "prodigy.net" | "www.prodigy.net"
@@ -134,6 +137,11 @@ pub fn google_path_not_emulated(host: &str, path_and_query: &str) -> bool {
     matches!(host, "google.com" | "www.google.com") && !google_site::google_serves_path(path)
 }
 
+/// Leave unrelated Live Search/API paths to the ordinary proxy pipeline.
+pub fn live_search_path_not_emulated(host: &str, path_and_query: &str) -> bool {
+    live_search::is_host(host) && !live_search::serves_path(host, path_and_query)
+}
+
 /// Serve an emulated 1990s startpage or shared `retroweb.org` CGI/GIF endpoint.
 /// Bind the request's visitor to this task before any renderer runs, so the
 /// weather desk can ask where it is serving without every signature in the
@@ -147,6 +155,10 @@ pub async fn serve_emulated_startpage(
     client_addr: &str,
     link_mode: LinkMode,
 ) -> HttpResponse {
+    // Search pages and provider metadata do not require visitor geolocation.
+    if kind == StartpageKind::Msn && live_search::is_host(host) {
+        return live_search::route(state, host, path_and_query, link_mode).await;
+    }
     let trust = state.settings.read().await.trust_forwarded_headers;
     let visitor = Visitor::resolve(state, |name| req.header(name), client_addr).await;
     let page = client_geo::scope_request(visitor, serve_emulated_startpage_inner(state, kind, host, req, path_and_query, client_addr, link_mode)).await;
@@ -699,6 +711,7 @@ mod msn_agent_tests {
         let emulated_hosts = [
             "www.msn.com",
             "search.msn.com",
+            "search.live.com",
             "www.yahoo.com",
             "search.yahoo.com",
             "www.google.com",
