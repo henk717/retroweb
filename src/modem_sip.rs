@@ -1770,7 +1770,7 @@ pub(crate) fn run_sip_dial(
         }
         if !rx_data.is_empty() {
             if let Err(err) = port
-                .write_all(&rx_data)
+                .write_sip_dial_data(&rx_data)
                 .and_then(|()| port.flush())
             {
                 tracing::debug!(%err, "writing the dialled call's data failed");

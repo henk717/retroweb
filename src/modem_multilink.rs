@@ -453,9 +453,13 @@ impl Drop for Link {
         }
     }
 }
-fn send_frame(port: &mut dyn Write, mut f: PppFrame) -> io::Result<()> {
+fn send_frame(port: &mut dyn ModemPort, mut f: PppFrame, outbound: bool) -> io::Result<()> {
     let mut bytes = wire(&f);
-    let result = port.write_all(&bytes);
+    let result = if outbound {
+        port.write_sip_dial_data(&bytes)
+    } else {
+        port.write_all(&bytes)
+    };
     wipe_frame(&mut f);
     wipe(&mut bytes);
     result
@@ -893,12 +897,12 @@ fn relay(port: &mut dyn ModemPort, legs: &mut [Leg], stop: &AtomicBool) -> anyho
         }
         if connected {
             for f in local.outgoing.drain(..) {
-                send_frame(port, f)?;
+                send_frame(port, f, true)?;
             }
             if local.ready() && !active.is_empty() {
                 while let Some(f) = incoming.pop_front() {
                     if f.payload.len() <= local.peer.mru {
-                        send_frame(port, f)?;
+                        send_frame(port, f, true)?;
                     }
                 }
                 while let Some(f) = pending.pop_front() {
@@ -1488,7 +1492,7 @@ pub(crate) fn serve_inbound(
             }
         }
         for f in link.outgoing.drain(..) {
-            send_frame(port, f)?;
+            send_frame(port, f, false)?;
         }
         if link.failed {
             return Ok(());

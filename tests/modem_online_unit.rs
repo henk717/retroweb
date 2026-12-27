@@ -8,7 +8,7 @@ extern crate self as serialport;
 pub struct PortInfo { pub port_name:String }
 pub fn available_ports()->Result<Vec<PortInfo>,()> { Ok(Vec::new()) }
 #[path="../src/modem.rs"] mod modem;
-mod modem_runtime {use std::io::{self,Read,Write}; pub(crate) trait ModemPort:Read+Write+Send {fn try_clone_modem_port(&self)->io::Result<Box<dyn ModemPort>>;fn client_dsr(&mut self)->Option<bool>{None} fn client_baud(&mut self)->Option<u32>{None} fn set_carrier(&mut self,_active:bool){} fn send_result(&mut self, code:u8)->io::Result<()> {self.write_all(&crate::modem::HayesCommandEngine::default().incoming_result(code))?;self.flush()} fn connect_reply(&mut self)->String {match self.client_baud(){Some(n)=>format!("\r\nCONNECT {n}\r\n"),None=>"\r\nCONNECT\r\n".into()}}}}
+mod modem_runtime {use std::io::{self,Read,Write}; pub(crate) trait ModemPort:Read+Write+Send {fn try_clone_modem_port(&self)->io::Result<Box<dyn ModemPort>>;fn write_sip_dial_data(&mut self,data:&[u8])->io::Result<()> {self.write_all(data)} fn set_terminal_mode(&mut self,_enabled:bool){} fn set_line_rate(&mut self,_rate:Option<u32>){}fn client_dsr(&mut self)->Option<bool>{None} fn client_baud(&mut self)->Option<u32>{None} fn set_carrier(&mut self,_active:bool){} fn send_result(&mut self, code:u8)->io::Result<()> {self.write_all(&crate::modem::HayesCommandEngine::default().incoming_result(code))?;self.flush()} fn connect_reply(&mut self)->String {match self.client_baud(){Some(n)=>format!("\r\nCONNECT {n}\r\n"),None=>"\r\nCONNECT\r\n".into()}}}}
 // The implementation logs through tracing; replace only the macro for this standalone test.
 extern crate self as tracing;
 #[macro_export] macro_rules! debug {($($x:tt)*)=>{}}
@@ -106,4 +106,45 @@ fn dial_or_answer_while_online_is_refused_without_dropping_carrier() {
  let mut port=Fake::new(false);let mut engine=modem::HayesCommandEngine::default();
  engine.execute_line(b"ATV0");let mut online=modem_online::OnlinePort::new(&mut port,&mut engine,57600,false);
  assert_eq!(online.connect_reply(),"18\r");
+}
+
+#[test]
+fn outbound_sip_serial_writes_are_chunked_without_affecting_other_writes() {
+    #[derive(Default)]
+    struct RecordingPort(Vec<Vec<u8>>);
+    impl Read for RecordingPort {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { Ok(0) }
+    }
+    impl Write for RecordingPort {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.push(data.to_vec());
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    impl ModemPort for RecordingPort {
+        fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    let data: Vec<u8> = (0..769).map(|i| (i % 251) as u8).collect();
+    let mut port = RecordingPort::default();
+    let mut engine = modem::HayesCommandEngine::default();
+    {
+        let mut online = modem_online::OnlinePort::new(&mut port, &mut engine, 57600, false);
+        online.write_sip_dial_data(&data).unwrap();
+        online.write_sip_dial_data(&[]).unwrap();
+        online.write_sip_dial_data(b"short").unwrap();
+        online.write_all(&data).unwrap();
+    }
+    assert_eq!(port.0.iter().map(Vec::len).collect::<Vec<_>>(), [256, 256, 256, 1, 5, 769]);
+    assert_eq!(port.0[..4].concat(), data);
+    assert_eq!(port.0[4], b"short");
+    assert_eq!(port.0[5], data);
+
+    // Non-serial transports (e.g. each internal multilink pipe) stay raw.
+    let mut wire = RecordingPort::default();
+    wire.write_sip_dial_data(&data).unwrap();
+    assert_eq!(wire.0, vec![data]);
 }

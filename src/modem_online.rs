@@ -137,6 +137,20 @@ impl Write for OnlinePort<'_> {
     fn flush(&mut self)->io::Result<()> {let st=self.output.lock().map_err(|_|io::Error::other("online output lock poisoned"))?;if st.command {Ok(())}else{self.port.flush()}}
 }
 impl ModemPort for OnlinePort<'_> {
+    fn write_sip_dial_data(&mut self, data: &[u8]) -> io::Result<()> {
+        // Large bursts from a SIP call (especially a multilink bundle)
+        // can overwhelm virtual UARTs on older Windows guests. Keep each
+        // write bounded and allow the receiver to drain between chunks.
+        // Leave ordinary online writes and the internal SIP legs unchanged.
+        for (i, chunk) in data.chunks(256).enumerate() {
+            if i != 0 {
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            self.write_all(chunk)?;
+        }
+        Ok(())
+    }
+
     fn set_terminal_mode(&mut self, enabled: bool) {
         self.monitor_dsr = enabled;
         self.low_since = None;

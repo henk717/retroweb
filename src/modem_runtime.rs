@@ -23,6 +23,12 @@ use crate::dial_plan::{DialAction, DialKind};
 
 pub(crate) trait ModemPort: Read + Write + Send {
     fn try_clone_modem_port(&self) -> io::Result<Box<dyn ModemPort>>;
+    /// Deliver received outbound SIP data to the caller. Internal SIP
+    /// multilink pipes use ordinary writes; the online serial adapter
+    /// overrides this to protect the host's serial receive queue.
+    fn write_sip_dial_data(&mut self, data: &[u8]) -> io::Result<()> {
+        self.write_all(data)
+    }
     /// True if this transport knows that the caller has disconnected.
     fn disconnected(&self) -> bool { false }
     /// Hybrid calls enable terminal DTR/DSR handling only during BBS mode.
