@@ -12,7 +12,7 @@ Drop `bin/retroweb.com` onto **Linux, macOS, or Windows** (`x86_64` & `aarch64`)
 RetroWeb listens on **`0.0.0.0:8080`** by default (standard Windows/IE/Netscape LAN proxy port) and executes a hot-configurable resolution pipeline (`pipeline_order` in `config.toml` or Studio):
 1. **`local_cache`** — Locally curated/edited sites (`data/sites/<host>/`).
 2. **`real_protoweb`** — Queries real upstream ProtoWeb (`wayback.protoweb.org:7851`); automatically detects *"Protoweb - Host Not Found"* / *"Page Not Found"* responses and falls through cleanly.
-3. **`archive_org`** — Pulls raw `id_` historical snapshots from the Internet Archive Wayback Machine and caches them to disk. The default target year is selected per request from the browser's Windows User-Agent; unknown clients use `default_era` (1998 by default). Cacheable ProtoWeb responses are stored under `data/cache/protoweb/<domain>/`: eligible requests use the last cached copy if ProtoWeb cannot be reached. A confirmed host-not-restored response instead falls through to Wayback. Live replies remain authoritative. If the upstream cannot be reached, an anonymous saved copy can satisfy refreshes, ordinary conditional GETs, and cookie-bearing browsers without replaying session state. Range requests, strong preconditions, authorization and request no-store bypass the cache. Private, no-store, cookie-setting and unsupported Vary responses are not cached; gzip/deflate copies are decoded for disk storage without altering the live response. Confirmed host-not-restored responses still fall through to Wayback.
+3. **`archive_org`** — Pulls raw `id_` historical snapshots from the Internet Archive Wayback Machine and caches them to disk. The default target year is selected per request from the browser's Windows User-Agent; unknown clients use `default_era` (1998 by default). Cacheable ProtoWeb responses are stored under `data/cache/protoweb/<domain>/`: eligible requests use the last cached copy if ProtoWeb cannot be reached or the configured backend no longer has the host. A missing host falls through to Wayback only when there is no eligible ProtoWeb copy. Live replies remain authoritative. If the upstream cannot be reached, an anonymous saved copy can satisfy refreshes, ordinary conditional GETs, and cookie-bearing browsers without replaying session state. Range requests, strong preconditions, authorization and request no-store bypass the cache. Private, no-store, cookie-setting and unsupported Vary responses are not cached; gzip/deflate copies are decoded for disk storage without altering the live response. Explicit archive-year routing remains archive-only; automatic archive redirects suppress live ProtoWeb but may use an existing eligible saved ProtoWeb copy. Offline requests prefer an exact browser match, then an indexed public copy of the exact URL from another browser (unless the response explicitly varies by browser). The existing idle index worker gradually discovers older entries, including assets, without a foreground cache-directory scan.
 4. **`browservice`** — For modern unarchived sites when the guest browser is suitably capable (IE 4+, Netscape 4+, RetroZilla, Opera, etc.), redirects to virtual proxy port **`:88`** for live interactive Chromium / Edge WebView2 rendering while keeping real URLs in the guest browser's native address bar.
 5. **`raw_live`** — Serves the upstream response unchanged when Browservice is unavailable or the guest browser is not eligible. `live` domain rules such as `en.wikipedia.org` try Browservice first, then use this raw fallback; live-page HTML/CSS/image conversion is disabled.
 
@@ -21,6 +21,8 @@ In Studio > Proxy & Vintage Setup > Domain Routing Rules, choose **raw** for an 
 ### FTP over the browser proxy
 
 Configure the browser's **FTP proxy** to RetroWeb's HTTP proxy address and port (normally `:8080`). For a plain `ftp://` URL on port 21, RetroWeb first checks `data/ftp/<hostname>/`. If that host folder exists, it is authoritative: a missing file returns 404. Otherwise it tries the enabled ProtoWeb stage, then the original live FTP server. The `noproto.txt` bypass list also applies to FTP. A live FTP directory is listed via passive FTP; downloads are binary-safe and limited to 128 MiB, directory listings to 2 MiB. Four live transfers can run at once. Unsupported or incomplete transfers fail rather than returning truncated files.
+
+The built-in `data/ftp/ftp.retroweb.org/pub/` directory is left empty for your own files. Old unmodified generated README.TXT and WIN95_SETUP.TXT examples are automatically removed; edited copies and all other FTP files are preserved.
 
 The live fallback supports anonymous access and HTTP Basic or FTP-URL username/password for browser-proxied requests. FTP credentials are not forwarded to ProtoWeb or written to request logs. **Plain FTP and HTTP Basic are unencrypted**; use only trusted, isolated networks and do not send valuable passwords. In the shared Studio portal, HTTP Basic is deliberately not reused across FTP destinations. The HTTP gateway is read-only (GET/HEAD): it does not support uploads, FTPS or arbitrary FTP ports. A browser configured to send a non-port-21 FTP URL to this proxy receives an unsupported-port error.
 
@@ -36,7 +38,7 @@ Raw dial profiles **3 (shaped)** and **4 (unshaped)** do not use transparent int
 
 On routed PPP profiles **1 and 2**, direct FTP connections to port **21** are transparently handled by RetroWeb; a browser FTP proxy is not required. The PPP FTP facade uses the same authoritative local host folder → enabled ProtoWeb → live FTP priority and `noproto.txt` bypass. It supports anonymous and username/password access, directory navigation, binary downloads, passive PASV/EPSV and active PORT data connections, and restart offsets. FTP login is accepted by the facade; a live server's credentials are checked when an item is requested. Listings are reconstructed from directory links, so original FTP file sizes, dates and permissions are not retained. It is a **read-only** compatibility gateway: uploads and other modifying FTP commands are not supported. FTPS on port 990 and nonstandard FTP ports are not intercepted; an explicit TLS upgrade on intercepted port 21 is not supported. Raw PPP profiles **3 and 4** bypass FTP interception, as do LAN connections without an explicitly configured FTP proxy.
 
-Safe anonymous ProtoWeb FTP listings and files up to 16 MiB are cached and can be used when the upstream connection fails. HTTP and FTP requests that advertise gzip can use a cached uncompressed representation when identity encoding is acceptable. Gzip/deflate bodies are normalized to identity for offline storage, while live responses retain their original encoding. Forward-proxy requests with cookies never populate shared cache entries; FTP credentials and authorization are never cached. The exact URL and browser user agent must already have been cached; this is not a complete offline copy of ProtoWeb.
+Safe anonymous ProtoWeb FTP listings and files up to 16 MiB are cached and can be used when the upstream connection fails. HTTP and FTP requests that advertise gzip can use a cached uncompressed representation when identity encoding is acceptable. Gzip/deflate bodies are normalized to identity for offline storage, while live responses retain their original encoding. Forward-proxy requests with cookies never populate shared cache entries; FTP credentials and authorization are never cached. The exact URL must already have been cached; HTTP prefers an exact user-agent match and can recover an indexed public variant, while FTP keeps exact browser matching. This is not a complete offline copy of ProtoWeb.
 
 ### ProtoWeb domain bypass list
 
@@ -62,6 +64,9 @@ The Studio Era selector offers Automatic or a fixed year. A saved browser `rw_er
 
 ### HTTPS interception for vintage clients
 RetroWeb terminates browser-side TLS with a locally generated CA and sends intercepted requests through the same routing pipeline as HTTP. Download the public CA at `/__retroweb__/ca.cer`; import it into the vintage client’s Trusted Root store before enabling interception. SSLv3 and 40-bit SSLv3 export compatibility are enabled by default for targeted vintage clients; turn off `https_export40_enabled` to disable the 40-bit path, or turn off `https_sslv3_enabled` to disable all SSLv3. The 40-bit path uses an obsolete OpenSSL 1.0.2u library in the RetroWeb process; SSLv3 and 40-bit encryption are fundamentally insecure. The main proxy listens on `0.0.0.0:8080` by default, so bind and firewall it to an isolated retro-only network. Its private transparent PPP listener is loopback-only, but that does not isolate the main proxy. See IE5 HTTPS diagnostics for test results, configuration precedence, and limits.
+
+The local CA uses 1970 as its validity start (for vintage client clocks) and the end of 2049 as the last UTCTime date, avoiding GeneralizedTime until necessary. On startup, if the installed CA has less than one year remaining, RetroWeb reissues it using the same private key and updates the public certificate on disk; after the UTCTime range it issues a rolling twenty-year certificate. Leaf certificates never outlive their CA. The host clock must be correct, and clients may need to import the renewed public CA because its fingerprint changes. Legacy OS date handling beyond 2049 is not guaranteed. Restart RetroWeb periodically in those late years.
+
 
 #### Period dial-up link simulation
 
@@ -147,11 +152,8 @@ Embedded character lorebooks scan the current and recent messages (default six m
 - **MSN.com** (`http://www.msn.com/`), **Yahoo!** (`http://www.yahoo.com/`), **Google! Beta** (`http://www.google.com/`), **Prodigy Internet** (`http://www.prodigy.com/`), **AOL.COM** (`http://www.aol.com/`), and **MindSpring** (`http://www.mindspring.com/`, `"Best ISP" -- 1998 PC World` navy & gold layout with authentic 1998 GIFs).
 - Backed by 7 live RSS/Atom/JSON feeds + Open-Meteo Weather Desk + full-text HTML 3.2 article reader.
 
-### 5. Dynamic Legacy Website & CGI Simulation Framework (`src/dynamic_sites.rs`)
-Reusable architecture for rebuilding interactive late-1990s dynamic websites (like `shoutcast.com`, stock tickers, weather CGI scripts, `.pls`/`.m3u` directory generators) backed by cached modern JSON/RSS APIs:
-1. **Rust Trait (`LegacySiteApp`)**: Implement `domains()` + `handle(&DynamicRequestContext)` using `DataFeedCache` and `LegacyResponse::{html, pls_playlist, m3u_playlist}`.
-2. **No-Recompile Manifests (`data/dynamic_sites/<site>/site.toml`)**: Define domains, cached upstream JSON endpoints, and `{{#each ...}}` HTML 3.2 / `.pls` templates on disk.
-3. Visit `http://sim.retroweb.org/` through the proxy to inspect the live reference showcase (including dynamic `.pls` Winamp playlist generation).
+### 5. Dynamic Pages & RetroScript
+Create hot-reloaded sites in `data/dynamic/<site>/site.toml` with HTML/CGI templates, optional RetroScript programs, cached JSON/text/RSS/Atom sources, the shared news and weather services, site-local persistent records and account/session helpers. The bundled `http://sim.retroweb.org/` community portal includes a live radio directory and generated PLS playlists, news search, weather, a JSON data monitor, sign-in and forum, and a text export. See [RetroScript reference](assets/dynamic/RETROSCRIPT.md) for the language and security model. The compiled `LegacySiteApp` interface remains available.
 
 ### 6. On-Demand Legacy PHP Sites with Docker Compose
 - RetroWeb seeds `data/dockers/_example-php54/` with a PHP 5.4 + Apache + MariaDB starter Compose project. Copy it to `data/dockers/<domain>/`, put the site files in `site/`, and change the example passwords.
@@ -588,9 +590,39 @@ HTTP metadata separate. They share an advisory SQLite index in
 `data/cache/.body-dedup.sqlite3`; it stores paths and hashes, not response
 content, and can be rebuilt. Updating or evicting an entry does not change or
 remove another entry's body. If the filesystem does not support hard links,
-normal independent cache files are used instead.
+normal independent cache files are used instead. Live response delivery is
+independent of cache persistence: three write-behind workers on separate
+runtimes process up to 288 queued entries (128 MiB of pending body data),
+while fetching and serving continue concurrently. Same-key writes are ordered
+and superseded entries are discarded. If the share is stalled or the queue
+is full, optional cache writes can be skipped rather than blocking browsing.
+Privacy invalidations remain ordered with writes. A separate low-priority
+worker handles the advisory dedup index, hashes and hard links; raw-live budget
+scans are coalesced, and idle backfill deduplicates existing data, including
+legacy inline entries. Backfill processes at most one directory entry per idle
+slice, saves file size/modification fingerprints and completed immutable leaf
+cache-directory checkpoints in SQLite, and reuses a single connection per
+active cache root. It does not rehash known bodies just to upgrade an old
+index. Subsequent startups can skip completed unchanged directories. Busy
+legacy entries receive bounded individual retries; queue overflow is coalesced
+by path and, only in extreme cases, schedules an incremental catch-up of the
+affected directories. No full cache rehash is scheduled by idle maintenance. Raw-live budget passes
+are paced and separated by a cooldown; cache search also skips completed
+unchanged cache directories and paces scan and reconciliation I/O. Studio
+cache totals use persistent per-host directory checkpoints and a five-minute
+automatic refresh interval; a manual refresh still updates changed hosts.
+Cache reads are limited and time-bounded on the request path, and a graceful
+exit gives pending writers up to five seconds to finish.
 
-To compact older cache entries and populate the index, stop RetroWeb and run
+Local, Docker and dynamic site directory indexes refresh in the background,
+so uncached asset requests do not repeatedly scan the data drive. Local
+Studio, built-in portals and trusted archive routes do not need to read the
+proxy policy file. Concurrent live egress requests share one in-flight policy
+read; only arbitrary live Internet access fails closed if that read exceeds
+500 ms. A stalled share can still delay access to files stored on it, but
+optional cache work should not delay unrelated pages.
+
+To force immediate, comprehensive compaction, stop RetroWeb and run
 `retroweb dedup-cache` with the usual configuration (or
 `./retroweb.com dedup-cache` for the portable binary). Existing ProtoWeb and
 Wayback body files keep their locations. Legacy raw-live entries are migrated

@@ -1,0 +1,7 @@
+RetroWeb Community Forum - plain text export
+{{#each posts}}
+Subject: {{raw value.subject}}
+Author: {{raw value.author}}
+{{raw value.body}}
+--------------------------------------------
+{{/each}}

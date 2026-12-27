@@ -2,6 +2,7 @@
 mod throttle {
  #[derive(Clone,Copy,Debug)] pub enum ModemProfile {Unlimited,Isdn128k,V90_56k,V34_33k,V34_28k,V32_14k,Bell9600}
 }
+#[path="../src/modem_secret.rs"] mod modem_secret;
 #[path="../src/modem_link.rs"] mod modem_link;
 
 #[test]

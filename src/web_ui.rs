@@ -275,7 +275,8 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
     <button class="win-btn" data-tab="wayback" onclick="switchTab('wayback')">🕰️ Wayback Importer</button>
     <div class="spacer"></div>
     <label>Modem:</label>
-    <select id="modemSelect" onchange="onQuickControlChange()">
+    <select id="modemSelect" onchange="onQuickControlChange(true)">
+      <option value="">Use proxy default</option>
       <option value="unlimited">Unlimited (LAN / T3)</option>
       <option value="isdn_128k">ISDN 128 kbps</option>
       <option value="v90_56k">56k V.90 Modem</option>
@@ -284,7 +285,7 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
       <option value="v32_14k">14.4k V.32bis</option>
       <option value="bell_9600">9600 Baud</option>
     </select>
-    <button class="win-btn" title="Play synthesized 56k dial-up modem handshake" onclick="playModemSound()">🔊 Dial</button>
+
     <label>Era:</label>
     <select id="eraSelect" onchange="onQuickControlChange()">
       <option value="auto" selected>Automatic (client OS)</option>
@@ -348,7 +349,7 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
       <button class="win-btn" onclick="navigateTo('http://www.mindspring.com/')">🌐 MindSpring</button>
       <button class="win-btn" onclick="navigateTo('http://home.netscape.com/')">⛵ Netscape</button>
       <button class="win-btn" title="Live Browservice Viewport on Proxy-Only Port :88" onclick="navigateTo('http://example.com:88/')">🖥️ :88 Live</button>
-      <button class="win-btn" title="Dynamic Legacy Site Simulation Framework Demo" onclick="navigateTo('http://sim.retroweb.org/')">📻 DynSim</button>
+      <button class="win-btn" title="Dynamic Legacy Site Simulation Framework Demo" onclick="navigateTo('http://sim.retroweb.org/')">Dynamic Pages</button>
       <button class="win-btn" onclick="navigateTo('ftp://ftp.retroweb.org/pub/')">💾 FTP</button>
       <div style="flex:1"></div>
       <label>Screen:</label>
@@ -533,6 +534,19 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
       <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(340px, 1fr));gap:8px;">
         <div class="groupbox">
           <h3>⚙️ Proxy Pipeline Order &amp; Startpages</h3>
+          <div style="margin-bottom:6px;">
+            <label>Default modem profile:
+              <select id="cfgModemProfile">
+                <option value="unlimited">Unlimited (LAN / T3)</option>
+                <option value="isdn_128k">ISDN 128 kbps</option>
+                <option value="v90_56k">56k V.90 Modem</option>
+                <option value="v34_33k">33.6k V.34+</option>
+                <option value="v34_28k">28.8k V.34</option>
+                <option value="v32_14k">14.4k V.32bis</option>
+                <option value="bell_9600">9600 Baud</option>
+              </select>
+            </label>
+          </div>
           <label><input type="checkbox" id="cfgRetroServicesOnly"> Retro services only (block general Internet and LAN access)</label>
           <div style="margin-bottom:6px;">
             <strong>Emulated 1990s Startpages &amp; Webmail:</strong>
@@ -863,6 +877,11 @@ let feedData = null;
 let selectedDomain = null;
 let selectedFile = null;
 let initialFrameSynced = false;
+// Separate aggregate modem links for browsers sharing a network address.
+if (!getCookie('rw_browser') && window.crypto && window.crypto.getRandomValues) {
+  setCookie('rw_browser', Array.from(window.crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, '0')).join(''));
+}
+document.getElementById('modemSelect').value = getCookie('rw_modem') || '';
 let editingPhone = null;
 let editingSipLine = null;
 
@@ -1101,15 +1120,17 @@ function updateViewportStyle() {
   if (crt) wrap.classList.add('crt');
 }
 
-async function onQuickControlChange() {
+async function onQuickControlChange(modemOnly) {
   const modem = document.getElementById('modemSelect').value;
   const era = document.getElementById('eraSelect').value;
   const mode = document.getElementById('modeSelect').value;
-  setCookie('rw_modem', modem);
-  setCookie('rw_era', era);
-  setCookie('rw_mode', mode);
-  if (appStatus && appStatus.settings) {
-    appStatus.settings.modem_profile = modem;
+  if (modem) setCookie('rw_modem', modem);
+  else document.cookie = 'rw_modem=; path=/; Max-Age=0; SameSite=Lax';
+  if (!modemOnly) {
+    setCookie('rw_era', era);
+    setCookie('rw_mode', mode);
+  }
+  if (!modemOnly && appStatus && appStatus.settings) {
     appStatus.settings.auto_era = era === 'auto';
     if (era !== 'auto') appStatus.settings.default_era = era;
     appStatus.settings.default_mode = mode;
@@ -1119,49 +1140,7 @@ async function onQuickControlChange() {
       body: JSON.stringify(Object.fromEntries(Object.entries(appStatus.settings).filter(([key]) => key !== 'modem_custom_dials')))
     }).catch(() => {});
   }
-  showToast('Active: ' + modem + ' | Era ' + era + ' | ' + mode);
-}
-
-/* Synthesized WebAudio 56k V.90 Dial-Up Handshake */
-function playModemSound() {
-  const Ctx = window.AudioContext || window.webkitAudioContext;
-  if (!Ctx) return;
-  const ctx = new Ctx();
-  const master = ctx.createGain();
-  master.gain.value = 0.12;
-  master.connect(ctx.destination);
-  const now = ctx.currentTime;
-
-  function tone(f1, f2, start, dur) {
-    [f1, f2].forEach(f => {
-      if (!f) return;
-      const o = ctx.createOscillator();
-      const g = ctx.createGain();
-      o.frequency.value = f;
-      g.gain.setValueAtTime(0.5, now + start);
-      g.gain.exponentialRampToValueAtTime(0.01, now + start + dur);
-      o.connect(g); g.connect(master);
-      o.start(now + start); o.stop(now + start + dur);
-    });
-  }
-  tone(350, 440, 0.0, 0.28);
-  const dtmf = [[697,1209],[770,1336],[852,1477],[697,1336],[770,1209],[852,1336],[941,1336]];
-  dtmf.forEach(([a,b], i) => tone(a, b, 0.34 + i * 0.09, 0.065));
-  tone(2100, 0, 1.15, 0.45);
-  tone(1650, 1850, 1.65, 0.35);
-  const bufSize = ctx.sampleRate * 0.9;
-  const noiseBuf = ctx.createBuffer(1, bufSize, ctx.sampleRate);
-  const data = noiseBuf.getChannelData(0);
-  for (let i = 0; i < bufSize; i++) {
-    data[i] = (Math.random() * 2 - 1) * (0.6 + 0.4 * Math.sin(i * 0.04));
-  }
-  const noise = ctx.createBufferSource();
-  noise.buffer = noiseBuf;
-  const band = ctx.createBiquadFilter();
-  band.type = 'bandpass'; band.frequency.value = 1900; band.Q.value = 2.4;
-  noise.connect(band); band.connect(master);
-  noise.start(now + 2.02);
-  showToast('📞 Dialing 56k V.90 POP...');
+  showToast('Active: ' + (modem || 'Proxy default') + ' | Era ' + era + ' | ' + mode);
 }
 
 /* ── Built-in RSS News Feeds Tab ── */
@@ -1621,7 +1600,8 @@ async function refreshStatus() {
     document.getElementById('mailPortsLabel').textContent = `SMTP :${sm} | POP3 :${po} | IMAP4 :${im}`;
   }
 
-  if (!getCookie('rw_modem')) document.getElementById('modemSelect').value = st.settings.modem_profile;
+  document.getElementById('modemSelect').value = getCookie('rw_modem') || '';
+  document.getElementById('cfgModemProfile').value = st.settings.modem_profile;
   document.getElementById('eraSelect').value = getCookie('rw_era') || (st.settings.auto_era !== false ? 'auto' : st.settings.default_era.slice(0, 4));
   if (!getCookie('rw_mode')) document.getElementById('modeSelect').value = st.settings.default_mode;
 
@@ -1662,8 +1642,8 @@ async function refreshStatus() {
     ['Raw live passthroughs', st.stats.live_passthroughs],
     ['Docker Site Requests', st.stats.docker_site_hits || 0],
     ['RSS Stories', st.rss_article_count],
-    ['Search index pages (last scan)', (st.stats.cache_search || {}).indexed || 0],
-    ['Search index', (st.stats.cache_search || {}).running ? ((st.stats.cache_search || {}).scanning ? 'Scanning: ' + ((st.stats.cache_search || {}).scanned || 0) : 'Ready') : 'Unavailable'],
+    ['Indexed pages', (st.stats.cache_search || {}).running ? ((st.stats.cache_search || {}).indexed || 0) : '—'],
+    ['Search index', (st.stats.cache_search || {}).running ? ((st.stats.cache_search || {}).scanning ? 'Checking: ' + ((st.stats.cache_search || {}).scanned || 0) : 'Ready') : 'Unavailable'],
     ['Search index disk', Math.round(((st.stats.cache_search || {}).index_bytes || 0) / 1048576 * 10) / 10 + ' MB']
   ];
   grid.innerHTML = cards.map(([k, v]) => `<div class="stat-card bevel-in"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
@@ -2091,7 +2071,7 @@ async function saveGlobalSettings() {
   s.protoweb_proxy = document.getElementById('cfgProtowebProxy').value.trim();
   s.protoweb_search_enabled = document.getElementById('cfgProtoSearch').checked;
   s.browservice_enabled = document.getElementById('cfgBrowservice').checked;
-  s.modem_profile = document.getElementById('modemSelect').value;
+  s.modem_profile = document.getElementById('cfgModemProfile').value;
   const selectedEra = document.getElementById('eraSelect').value;
   s.auto_era = selectedEra === 'auto';
   if (selectedEra !== 'auto') s.default_era = selectedEra;
@@ -2849,6 +2829,7 @@ pub async fn handle_web_ui_or_api(
                 .await
             {
                 Ok(saved_rel) => {
+                    state.local_sites.note_site(&payload.domain, true);
                     if let Ok(path)=crate::local_sites::safe_site_file_path(&state.data_dir,&payload.domain,&saved_rel) {state.search_index.notify(path);}
                     HttpResponse::json(&serde_json::json!({ "ok": true, "path": saved_rel }))
                 },
@@ -2869,6 +2850,7 @@ pub async fn handle_web_ui_or_api(
             };
             match res {
                 Ok(()) => {
+                    if payload.path == "*" { state.local_sites.note_site(&payload.domain, false); }
                     if payload.path != "*" {if let Ok(path)=crate::local_sites::safe_site_file_path(&state.data_dir,&payload.domain,&payload.path) {state.search_index.notify(path);}}
                     HttpResponse::json(&serde_json::json!({ "ok": true }))
                 },
@@ -2896,11 +2878,10 @@ pub async fn handle_web_ui_or_api(
             };
             let clean_dom = sanitize_domain_dir(&p.domain);
             match import_domain_from_wayback(state, &clean_dom, &p.era, p.max_pages).await {
-                Ok(saved) => HttpResponse::json(&serde_json::json!({
-                    "ok": true,
-                    "domain": clean_dom,
-                    "saved": saved,
-                })),
+                Ok(saved) => {
+                    if !saved.is_empty() { state.local_sites.note_site(&clean_dom, true); }
+                    HttpResponse::json(&serde_json::json!({"ok": true, "domain": clean_dom, "saved": saved}))
+                },
                 Err(e) => HttpResponse::error_json(502, "Bad Gateway", e.to_string()),
             }
         }
@@ -2920,11 +2901,10 @@ pub async fn handle_web_ui_or_api(
                 );
             }
             match fork_cached_domain_to_local(state, &clean_dom).await {
-                Ok(files) => HttpResponse::json(&serde_json::json!({
-                    "ok": true,
-                    "domain": clean_dom,
-                    "files": files,
-                })),
+                Ok(files) => {
+                    if !files.is_empty() { state.local_sites.note_site(&clean_dom, true); }
+                    HttpResponse::json(&serde_json::json!({"ok": true, "domain": clean_dom, "files": files}))
+                },
                 Err(e) => HttpResponse::error_json(500, "Internal Error", e.to_string()),
             }
         }
@@ -2932,6 +2912,7 @@ pub async fn handle_web_ui_or_api(
             if let Err(resp) = check_admin_auth(state, req) {
                 return resp;
             }
+            if !state.cache_writes.flush(std::time::Duration::from_secs(3)).await { return HttpResponse::error_json(503, "Cache Busy", "Cache writes are still pending. Try again when traffic is quiet."); }
             match clear_wayback_cache(&state.data_dir).await {
                 Ok(()) => HttpResponse::json(&serde_json::json!({ "ok": true })),
                 Err(e) => HttpResponse::error_json(500, "Internal Error", e.to_string()),

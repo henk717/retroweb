@@ -89,6 +89,7 @@ impl ModemProfile {
 }
 
 /// Write an HTTP body with optional realistic dial-up modem pacing.
+#[cfg(test)]
 pub async fn write_body_throttled<W: AsyncWrite + Unpin>(
     writer: &mut W,
     body: &[u8],
@@ -97,8 +98,17 @@ pub async fn write_body_throttled<W: AsyncWrite + Unpin>(
     write_body_throttled_part(writer, body, profile, true).await
 }
 
+#[cfg(test)]
 pub async fn write_body_throttled_part<W: AsyncWrite + Unpin>(
     writer: &mut W, body: &[u8], profile: ModemProfile, initial: bool,
+) -> std::io::Result<()> {
+    write_body_throttled_shared(writer, body, profile, initial, None).await
+}
+
+/// Portal-only shared modem line; hold the FIFO lock for one frame, not a whole resource.
+pub async fn write_body_throttled_shared<W: AsyncWrite + Unpin>(
+    writer: &mut W, body: &[u8], profile: ModemProfile, initial: bool,
+    line: Option<&tokio::sync::Mutex<()>>,
 ) -> std::io::Result<()> {
     let Some(bps) = profile.bytes_per_sec() else {
         writer.write_all(body).await?;
@@ -113,6 +123,7 @@ pub async fn write_body_throttled_part<W: AsyncWrite + Unpin>(
 
     const PPP_MTU_FRAME: usize = 512;
     for chunk in body.chunks(PPP_MTU_FRAME) {
+        let _slot = match line { Some(line) => Some(line.lock().await), None => None };
         let start = tokio::time::Instant::now();
         writer.write_all(chunk).await?;
         writer.flush().await?;
@@ -124,6 +135,20 @@ pub async fn write_body_throttled_part<W: AsyncWrite + Unpin>(
         }
     }
     Ok(())
+}
+
+/// Shared by the concurrent HTTP connections belonging to one portal browser.
+pub fn portal_line(key: String) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    use std::collections::HashMap;
+    type Line = tokio::sync::Mutex<()>;
+    static LINES: OnceLock<Mutex<HashMap<String, Weak<Line>>>> = OnceLock::new();
+    let mut lines = LINES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    lines.retain(|_, line| line.strong_count() > 0);
+    if let Some(line) = lines.get(&key).and_then(Weak::upgrade) { return line; }
+    let line = Arc::new(Line::new(()));
+    lines.insert(key, Arc::downgrade(&line));
+    line
 }
 
 #[cfg(test)]
@@ -144,6 +169,24 @@ mod tests {
             ModemProfile::from_str_loose("unlimited"),
             Some(ModemProfile::Unlimited)
         );
+    }
+
+    #[tokio::test]
+    async fn portal_requests_share_one_modem_line() {
+        let line = portal_line("browser-a".to_string());
+        assert!(std::sync::Arc::ptr_eq(&line, &portal_line("browser-a".to_string())));
+        assert!(!std::sync::Arc::ptr_eq(&line, &portal_line("browser-b".to_string())));
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        let bytes = [42; 1024];
+        let start = tokio::time::Instant::now();
+        let (one, two) = tokio::join!(
+            write_body_throttled_shared(&mut a, &bytes, ModemProfile::Bell9600, false, Some(&line)),
+            write_body_throttled_shared(&mut b, &bytes, ModemProfile::Bell9600, false, Some(&line)),
+        );
+        one.unwrap(); two.unwrap();
+        assert_eq!(a, bytes); assert_eq!(b, bytes);
+        assert!(start.elapsed() >= Duration::from_millis(1700), "parallel resources exceeded shared line rate");
     }
 
     #[tokio::test]

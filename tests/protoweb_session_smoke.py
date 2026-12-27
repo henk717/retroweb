@@ -88,7 +88,8 @@ with tempfile.TemporaryDirectory(prefix='retroweb-protoweb-session-') as d:
   st,h,b=request(p,base+'/public');assert st==200 and b==b'safe-public'
   server.shutdown();server.server_close()
   st,h,b=request(p,base+'/public');assert st==200 and b==b'safe-public' and header(h,'x-retroweb-source')==['protoweb-cache'],(st,h,b)
-  for path,headers in [('/start',{}),('/public',{'Cookie':'SID=one'}),('/public',{'Range':'bytes=0-2'}),('/big',{})]:
+  st,h,b=request(p,base+'/public',headers={'Cookie':'SID=one'});assert st==200 and b==b'safe-public' and header(h,'x-retroweb-source')==['protoweb-cache'] and not header(h,'set-cookie'),(st,h,b)
+  for path,headers in [('/start',{}),('/public',{'Range':'bytes=0-2'}),('/big',{})]:
    st,h,b=request(p,base+path,headers=headers);assert st!=200,(path,st,h,b[:100])
   st,h,b=request(p,base+'/submit','POST',b'a=1');assert st==502,(st,h,b)
   print('PASS: cookies, sessions, POST/body/errors/redirect cookies, range, gzip, chunked, 17MB file, truncated rejection, portal isolation, safe cache')

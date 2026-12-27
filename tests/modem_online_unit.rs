@@ -7,13 +7,17 @@ use std::time::{Duration,Instant};
 extern crate self as serialport;
 pub struct PortInfo { pub port_name:String }
 pub fn available_ports()->Result<Vec<PortInfo>,()> { Ok(Vec::new()) }
+// This standalone harness imports full production modules but exercises only a subset.
+#[allow(dead_code)]
 #[path="../src/modem.rs"] mod modem;
+#[allow(dead_code)]
 mod modem_runtime {use std::io::{self,Read,Write}; pub(crate) trait ModemPort:Read+Write+Send {fn try_clone_modem_port(&self)->io::Result<Box<dyn ModemPort>>;fn write_sip_dial_data(&mut self,data:&[u8])->io::Result<()> {self.write_all(data)} fn set_terminal_mode(&mut self,_enabled:bool){} fn set_line_rate(&mut self,_rate:Option<u32>){}fn client_dsr(&mut self)->Option<bool>{None} fn client_baud(&mut self)->Option<u32>{None} fn set_carrier(&mut self,_active:bool){} fn send_result(&mut self, code:u8)->io::Result<()> {self.write_all(&crate::modem::HayesCommandEngine::default().incoming_result(code))?;self.flush()} fn connect_reply(&mut self)->String {match self.client_baud(){Some(n)=>format!("\r\nCONNECT {n}\r\n"),None=>"\r\nCONNECT\r\n".into()}}}}
 // The implementation logs through tracing; replace only the macro for this standalone test.
 extern crate self as tracing;
 #[macro_export] macro_rules! debug {($($x:tt)*)=>{}}
 #[macro_export] macro_rules! info {($($x:tt)*)=>{}}
 #[path="../src/modem_secret.rs"] mod modem_secret;
+#[allow(dead_code)]
 #[path="../src/modem_online.rs"] mod modem_online;
 use modem_runtime::ModemPort;
 #[derive(Clone)] struct Fake {input:Arc<Mutex<VecDeque<u8>>>,output:Arc<Mutex<Vec<u8>>>,dsr:Arc<AtomicBool>,baud:Arc<AtomicU32>}
@@ -59,7 +63,7 @@ impl ModemPort for Fake {fn try_clone_modem_port(&self)->io::Result<Box<dyn Mode
 #[test]
 fn engine_parses_dial_and_answer_like_the_real_one() {
  let mut e=modem::HayesCommandEngine::default();
- let r=b"ATDT555-1234;\r".iter().filter_map(|&x|e.feed_byte(x)).next().expect("ATD must complete on CR");
+ let r=b"ATDT555-1234;\r".iter().filter_map(|&x|e.feed_byte(x)).find(|reply| reply.command.is_some()).expect("ATD must complete on CR");
  assert!(matches!(&r.action,Some(modem::ModemAction::Dial{number,tone:true,return_to_command:true}) if number=="555-1234"),"ATDT555-1234; parsed as {:?}",r.action);
  let mut e2=modem::HayesCommandEngine::default();
  let r2=b"ATDP1212\r".iter().map(|&x|e2.feed_byte(x)).last().unwrap().unwrap();

@@ -6,7 +6,7 @@ use anyhow::{bail, Result};
 use percent_encoding::percent_decode_str;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::throttle::{write_body_throttled, write_body_throttled_part, ModemProfile};
+use crate::throttle::{write_body_throttled_shared, ModemProfile};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -470,8 +470,16 @@ pub async fn write_http_response_ka<W: AsyncWrite + Unpin>(
         keep_alive,
         false,
         false,
+        None,
     )
     .await
+}
+
+pub async fn write_http_response_portal<W: AsyncWrite + Unpin>(
+    writer: &mut W, req_version: &str, method: &str, resp: &HttpResponse,
+    modem: ModemProfile, keep_alive: bool, line: &tokio::sync::Mutex<()>,
+) -> std::io::Result<bool> {
+    write_http_response_impl(writer, req_version, method, resp, modem, keep_alive, false, false, Some(line)).await
 }
 
 /// Write an intercepted HTTPS response in the conservative IE-era wire format:
@@ -483,7 +491,7 @@ pub async fn write_http_response_legacy_tls<W: AsyncWrite + Unpin>(
     resp: &HttpResponse,
     modem: ModemProfile,
 ) -> std::io::Result<()> {
-    let _ = write_http_response_impl(writer, "HTTP/1.0", method, resp, modem, false, true, true)
+    let _ = write_http_response_impl(writer, "HTTP/1.0", method, resp, modem, false, true, true, None)
         .await?;
     Ok(())
 }
@@ -523,6 +531,7 @@ async fn write_http_response_impl<W: AsyncWrite + Unpin>(
     keep_alive: bool,
     force_http10: bool,
     omit_proxy_connection: bool,
+    line: Option<&tokio::sync::Mutex<()>>,
 ) -> std::io::Result<bool> {
     let mut activity_writer = ActivityWriter { inner: writer, activity: resp.activity.as_ref(), ppp_connection: resp.ppp_connection };
     let writer = &mut activity_writer;
@@ -627,7 +636,7 @@ X-RetroWeb-Source: {}\r\n",
                 match chunk_res {
                     Ok(chunk) if !chunk.is_empty() => {
                         offset += chunk.len() as u64;
-                        write_body_throttled_part(writer, &chunk, modem, first_modem_chunk).await?;
+                        write_body_throttled_shared(writer, &chunk, modem, first_modem_chunk, line).await?;
                         first_modem_chunk = false;
                         writer.flush().await?;
                         continue;
@@ -730,7 +739,7 @@ X-RetroWeb-Source: {}\r\n",
         return Ok(keep_alive);
     }
 
-    write_body_throttled(writer, &resp.body, modem).await?;
+    write_body_throttled_shared(writer, &resp.body, modem, true, line).await?;
     writer.flush().await?;
     Ok(keep_alive)
 }

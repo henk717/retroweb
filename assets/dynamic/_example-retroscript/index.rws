@@ -1,0 +1,69 @@
+// RetroScript community portal: request handling, persistent posts, data filtering.
+let message = "";
+if query.notice == "posted" { let message = "Message posted."; }
+if method == "POST" {
+    if can_write {
+        if path == "/" {
+            if form.action == "Sign In" {
+                if login(form.username, form.password) {
+                    let message = "Signed in.";
+                } else {
+                    let message = "Sign-in failed.";
+                }
+            }
+            if form.action == "Register" {
+                if register(form.username, form.password) {
+                    let message = "Account created.";
+                } else {
+                    let message = "Registration failed; choose another name or a longer password.";
+                }
+            }
+            if form.action == "logout" {
+                logout();
+                let message = "Signed out.";
+            }
+            if form.action == "post" {
+                if and(user, trim(form.subject), trim(form.body), not(gt(len(form.subject), 80)), not(gt(len(form.body), 2000))) {
+                    db_append("forum", {author: user, subject: trim(form.subject), body: trim(form.body), created: now()});
+                    let message = "Message posted.";
+                    let redirect = "/?notice=posted#forum";
+                } else {
+                    let message = "Sign in and enter a subject (80 chars) and message (2000 chars).";
+                }
+            }
+        }
+    } else {
+        let message = "Form expired. Refresh the page and try again.";
+    }
+}
+let guest = not(user);
+let headlines = [];
+for article in rss {
+    if contains(lower(article.title), lower(query.search)) {
+        let article_url = http_url(article.url);
+        if article_url {
+            let headlines = push(headlines, {title: article.title, safe_url: article_url, source_name: article.source_name, summary: article.summary});
+        }
+    }
+}
+let headlines = take(headlines, 8);
+let no_headlines = not(headlines);
+let no_quakes = not(earthquakes);
+let posts = db_list("forum", 20);
+let no_posts = not(posts);
+let stations = [];
+let playlist = [];
+if radio_stations {
+    for station in radio_stations {
+        let stream = http_url(station.url_resolved);
+        let station_name = replace(replace(station.name, "\r", " "), "\n", " ");
+        if stream {
+            let stations = push(stations, {id: station.stationuuid, name: station_name, bitrate: station.bitrate, stream: stream});
+            if query.station == station.stationuuid {
+                let playlist = push(playlist, {name: station_name, stream: stream});
+            }
+        }
+    }
+}
+let playlist_count = len(playlist);
+let no_stations = not(stations);

@@ -64,6 +64,7 @@ pub async fn fetch_wayback_or_cache(
     target_url: &str,
     era: &str,
 ) -> Result<Option<WaybackPayload>> {
+    crate::cache_dedup::note_activity();
     let parsed = Url::parse(target_url).context("invalid target URL")?;
     let host = parsed.host_str().unwrap_or("unknown").to_ascii_lowercase();
     let clean_era = sanitize_era(era);
@@ -71,9 +72,14 @@ pub async fn fetch_wayback_or_cache(
 
     let (body_path, meta_path) = cache_paths(&state.data_dir, &clean_era, &host, target_url);
     let mut legacy = None;
-    if meta_path.exists() && body_path.exists() {
-        if let (Ok(meta_raw), Ok(body)) = (tokio::fs::read_to_string(&meta_path).await, tokio::fs::read(&body_path).await) {
-            if let Ok(meta) = serde_json::from_str::<CachedSnapshotMeta>(&meta_raw) {
+    let cache_ready = state.cache_writes.wait_key(&meta_path).await;
+    let (read_meta, read_body) = (meta_path.clone(), body_path.clone());
+    if let Some((meta, body)) = if cache_ready { state.cache_writes.read(async move {
+        // A missing metadata file short-circuits the body read (one disk hit).
+        let meta = serde_json::from_str::<CachedSnapshotMeta>(&tokio::fs::read_to_string(read_meta).await.ok()?).ok()?;
+        let body = tokio::fs::read(read_body).await.ok()?;
+        Some((meta, body))
+    }).await } else { None } {
                 let payload=WaybackPayload{meta,body,from_cache:true};
                 // Older releases could cache the archive's own error page as a
                 // capture. Leave files untouched, but never serve or import it.
@@ -92,8 +98,6 @@ pub async fn fetch_wayback_or_cache(
                     // keep them available when the archive is unreachable.
                     legacy=Some(payload);
                 }
-            }
-        }
     }
     let base=wayback_origin();
     let result=fetch_replay(&state.wayback_client,&base,target_url,&era_ts,&clean_era).await;
@@ -105,13 +109,17 @@ pub async fn fetch_wayback_or_cache(
     };
     state.stats.wayback_fetches.fetch_add(1,Ordering::Relaxed);
     if matches!(payload.meta.status,200|301|302|303|307|308) {
-        if let Some(parent)=body_path.parent(){let _=tokio::fs::create_dir_all(parent).await;}
-        if let Ok(meta_json)=serde_json::to_string_pretty(&payload.meta){
-            if crate::cache_dedup::write_body(&state.data_dir, &body_path, payload.body.clone()).await.is_ok() &&
-                tokio::fs::write(&meta_path,meta_json).await.is_ok() {
-                state.search_index.notify(meta_path.clone());
+        let _ = state.cache_writes.submit(&meta_path, payload.body.len(), || {
+            let (dir, index, payload, body_path, meta_path) = (state.data_dir.clone(), state.search_index.clone(), payload.clone(), body_path.clone(), meta_path.clone());
+            async move {
+                if let Ok(meta_json) = serde_json::to_string_pretty(&payload.meta) {
+                    if crate::cache_dedup::write_body(&dir, &body_path, payload.body).await.is_ok() &&
+                        tokio::fs::write(&meta_path, meta_json).await.is_ok() {
+                        index.notify(meta_path);
+                    }
+                }
             }
-        }
+        });
     }
     Ok(Some(payload))
 }
@@ -450,13 +458,86 @@ pub async fn summarize_cache(data_dir: &Path) -> CacheSummary {
     }
 }
 
-pub async fn clear_wayback_cache(data_dir: &Path) -> Result<()> {
-    let wb_root = data_dir.join("cache").join("wayback");
-    if wb_root.exists() {
-        tokio::fs::remove_dir_all(&wb_root).await?;
+// Studio's periodic totals are independent of the explicit CLI inventory.
+// A persistent per-host checkpoint prevents a status poll from scanning tens
+// of thousands of cached bodies on an SMB share just to count them again.
+fn summary_dir_stamp(path:&Path)->Option<String> {
+    let meta=std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_dir() || meta.file_type().is_symlink(){return None;}
+    Some(meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos().to_string())
+}
+fn summary_index(data_dir:&Path)->Option<rusqlite::Connection> {
+    let db=rusqlite::Connection::open(data_dir.join("cache/.wayback-summary.sqlite3")).ok()?;
+    db.busy_timeout(std::time::Duration::from_secs(2)).ok()?;
+    db.execute_batch("PRAGMA synchronous=NORMAL;
+        CREATE TABLE IF NOT EXISTS hosts(era TEXT NOT NULL, host TEXT NOT NULL, stamp TEXT NOT NULL, snapshots INTEGER NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(era,host));").ok()?;
+    Some(db)
+}
+fn cached_host_summary(db:&rusqlite::Connection,era:&str,host:&str,stamp:&str)->Option<(usize,u64)> {
+    db.prepare_cached("SELECT snapshots,bytes FROM hosts WHERE era=?1 AND host=?2 AND stamp=?3").ok()?
+        .query_row(rusqlite::params![era,host,stamp],|row|Ok((row.get(0)?,row.get(1)?))).ok()
+}
+fn count_host_summary(path:&Path)->Option<(usize,u64)> {
+    let mut files=0usize;let mut bytes=0u64;
+    let mut entries=std::fs::read_dir(path).ok()?;
+    // Read one bounded batch at a time; even a 50k-file domain cannot flood
+    // the share, and live cache traffic always gets priority between batches.
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        while !crate::cache_dedup::idle(){std::thread::sleep(std::time::Duration::from_millis(100));}
+        for _ in 0..32 {
+            let Some(entry)=entries.next() else {return Some((files,bytes));};
+            let entry=entry.ok()?;
+            if entry.path().extension().and_then(|v|v.to_str())==Some("body") {
+                let m=entry.metadata().ok()?;
+                if m.is_file(){files+=1;bytes=bytes.saturating_add(m.len());}
+            }
+        }
     }
-    tokio::fs::create_dir_all(&wb_root).await?;
-    crate::cache_dedup::forget_wayback(data_dir).await;
+}
+fn summarize_cache_checkpointed(data_dir:&Path)->CacheSummary {
+    let mut summary=CacheSummary{total_files:0,total_bytes:0,domains:Vec::new()};
+    let root=data_dir.join("cache/wayback");
+    let db=summary_index(data_dir);
+    if let Ok(eras)=std::fs::read_dir(&root) {
+        for era in eras.flatten() {
+            let era_name=era.file_name().to_string_lossy().into_owned();
+            if !era.file_type().is_ok_and(|t|t.is_dir()){continue;}
+            let Ok(hosts)=std::fs::read_dir(era.path()) else {continue;};
+            for host in hosts.flatten() {
+                let domain=host.file_name().to_string_lossy().into_owned();
+                let path=host.path();
+                // A short yield between hosts keeps even large directory
+                // inventories from crowding out the live writers.
+                while !crate::cache_dedup::idle(){std::thread::sleep(std::time::Duration::from_millis(100));}
+                let Some(stamp)=summary_dir_stamp(&path) else {continue;};
+                let result=db.as_ref().and_then(|db|cached_host_summary(db,&era_name,&domain,&stamp));
+                let (snapshots,bytes)=if let Some(result)=result {result} else {
+                    let Some(result)=count_host_summary(&path) else {continue;};
+                    if summary_dir_stamp(&path).as_deref()==Some(&stamp) {
+                        if let Some(db)=&db {
+                            let _=db.prepare_cached("INSERT INTO hosts(era,host,stamp,snapshots,bytes) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(era,host) DO UPDATE SET stamp=excluded.stamp,snapshots=excluded.snapshots,bytes=excluded.bytes")
+                                .and_then(|mut q|q.execute(rusqlite::params![era_name,domain,stamp,result.0,result.1]));
+                        }
+                    }
+                    result
+                };
+                if snapshots>0 {
+                    summary.total_files+=snapshots;summary.total_bytes=summary.total_bytes.saturating_add(bytes);
+                    summary.domains.push(CachedDomainInfo{domain,era:era_name.clone(),snapshots,bytes});
+                }
+            }
+        }
+    }
+    summary.domains.sort_by(|a,b|b.bytes.cmp(&a.bytes));summary
+}
+pub(crate) async fn summarize_cache_for_status(data_dir:&Path)->CacheSummary {
+    let dir=data_dir.to_owned();
+    tokio::task::spawn_blocking(move||summarize_cache_checkpointed(&dir)).await.unwrap_or(CacheSummary{total_files:0,total_bytes:0,domains:Vec::new()})
+}
+
+pub async fn clear_wayback_cache(data_dir: &Path) -> Result<()> {
+    crate::cache_dedup::clear_wayback(data_dir).await?;
     Ok(())
 }
 

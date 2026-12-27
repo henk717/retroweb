@@ -58,7 +58,8 @@ try:
   raw(data,'noindex','http://live.example/hidden',b'<title>headersecret</title>headersecret',headers=[['x-robots-tag','noindex']])
   (data/'cache'/'rss_articles.json').write_text('[]');pnum=port();cfg=root/'config.toml';cfg.write_text(f'listen="127.0.0.1:{pnum}"\ndata_dir="{data}"\nmail_enabled=false\nbrowservice_enabled=false\nrss_feeds=[]\npipeline_order=["local_cache","real_protoweb","archive_org"]\nprotoweb_proxy="127.0.0.1:{up.server_port}"\n');log=(root/'log').open('w+')
   def start():
-   proc=subprocess.Popen(['/bin/sh',binary,'run','-c',str(cfg)],cwd=root,stdout=log,stderr=log,env=dict(os.environ,NO_COLOR='1'))
+   runner=[binary] if pathlib.Path(binary).read_bytes()[:4]==b'\x7fELF' else ['/bin/sh',binary]
+   proc=subprocess.Popen(runner+['run','-c',str(cfg)],cwd=root,stdout=log,stderr=log,env=dict(os.environ,NO_COLOR='1'))
    wait(lambda: socket.create_connection(('127.0.0.1',pnum),.1).close() is None)
    return proc
   def status():return json.loads(request(pnum,'/_api/status')[2])['stats']['cache_search']
@@ -91,6 +92,7 @@ try:
    # New ProtoWeb cache entries update the index without waiting for a scan.
    st,h,b=request(pnum,'http://fresh.example/new');assert st==200 and b'gorgonzola' in b
    wait(lambda:matches('gorgonzola'))
+   wait(lambda:status()['indexed']>=8)
    b=search('gorgonzola');assert 'Fresh Proto' in b and 'fresh.example' in b,b
    up.updated=True;request(pnum,'http://fresh.example/new');wait(lambda:matches('mandarin') and not matches('gorgonzola'))
    request(pnum,'http://fresh.example/private');request(pnum,'http://fresh.example/apikey',headers={'X-Api-Key':'secret'});time.sleep(.3);assert not matches('secretunsearchable') and not matches('apikeysecretunique')
@@ -107,8 +109,18 @@ try:
    print('PASS: backfill, dedup, privacy, HTML filtering, encodings, year links, local/portal search, new cache events, deletion and block rules')
   finally:
    proc.terminate();proc.wait(timeout=8)
+  # Keep the second maintenance scan busy long enough to inspect the saved
+  # count before it finishes. Non-HTML local files do not affect that count.
+  with db() as c:saved_count=c.execute('SELECT count(*) FROM docs').fetchone()[0]
+  for i in range(160):(d/f'check-{i}.txt').write_text('not a search document')
   proc=start()
   try:
+   def saved_count_visible():
+    value=status()
+    return value if value['running'] and value['scanning'] else None
+   during=wait(saved_count_visible,seconds=5)
+   assert during['indexed']>=saved_count-1 and during['indexed']>0,(during,saved_count)
+   print('PASS: saved indexed-page count visible during restart maintenance')
    wait(lambda:status()['running'] and not status()['scanning'])
    with db() as c:assert c.execute("SELECT count(*) FROM docs WHERE url='http://museum.example/history'").fetchone()[0]==0
    assert matches('mandarin') and not matches('gorgonzola');print('PASS: persistent index, removed cache entries reconciled after restart')

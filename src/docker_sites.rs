@@ -95,7 +95,9 @@ impl Default for SiteManifest {
 }
 
 pub struct DockerSiteManager {
+    #[cfg(test)]
     root: PathBuf,
+    specs: Arc<std::sync::RwLock<Vec<SiteSpec>>>,
     runtime_dir: PathBuf,
     active: Mutex<HashMap<String, RunningSite>>,
     site_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -127,8 +129,24 @@ impl DockerSiteManager {
             )
         })?;
         seed_example(&root)?;
+        // A directory scan used to run synchronously on every proxied asset,
+        // even requests to the built-in MSN portal. Refresh off the executor.
+        let specs = Arc::new(std::sync::RwLock::new(Self::scan_specs(&root).unwrap_or_default()));
+        let weak = Arc::downgrade(&specs);
+        let scan_root = root.clone();
+        let _ = std::thread::Builder::new().name("docker-discovery".into()).spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                let Some(specs) = weak.upgrade() else { break; };
+                if let Some(fresh) = Self::scan_specs(&scan_root) {
+                    *specs.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+                }
+            }
+        });
         Ok(Self {
+            #[cfg(test)]
             root,
+            specs,
             runtime_dir,
             active: Mutex::new(HashMap::new()),
             site_locks: Mutex::new(HashMap::new()),
@@ -350,9 +368,11 @@ impl DockerSiteManager {
     }
 
     fn discover_specs(&self) -> Vec<SiteSpec> {
-        let Ok(entries) = std::fs::read_dir(&self.root) else {
-            return Vec::new();
-        };
+        self.specs.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn scan_specs(root: &Path) -> Option<Vec<SiteSpec>> {
+        let entries = std::fs::read_dir(root).ok()?;
         let mut specs = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
@@ -368,12 +388,12 @@ impl DockerSiteManager {
             if !valid_site_id(&id) || id.starts_with('_') {
                 continue;
             }
-            if let Some(spec) = load_site_spec(&self.root, &id, &path) {
+            if let Some(spec) = load_site_spec(root, &id, &path) {
                 specs.push(spec);
             }
         }
         specs.sort_by(|a, b| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()));
-        specs
+        Some(specs)
     }
 
     async fn ensure_compose_supported(&self) -> Result<PathBuf> {

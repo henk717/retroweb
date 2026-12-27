@@ -8,7 +8,17 @@ use crate::http_wire::ParsedRequest;
 pub const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_CACHE: u64 = 256 * 1024 * 1024;
 const MAX_FILES: usize = 4096;
-static STORE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// Cache writes for unrelated URLs must not serialize on a slow share.
+fn store_lock(path: &Path) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    static LOCKS: OnceLock<Mutex<std::collections::HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lock) = locks.get(path).and_then(Weak::upgrade) { return lock; }
+    if locks.len() >= 2048 { locks.retain(|_, lock| lock.strong_count() > 0); }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(path.to_owned(), Arc::downgrade(&lock));
+    lock
+}
 const MAX_META: usize = 64 * 1024;
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
@@ -29,11 +39,19 @@ struct Meta {
     external_body: bool,
 }
 
-pub fn key(req: &ParsedRequest, url: &str, mode: &str, backend: Option<crate::config::BackendAddress>) -> Option<String> {
+pub fn key(req: &ParsedRequest, url: &str, mode: &str, backend: Option<crate::config::BackendAddress>, link_mode: crate::html_retro::LinkMode) -> Option<String> {
+    // The Navigator's own speed/era cookies are never sent upstream. Do not
+    // accidentally disable its anonymous raw cache just by assigning a line ID.
+    let has_private_cookie = req.header("cookie").is_some_and(|cookies| {
+        link_mode != crate::html_retro::LinkMode::WebPortal ||
+        cookies.split(';').any(|part| !matches!(part.trim().split_once('=').map(|p|p.0),
+            Some("rw_browser"|"rw_modem"|"rw_mode"|"rw_era")))
+    });
     let u = url::Url::parse(url).ok()?;
     if !matches!(u.scheme(), "http" | "https") || u.query().is_some() || !u.username().is_empty() || u.password().is_some()
         || !req.method.eq_ignore_ascii_case("GET") || !req.body.is_empty()
-        || ["cookie", "authorization", "range", "if-range", "if-modified-since", "if-none-match", "if-match", "if-unmodified-since"]
+        || has_private_cookie
+        || ["authorization", "range", "if-range", "if-modified-since", "if-none-match", "if-match", "if-unmodified-since"]
             .iter().any(|h| req.header(h).is_some())
         || req.headers.keys().any(|h| h.starts_with("x-") || h == "origin")
         || ["cache-control", "pragma"].iter().filter_map(|h| req.header(h)).any(|v| {
@@ -101,6 +119,7 @@ async fn external_for(p: &Path) -> Option<PathBuf> {
 }
 
 pub async fn load(dir: &Path, key: &str) -> Option<Entry> {
+    crate::cache_dedup::note_activity();
     let p = path(dir, key);
     if tokio::fs::metadata(&p).await.ok()?.len() > (MAX_BODY + MAX_META + 4) as u64 { return None; }
     let bytes = tokio::fs::read(&p).await.ok()?;
@@ -115,7 +134,7 @@ pub async fn load(dir: &Path, key: &str) -> Option<Entry> {
 }
 
 async fn remove_body(dir: &Path, body: PathBuf) {
-    if tokio::fs::remove_file(&body).await.is_ok() { crate::cache_dedup::forget_body(dir, &body).await; }
+    crate::cache_dedup::remove_body(dir, &body).await;
 }
 
 async fn write_entry(dir: &Path, key: &str, entry: &Entry) -> std::io::Result<()> {
@@ -134,7 +153,7 @@ async fn write_entry(dir: &Path, key: &str, entry: &Entry) -> std::io::Result<()
         return Err(e);
     }
     if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
-        if dest.exists() {
+        if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
             tokio::fs::remove_file(&dest).await?;
             if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
                 let _ = tokio::fs::remove_file(&tmp).await;
@@ -147,17 +166,66 @@ async fn write_entry(dir: &Path, key: &str, entry: &Entry) -> std::io::Result<()
 }
 
 pub async fn store(dir: &Path, key: &str, entry: &Entry) -> std::io::Result<()> {
-    let _guard = STORE_LOCK.lock().await;
+    let lock = store_lock(&path(dir, key));
+    let _guard = lock.lock().await;
     if entry.body.len() > MAX_BODY { invalidate(dir, key).await; return Ok(()); }
     write_entry(dir, key, entry).await?;
-    let dest = path(dir, key);
+    drop(_guard);
+    schedule_eviction(dir);
+    Ok(())
+}
+
+// Coalesce many asset writes into a single asynchronous budget scan. Logical
+// limits remain the same, but the cache can briefly exceed them during a burst.
+fn schedule_eviction(dir: &Path) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration,Instant};
+    struct BudgetJob { running:bool, dirty:bool, next:Instant }
+    static PENDING: OnceLock<Mutex<HashMap<PathBuf,BudgetJob>>> = OnceLock::new();
+    const MIN_INTERVAL:Duration=Duration::from_secs(30);
+    let pending=PENDING.get_or_init(Default::default);
+    let mut jobs=pending.lock().unwrap_or_else(|e|e.into_inner());
+    let job=jobs.entry(dir.to_owned()).or_insert_with(||BudgetJob{running:false,dirty:false,next:Instant::now()+Duration::from_secs(1)});
+    job.dirty=true;
+    if job.running{return;}
+    job.running=true;
+    let dir=dir.to_owned();
+    drop(jobs);
+    tokio::spawn(async move {
+        let mut retries=0;
+        loop {
+            let next=pending.lock().unwrap_or_else(|e|e.into_inner()).get(&dir).unwrap().next;
+            tokio::time::sleep(next.saturating_duration_since(Instant::now())).await;
+            while !crate::cache_dedup::idle() {tokio::time::sleep(Duration::from_secs(1)).await;}
+            {
+                let mut jobs=pending.lock().unwrap_or_else(|e|e.into_inner());
+                jobs.get_mut(&dir).unwrap().dirty=false;
+            }
+            let retry=evict(&dir).await.unwrap_or(false);
+            let mut jobs=pending.lock().unwrap_or_else(|e|e.into_inner());
+            let job=jobs.get_mut(&dir).unwrap();
+            job.next=Instant::now()+MIN_INTERVAL;
+            if job.dirty {retries=0;} else if retry {retries+=1;}
+            // A temporarily blocked budget pass should not restart a large
+            // SMB directory walk every second forever. Fresh writes can
+            // request another pass once the cooldown has elapsed.
+            if !job.dirty && (!retry || retries>=3) {job.running=false;break;}
+        }
+    });
+}
+
+async fn evict(dir: &Path) -> std::io::Result<bool> {
+    let directory = dir.join("cache").join("raw-live");
     // Keep the existing logical per-cache budget even if some bytes are shared
     // with other sources; account for external bodies exactly once per entry.
     let mut files = Vec::new();
     let mut body_sizes = std::collections::HashMap::<String, u64>::new();
     let mut total = 0u64;
-    let mut it = tokio::fs::read_dir(dest.parent().unwrap()).await?;
+    let mut it = tokio::fs::read_dir(&directory).await?;
     while let Some(item) = it.next_entry().await? {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        if !crate::cache_dedup::idle() { return Ok(true); }
         let p = item.path();
         if !item.file_type().await?.is_file() { continue; }
         let meta = item.metadata().await?;
@@ -182,18 +250,25 @@ pub async fn store(dir: &Path, key: &str, entry: &Entry) -> std::io::Result<()> 
     }
     files.sort_by_key(|(modified, _, _)| *modified);
     let mut count = files.len();
-    for (_, len, p) in files {
+    for (modified, len, p) in files {
+        if !crate::cache_dedup::idle() { return Ok(true); }
         if total <= MAX_CACHE && count <= MAX_FILES { break; }
-        if p != dest {
-            let body = external_for(&p).await;
-            if tokio::fs::remove_file(p).await.is_ok() {
-                if let Some(body) = body { remove_body(dir, body).await; }
-                total = total.saturating_sub(len);
-                count -= 1;
+        // The scan itself holds no writer lock. Only claim an individual
+        // eviction if serving is not currently storing a response.
+        let lock = store_lock(&p);
+        let Ok(_guard)=lock.try_lock() else { return Ok(true); };
+        if let Ok(meta)=tokio::fs::metadata(&p).await {
+            if meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH)!=modified {continue;}
+            let body=external_for(&p).await;
+            if tokio::fs::remove_file(&p).await.is_ok() {
+                crate::cache_dedup::forget_raw_meta(dir,&p);
+                if let Some(body)=body {remove_body(dir,body).await;}
+                total=total.saturating_sub(len);
+                count-=1;
             }
         }
     }
-    Ok(())
+    Ok(total > MAX_CACHE || count > MAX_FILES)
 }
 
 pub async fn invalidate(dir: &Path, key: &str) {
@@ -204,9 +279,22 @@ pub async fn invalidate(dir: &Path, key: &str) {
     }
 }
 
+/// Migrate one legacy inline entry opportunistically during idle backfill.
+pub(crate) async fn migrate_legacy_idle(dir:&Path,p:&Path) -> bool {
+    if !crate::cache_dedup::idle() {return false;}
+    let lock = store_lock(p);
+    let Ok(_guard)=lock.try_lock() else {return false;};
+    let Some(key)=p.file_stem().and_then(|s|s.to_str()) else {return true;};
+    if key.len()!=64 || !key.bytes().all(|b|b.is_ascii_hexdigit()) || p!=path(dir,key) {return true;}
+    let Some(meta)=read_meta(p).await else {return false;};
+    if meta.external_body {return true;}
+    let Some(entry)=load(dir,key).await else {return false;};
+    if write_entry(dir,key,&entry).await.is_err() {return false;}
+    read_meta(p).await.is_some_and(|m|m.external_body)
+}
+
 /// Convert the original inline entries without eviction. Run only offline.
 pub(crate) async fn migrate_legacy(dir: &Path) -> std::io::Result<()> {
-    let _guard = STORE_LOCK.lock().await;
     let root = dir.join("cache").join("raw-live");
     let mut entries = match tokio::fs::read_dir(root).await {
         Ok(v) => v,

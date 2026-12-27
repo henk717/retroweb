@@ -2,7 +2,7 @@
 //!
 //! SQLite FTS5 is contentless: original page text is never stored in the index.
 //! Each scan is streamed and old entries are reconciled only after a complete scan.
-use std::{fs, io::{Read, Cursor}, path::{Path,PathBuf}, sync::{Arc,atomic::{AtomicBool,AtomicU64,Ordering},mpsc::{self,SyncSender,Receiver}}, time::{Duration,SystemTime,UNIX_EPOCH}};
+use std::{collections::{HashSet,HashMap}, fs, io::{Read, Cursor}, path::{Path,PathBuf}, sync::{Arc,atomic::{AtomicBool,AtomicU64,Ordering},mpsc::{self,SyncSender,Receiver}}, time::{Duration,SystemTime,UNIX_EPOCH}};
 use anyhow::{Context,Result};
 use sha2::{Digest,Sha256};
 use rusqlite::{params,Connection,OptionalExtension};
@@ -13,14 +13,16 @@ use crate::html_retro::LinkMode;
 const MAX_PAGE: usize = 1024*1024;
 const MAX_META: usize = 64*1024;
 const SCAN_INTERVAL: Duration = Duration::from_secs(600);
+const SCAN_PACE: Duration = Duration::from_millis(25);
+fn pace() {loop {std::thread::sleep(SCAN_PACE);if crate::cache_dedup::idle(){break;}}}
 const MAX_RESULTS: usize = 30;
 
-pub struct SearchIndex { dir: PathBuf, tx: SyncSender<PathBuf>, rx: std::sync::Mutex<Option<Receiver<PathBuf>>>, running: AtomicBool, scanning: AtomicBool, indexed: AtomicU64, scanned: AtomicU64, gate: tokio::sync::Semaphore }
+pub struct SearchIndex { dir: PathBuf, tx: SyncSender<PathBuf>, rx: std::sync::Mutex<Option<Receiver<PathBuf>>>, running: AtomicBool, scanning: AtomicBool, indexed: AtomicU64, index_bytes: AtomicU64, scanned: AtomicU64, gate: tokio::sync::Semaphore, recent_proto: std::sync::Mutex<HashMap<String,String>> }
 #[derive(Debug)]
 pub struct Hit { pub url: String, pub target_url: String, pub title: String, pub snippet: String, pub badge: String }
 
 impl SearchIndex {
- pub fn new(dir:&Path)->Self { let (tx,rx)=mpsc::sync_channel(2048); Self{dir:dir.to_path_buf(),tx,rx:std::sync::Mutex::new(Some(rx)),running:AtomicBool::new(false),scanning:AtomicBool::new(false),indexed:AtomicU64::new(0),scanned:AtomicU64::new(0),gate:tokio::sync::Semaphore::new(3)} }
+ pub fn new(dir:&Path)->Self { let (tx,rx)=mpsc::sync_channel(2048); Self{dir:dir.to_path_buf(),tx,rx:std::sync::Mutex::new(Some(rx)),running:AtomicBool::new(false),scanning:AtomicBool::new(false),indexed:AtomicU64::new(0),index_bytes:AtomicU64::new(0),scanned:AtomicU64::new(0),gate:tokio::sync::Semaphore::new(3),recent_proto:Default::default()} }
  pub fn start(self:&Arc<Self>) {
   let Some(rx)=self.rx.lock().ok().and_then(|mut x|x.take()) else {return};
   let this=self.clone();
@@ -30,7 +32,33 @@ impl SearchIndex {
   }).ok();
  }
  pub fn notify(&self,path:PathBuf) { let _=self.tx.try_send(path); }
- pub fn status(&self)->serde_json::Value { let db=self.dir.join("cache/search/index-v1.sqlite"); serde_json::json!({"running":self.running.load(Ordering::Relaxed),"scanning":self.scanning.load(Ordering::Relaxed),"scanned":self.scanned.load(Ordering::Relaxed),"indexed":self.indexed.load(Ordering::Relaxed),"index_bytes":fs::metadata(db).map(|m|m.len()).unwrap_or(0)}) }
+ // The bounded recent map bridges the delay before the idle disk index
+ // processes a newly written cache entry. Metadata is revalidated on read.
+ pub fn note_protoweb_variant(&self,url:&str,ua:Option<&str>) {
+  if url.contains('?'){return}
+  if let Ok(mut recent)=self.recent_proto.lock(){
+   if recent.len()>=2048{recent.clear();}
+   recent.insert(url.to_owned(),ua.filter(|s|!s.trim().is_empty()).unwrap_or("Mozilla/4.08 [en] (Win98; I)").to_owned());
+  }
+ }
+ pub fn recent_protoweb_variant(&self,url:&str)->Option<String>{
+  self.recent_proto.lock().ok().and_then(|r|r.get(url).cloned())
+ }
+ pub async fn protoweb_variants(&self,url:&str)->Vec<String>{
+  if !self.running.load(Ordering::Acquire){return Vec::new()}
+  let mut result=Vec::new();
+  let q=url.to_owned();let db_path=self.dir.join("cache/search/index-v1.sqlite");
+  let saved=tokio::task::spawn_blocking(move||->Result<Vec<String>>{
+   let db=Connection::open_with_flags(db_path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+   db.busy_timeout(Duration::from_millis(100))?;
+   let mut stmt=db.prepare("SELECT ua FROM proto_variants WHERE url=?1 ORDER BY saved DESC LIMIT 8")?;
+   let rows=stmt.query_map([q],|r|r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+   Ok(rows)
+  }).await.ok().and_then(Result::ok).unwrap_or_default();
+  for ua in saved {if !result.contains(&ua){result.push(ua);}}
+  result
+ }
+ pub fn status(&self)->serde_json::Value { serde_json::json!({"running":self.running.load(Ordering::Acquire),"scanning":self.scanning.load(Ordering::Relaxed),"scanned":self.scanned.load(Ordering::Relaxed),"indexed":self.indexed.load(Ordering::Relaxed),"index_bytes":self.index_bytes.load(Ordering::Relaxed)}) }
  pub async fn search(&self,state:&AppState,query:&str,mode:LinkMode)->Vec<Hit> {
   let Ok(_permit)=self.gate.acquire().await else { return Vec::new() };
   let q=query.to_string(); let dir=self.dir.clone();
@@ -43,47 +71,87 @@ fn open(dir:&Path)->Result<Connection> {
  let parent=dir.join("cache/search"); fs::create_dir_all(&parent)?;
  let db=Connection::open(parent.join("index-v1.sqlite"))?;
  db.busy_timeout(Duration::from_millis(350))?;
- db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=NORMAL; PRAGMA temp_store=FILE; PRAGMA cache_size=-2048; PRAGMA auto_vacuum=INCREMENTAL; CREATE TABLE IF NOT EXISTS contents(id INTEGER PRIMARY KEY, digest BLOB UNIQUE NOT NULL); CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL, source TEXT NOT NULL, era TEXT NOT NULL, content_id INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS docs_content ON docs(content_id); CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts5(text, content='', contentless_delete=1, detail=none, tokenize='unicode61 remove_diacritics 2');")?;
+ db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=NORMAL; PRAGMA temp_store=FILE; PRAGMA cache_size=-2048; PRAGMA auto_vacuum=INCREMENTAL; CREATE TABLE IF NOT EXISTS contents(id INTEGER PRIMARY KEY, digest BLOB UNIQUE NOT NULL); CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL, source TEXT NOT NULL, era TEXT NOT NULL, content_id INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS docs_content ON docs(content_id); CREATE TABLE IF NOT EXISTS scanned_cache_dirs(path TEXT PRIMARY KEY,stamp TEXT NOT NULL); CREATE TABLE IF NOT EXISTS proto_variants(path TEXT PRIMARY KEY,stamp TEXT NOT NULL,url TEXT,ua TEXT,saved INTEGER); CREATE INDEX IF NOT EXISTS proto_variant_url ON proto_variants(url,saved DESC); CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts5(text, content='', contentless_delete=1, detail=none, tokenize='unicode61 remove_diacritics 2');")?;
  Ok(db)
 }
+fn publish_stats(this:&SearchIndex,db:&Connection)->Result<()> {
+ // This is a query against the saved SQLite index, not a filesystem scan.
+ // Do not replace a valid earlier count with zero on a temporary I/O error.
+ this.indexed.store(db.query_row("SELECT count(*) FROM docs",[],|r|r.get::<_,u64>(0))?,Ordering::Relaxed);
+ if let Ok(meta)=fs::metadata(this.dir.join("cache/search/index-v1.sqlite")){this.index_bytes.store(meta.len(),Ordering::Relaxed);}
+ Ok(())
+}
+fn adjust_count(this:&SearchIndex,delta:i64) {
+ // Only the index worker writes the document count.
+ if delta!=0 {this.indexed.store(this.indexed.load(Ordering::Relaxed).saturating_add_signed(delta),Ordering::Relaxed);}
+}
 fn worker(this:&SearchIndex,rx:Receiver<PathBuf>)->Result<()> {
- let mut db=open(&this.dir)?;this.running.store(true,Ordering::Relaxed);
+ let mut db=open(&this.dir)?;
+ // Saved pages are available before maintenance. Publish their count before
+ // marking the index ready, so restart never looks like a lost index.
+ publish_stats(this,&db)?;
+ this.scanning.store(true,Ordering::Relaxed);
+ this.running.store(true,Ordering::Release);
  tracing::info!("cache search: starting background index; page text is not stored in the index");
  loop {
   this.scanning.store(true,Ordering::Relaxed);this.scanned.store(0,Ordering::Relaxed);
   let generation=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(i64::MAX as u128) as i64;
-  let result=scan(&mut db,&this.dir,generation,this,&rx);
+  let mut skipped=HashSet::new();
+  let result=scan(&mut db,&this.dir,generation,this,&rx,&mut skipped);
   if let Err(e)=result {tracing::warn!("cache search scan incomplete; old entries retained: {e:#}");}
-  else if let Err(e)=reconcile(&mut db,&this.dir,generation) {tracing::warn!("cache search reconciliation failed: {e:#}");}
-  this.indexed.store(db.query_row("SELECT count(*) FROM docs",[],|r|r.get::<_,u64>(0)).unwrap_or(0),Ordering::Relaxed);
+  else if let Err(e)=reconcile(&mut db,&this.dir,generation,&skipped,this) {tracing::warn!("cache search reconciliation failed: {e:#}");}
+  if let Err(e)=publish_stats(this,&db){tracing::warn!("cache search statistics refresh failed: {e:#}");}
   this.scanning.store(false,Ordering::Relaxed);
   tracing::info!("cache search: scan complete; {} indexed pages",this.indexed.load(Ordering::Relaxed));
   let until=std::time::Instant::now()+SCAN_INTERVAL;
   while let Some(left)=until.checked_duration_since(std::time::Instant::now()) {
-   match rx.recv_timeout(left) { Ok(path)=>{ if let Err(e)=update(&mut db,&this.dir,&path,generation,true) {tracing::debug!("cache search update: {e:#}");} }, Err(mpsc::RecvTimeoutError::Timeout)=>break,Err(mpsc::RecvTimeoutError::Disconnected)=>return Ok(()) }
+   match rx.recv_timeout(left) { Ok(path)=>{ pace();match update(&mut db,&this.dir,&path,generation,true) {Ok(delta)=>adjust_count(this,delta),Err(e)=>tracing::debug!("cache search update: {e:#}")}; }, Err(mpsc::RecvTimeoutError::Timeout)=>break,Err(mpsc::RecvTimeoutError::Disconnected)=>return Ok(()) }
   }
  }
 }
-fn scan(db:&mut Connection,dir:&Path,generation:i64,this:&SearchIndex,rx:&Receiver<PathBuf>)->Result<()> {
+fn scan(db:&mut Connection,dir:&Path,generation:i64,this:&SearchIndex,rx:&Receiver<PathBuf>,skipped:&mut HashSet<String>)->Result<()> {
  for root in [dir.join("cache/wayback"),dir.join("cache/protoweb"),dir.join("cache/raw-live"),dir.join("sites")] {
-  if root.exists(){ walk(db,dir,&root,generation,this,rx,0)?; }
+  if root.exists(){ walk(db,dir,&root,generation,this,rx,0,skipped)?; }
  }
  Ok(())
 }
-fn walk(db:&mut Connection,root:&Path,dir:&Path,generation:i64,this:&SearchIndex,rx:&Receiver<PathBuf>,depth:usize)->Result<()> {
+fn cache_dir_stamp(dir:&Path)->Option<String> {
+ let m=fs::symlink_metadata(dir).ok()?;if !m.is_dir()||m.file_type().is_symlink(){return None;}
+ Some(m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos().to_string())
+}
+fn walk(db:&mut Connection,root:&Path,dir:&Path,generation:i64,this:&SearchIndex,rx:&Receiver<PathBuf>,depth:usize,skipped:&mut HashSet<String>)->Result<()> {
  if depth>64 {return Ok(())}
+ let key=dir.strip_prefix(root)?.to_string_lossy().replace('\\',"/");
+ // Managed cache entries are replaced atomically. Completed unchanged leaf
+ // directories require no file enumeration, fingerprinting or reconciliation.
+ // Local site files may be edited in place, so never use this shortcut there.
+ let initial=if key.starts_with("cache/"){cache_dir_stamp(dir)}else{None};
+ let checkpoint=|fp:&str|if key.starts_with("cache/protoweb"){format!("variants-v1:{fp}")}else{fp.to_owned()};
+ if let Some(fp)=&initial {
+  if db.prepare_cached("SELECT EXISTS(SELECT 1 FROM scanned_cache_dirs WHERE path=?1 AND stamp=?2)")?.query_row(params![key,checkpoint(fp)],|r|r.get::<_,bool>(0))? {
+   skipped.insert(key);return Ok(());
+  }
+ }
  let list=fs::read_dir(dir).with_context(||format!("reading {}",dir.display()))?;
+ let mut leaf=true;let mut complete=true;
  for ent in list {
+  pace();
   let ent=ent?; let ty=ent.file_type()?; if ty.is_symlink(){continue};
   let name=ent.file_name(); if name.to_string_lossy().starts_with('.') {continue}
-  if ty.is_dir(){walk(db,root,&ent.path(),generation,this,rx,depth+1)?;}
+  if ty.is_dir(){leaf=false;walk(db,root,&ent.path(),generation,this,rx,depth+1,skipped)?;}
   else if ty.is_file(){
-   let p=ent.path(); if is_candidate(root,&p){if let Err(e)=update(db,root,&p,generation,false) {tracing::debug!("cache search skipped unreadable file: {e:#}");}this.scanned.fetch_add(1,Ordering::Relaxed);}
-   if this.scanned.load(Ordering::Relaxed)%64==0 { for _ in 0..16 { match rx.try_recv(){Ok(p)=>{let _=update(db,root,&p,generation,true);},Err(_)=>break} } }
+   let p=ent.path(); if is_candidate(root,&p){match update(db,root,&p,generation,false) {Ok(delta)=>adjust_count(this,delta),Err(e)=>{complete=false;tracing::debug!("cache search skipped unreadable file: {e:#}");}}this.scanned.fetch_add(1,Ordering::Relaxed);}
+   if this.scanned.load(Ordering::Relaxed)%64==0 { for _ in 0..16 { match rx.try_recv(){Ok(p)=>{pace();if let Ok(delta)=update(db,root,&p,generation,true){adjust_count(this,delta);}},Err(_)=>break} } }
   }
+ }
+ if leaf && complete {
+  if let Some(fp)=initial {if cache_dir_stamp(dir).as_deref()==Some(&fp) {
+   db.prepare_cached("INSERT INTO scanned_cache_dirs(path,stamp) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp")?.execute(params![key,checkpoint(&fp)])?;
+  }}
  }
  Ok(())
 }
+
 fn is_candidate(root:&Path,path:&Path)->bool {
  let Ok(rel)=path.strip_prefix(root) else{return false};
  let s=rel.to_string_lossy().replace('\\',"/");
@@ -112,36 +180,49 @@ fn unlink_content(db:&Connection,id:i64)->Result<()> {
  }
  Ok(())
 }
-fn remove(db:&Connection,path:&str)->Result<()> {
+fn remove(db:&Connection,path:&str)->Result<i64> {
  let id:Option<i64>=db.query_row("SELECT content_id FROM docs WHERE path=?1",[path],|r|r.get(0)).optional()?;
- if let Some(id)=id {db.execute_batch("BEGIN IMMEDIATE")?;let res=(||->Result<()>{db.execute("DELETE FROM docs WHERE path=?1",[path])?;unlink_content(db,id)?;Ok(())})(); if res.is_ok(){db.execute_batch("COMMIT")?}else{let _=db.execute_batch("ROLLBACK");}res?;}
+ if let Some(id)=id {db.execute_batch("BEGIN IMMEDIATE")?;let res=(||->Result<()>{db.execute("DELETE FROM docs WHERE path=?1",[path])?;unlink_content(db,id)?;Ok(())})(); if res.is_ok(){db.execute_batch("COMMIT")?}else{let _=db.execute_batch("ROLLBACK");}res?;return Ok(-1);}
+ Ok(0)
+}
+fn update_proto_variant(db:&Connection,root:&Path,p:&Path,key:&str)->Result<()> {
+ if !key.starts_with("cache/protoweb/"){return Ok(())}
+ let Some(fp)=stamp(p) else {db.execute("DELETE FROM proto_variants WHERE path=?1",[key])?;return Ok(())};
+ if db.prepare_cached("SELECT EXISTS(SELECT 1 FROM proto_variants WHERE path=?1 AND stamp=?2)")?.query_row(params![key,fp],|r|r.get::<_,bool>(0))?{return Ok(())}
+ let raw=read_limited(p,MAX_META)?;
+ let info=crate::protoweb_upstream::public_variant_info(root,p,&raw);
+ if stamp(p).as_deref()!=Some(&fp){return Ok(())}
+ let (url,ua,saved)=match info{Some((u,a,s))=>(Some(u),Some(a),Some(s)),None=>(None,None,None)};
+ db.prepare_cached("INSERT INTO proto_variants(path,stamp,url,ua,saved) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp,url=excluded.url,ua=excluded.ua,saved=excluded.saved")?.execute(params![key,fp,url,ua,saved])?;
  Ok(())
 }
-fn update(db:&mut Connection,root:&Path,p:&Path,_generation:i64,force:bool)->Result<()> {
- if !is_candidate(root,p){return Ok(())}
- let Ok(rel)=p.strip_prefix(root) else{return Ok(())};let key=rel.to_string_lossy().replace('\\',"/");
+fn update(db:&mut Connection,root:&Path,p:&Path,_generation:i64,force:bool)->Result<i64> {
+ if !is_candidate(root,p){return Ok(0)}
+ let Ok(rel)=p.strip_prefix(root) else{return Ok(0)};let key=rel.to_string_lossy().replace('\\',"/");
+ update_proto_variant(db,root,p,&key)?;
  let fp=match fingerprint(root,p){Some(v)=>v,None=>return remove(db,&key)};
  let old:Option<(i64,String)>=db.query_row("SELECT content_id,fingerprint FROM docs WHERE path=?1",[&key],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
- if !force && old.as_ref().is_some_and(|(_,v)|v==&fp) {return Ok(())}
+ if !force && old.as_ref().is_some_and(|(_,v)|v==&fp) {return Ok(0)}
  let doc=read_page(root,p)?;
- if fingerprint(root,p).as_deref()!=Some(&fp){return Ok(())}
+ if fingerprint(root,p).as_deref()!=Some(&fp){return Ok(0)}
  let Some(doc)=doc else{return remove(db,&key)};
  let mut digest=Sha256::new();digest.update((doc.title.len() as u64).to_le_bytes());digest.update(doc.title.as_bytes());digest.update(doc.text.as_bytes());let digest=digest.finalize();
  let tx=db.transaction()?;
  let content:Option<i64>=tx.query_row("SELECT id FROM contents WHERE digest=?1",[digest.as_slice()],|r|r.get(0)).optional()?;
  let id=if let Some(id)=content{id}else{tx.execute("INSERT INTO contents(digest) VALUES(?1)",[digest.as_slice()])?;let id=tx.last_insert_rowid();tx.execute("INSERT INTO terms(rowid,text) VALUES(?1,?2)",params![id,distinct_terms(&doc.title,&doc.text)])?;id};
  tx.execute("INSERT INTO docs(path,fingerprint,url,title,source,era,content_id) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(path) DO UPDATE SET fingerprint=excluded.fingerprint,url=excluded.url,title=excluded.title,source=excluded.source,era=excluded.era,content_id=excluded.content_id",params![key,fp,doc.url,doc.title,doc.source,doc.era,id])?;
+ let delta=if old.is_none(){1}else{0};
  if let Some((old_id,_))=old {if old_id!=id{unlink_content(&tx,old_id)?;}}
- tx.commit()?;Ok(())
+ tx.commit()?;Ok(delta)
 }
-fn reconcile(db:&mut Connection,root:&Path,_generation:i64)->Result<()> {
+fn reconcile(db:&mut Connection,root:&Path,_generation:i64,skipped:&HashSet<String>,this:&SearchIndex)->Result<()> {
  // Walk existing rows in bounded batches; an incomplete directory scan never
  // triggers this pass. Only remove files that are actually gone.
  let mut after=0i64;
  loop {
   let batch:Vec<(i64,String)>={let mut st=db.prepare("SELECT id,path FROM docs WHERE id > ?1 ORDER BY id LIMIT 256")?;let rows=st.query_map([after],|r|Ok((r.get(0)?,r.get(1)?)))?;rows.collect::<rusqlite::Result<_>>()?};
   if batch.is_empty(){break}
-  for (id,p) in batch {after=id; if fingerprint(root,&root.join(&p)).is_none() {remove(db,&p)?;} }
+  for (id,p) in batch {after=id;if p.rsplit_once('/').is_some_and(|(parent,_)|skipped.contains(parent)){continue;}pace();if fingerprint(root,&root.join(&p)).is_none() {adjust_count(this,remove(db,&p)?);} }
  }
  db.execute_batch("PRAGMA incremental_vacuum(64)")?; Ok(())
 }

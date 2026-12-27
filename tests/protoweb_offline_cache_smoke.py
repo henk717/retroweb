@@ -35,12 +35,12 @@ with tempfile.TemporaryDirectory() as tmp:
    server.shutdown();server.server_close()
    for u in urls:
     status,source,location,body=request(port,u);assert status in (200,301) and source.startswith(('protoweb-cache','ftp-protoweb-cache')),(u,status,source,body[:200]);print('cached',u,status,source)
-   assert request(port,'http://www.inode.test/encoded')[1]!='protoweb-cache'
+   assert request(port,'http://www.inode.test/encoded')[1:] == ('protoweb-cache',None,b'ENCODED')
    assert request(port,'ftp://alice:secret@archive.test/')[1]!='ftp-protoweb-cache'
    assert request(port,'ftp://archive.test/',{'Authorization':'Basic YTpi'})[1]!='ftp-protoweb-cache'
    assert request(port,'http://www.inode.test/',{'Accept-Encoding':'gzip, identity;q=0'})[1]!='protoweb-cache'
-   assert request(port,'http://www.inode.test/',{'Cookie':'private=1'})[1]!='protoweb-cache'
-   print('PASS: HTTP redirect + FTP survive outage; compressed, authenticated and unacceptable identity variants stay isolated')
+   assert request(port,'http://www.inode.test/',{'Cookie':'private=1'})[1:] == ('protoweb-cache',None,b'<html>INODE CACHED</html>')
+   print('PASS: HTTP redirect + FTP survive outage; compressed copies decode, anonymous cookie fallback is safe, authenticated and unacceptable identity requests stay isolated')
   finally:
    proc.terminate()
    try:proc.wait(timeout=5)

@@ -32,6 +32,7 @@ mod config;
 mod docker_sites;
 mod download_headers;
 mod dynamic_sites;
+mod dynamic_script;
 mod html_retro;
 mod http_wire;
 mod img_retro;
@@ -68,6 +69,7 @@ mod protoweb_sessions;
 mod proxy;
 mod raw_cache;
 mod cache_dedup;
+mod cache_writes;
 mod search_index;
 mod noproto_index;
 mod status_details;
@@ -486,6 +488,7 @@ async fn server_main() -> Result<()> {
                 .await;
             }
 
+            crate::cache_dedup::start_idle_backfill(&state.data_dir);
             spawn_background_rss_poller(state.clone());
 
             let listener = TcpListener::bind(&cfg.listen)
@@ -625,6 +628,7 @@ async fn server_main() -> Result<()> {
                     }
                     _ = shutdown_signal() => {
                         info!("shutting down RetroWeb...");
+                        if !state.cache_writes.flush(std::time::Duration::from_secs(5)).await { warn!("cache writes still pending at shutdown"); }
                         break;
                     }
                 }

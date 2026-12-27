@@ -83,13 +83,23 @@ with tempfile.TemporaryDirectory(prefix='retroweb-raw-cache-') as d:
         r=request(p,base+'/gzip',headers={'Accept-Encoding':'gzip'}); assert (gzip.decompress(r[2]) if r[2].startswith(b'\x1f\x8b') else r[2])==b'compressed bytes'
         assert request(p,base+'/corrupt')[0]==200
         cachedir = root/'data/cache/raw-live'
-        damaged = [f for f in cachedir.glob('*.cache') if f.read_bytes().endswith(b'unique integrity test payload')]; assert len(damaged)==1
+        # A live response no longer waits for cache persistence.
+        deadline=time.monotonic()+10
+        damaged=[]
+        while time.monotonic()<deadline:
+            damaged=[f for f in cachedir.glob('*.body') if f.read_bytes()==b'unique integrity test payload']
+            if damaged: break
+            time.sleep(.05)
+        assert len(damaged)==1
         with damaged[0].open('r+b') as f: f.seek(-1,2); f.write(b'X')
         # Oversized old entries are evicted without touching unrelated files.
         filler = cachedir/'old.cache'
         with filler.open('wb') as f: f.truncate(256 * 1024 * 1024)
         os.utime(filler,(1,1)); marker=cachedir/'keep.txt'; marker.write_text('keep')
         assert request(p,base+'/evict-trigger')[0]==200
+        # Budget maintenance is intentionally deferred until traffic is quiet.
+        deadline=time.monotonic()+15
+        while filler.exists() and time.monotonic()<deadline: time.sleep(.1)
         assert not filler.exists() and marker.read_text()=='keep'
         for path in ['/private','/cookie','/revalidate','/zero-age','/vary-cookie','/vary-language','/gone','/gone410','/missing-no-store','/change-private','/query?secret=abc','/auth','/cookie-request','/post-only']:
             if path=='/auth': request(p,base+path,headers={'Authorization':'Basic c2VjcmV0'})

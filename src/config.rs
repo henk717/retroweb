@@ -761,12 +761,14 @@ pub struct AppState {
     pub(crate) document_sources: crate::protoweb_sessions::DocumentSources,
     pub(crate) noproto_index: crate::noproto_index::NoProtoIndex,
     pub(crate) search_index: Arc<crate::search_index::SearchIndex>,
+    pub(crate) cache_writes: crate::cache_writes::CacheWrites,
     pub(crate) status_details: crate::status_details::StatusDetails,
     pub mail_store: Arc<MailStore>,
     pub bots: Arc<crate::bots::BotService>,
     pub messenger: crate::messenger::MessengerService,
     pub browservice: Arc<BrowserviceEngine>,
     pub dynamic_sites: Arc<DynamicSiteRegistry>,
+    pub(crate) local_sites: crate::local_sites::LocalSiteRegistry,
     pub docker_sites: Arc<DockerSiteManager>,
     pub settings: RwLock<RuntimeSettings>,
     pub stats: StatsCounters,
@@ -785,6 +787,7 @@ pub struct AppState {
     pub geo_cache: RwLock<HashMap<String, (std::time::Instant, Option<crate::client_geo::GeoPoint>)>>,
     /// Where this node is, for the visitors who arrive from the LAN.
     pub egress_cache: RwLock<Option<(std::time::Instant, Option<std::net::IpAddr>)>>,
+    egress_read: Arc<std::sync::Mutex<Option<tokio::sync::watch::Receiver<Option<serial_nat::egress::EgressPolicy>>>>>,
     pub mitm_authority: Arc<MitmAuthority>,
     /// The live SIP state; written by the SIP manager threads.
     pub sip_status: Arc<std::sync::Mutex<SipStatus>>,
@@ -877,6 +880,7 @@ impl AppState {
             document_sources: crate::protoweb_sessions::DocumentSources::default(),
             noproto_index: crate::noproto_index::NoProtoIndex::default(),
             search_index: Arc::new(crate::search_index::SearchIndex::new(&data_dir)),
+            cache_writes: Default::default(),
             status_details: crate::status_details::StatusDetails::default(),
             listen_addr: cfg.listen.clone(),
             data_dir: data_dir.clone(),
@@ -887,6 +891,7 @@ impl AppState {
             bots,
             browservice,
             dynamic_sites,
+            local_sites: crate::local_sites::LocalSiteRegistry::new(&data_dir),
             docker_sites,
             settings: RwLock::new(settings),
             stats: StatsCounters::default(),
@@ -900,10 +905,44 @@ impl AppState {
             weather_cache: RwLock::new(HashMap::new()),
             geo_cache: RwLock::new(HashMap::new()),
             egress_cache: RwLock::new(None),
+            egress_read: Default::default(),
             mitm_authority,
             sip_status: Arc::new(std::sync::Mutex::new(SipStatus::default())),
             serial_incoming: Default::default(),
         }))
+    }
+
+    /// Share a concurrent policy-file read among all live requests. No stale
+    /// Direct result is cached between reads, and a stuck OS operation can
+    /// never spawn a new wave of blocking jobs. Trusted local/retro routing
+    /// does not call this method at all.
+    pub(crate) async fn load_egress_policy(&self, retro_only: bool) -> serial_nat::egress::EgressPolicy {
+        use serial_nat::egress::EgressPolicy;
+        if retro_only { return EgressPolicy::RetroOnly; }
+        let mut receiver = {
+            let mut active = self.egress_read.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = active.as_ref() { active.clone() } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                *active = Some(rx.clone());
+                let (dir, active) = (self.data_dir.clone(), self.egress_read.clone());
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || EgressPolicy::load(&dir, false))
+                        .await.unwrap_or(EgressPolicy::RetroOnly);
+                    // Clear the in-flight slot before notifying old waiters;
+                    // a later request must start a fresh read.
+                    *active.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    let _ = tx.send(Some(result));
+                });
+                rx
+            }
+        };
+        let policy = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            loop {
+                if let Some(policy) = receiver.borrow_and_update().clone() { return policy; }
+                if receiver.changed().await.is_err() { return EgressPolicy::RetroOnly; }
+            }
+        }).await.unwrap_or(EgressPolicy::RetroOnly);
+        if self.settings.read().await.retro_services_only { EgressPolicy::RetroOnly } else { policy }
     }
 
     /// The admin password in force right now. Locked, because the settings

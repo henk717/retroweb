@@ -1,0 +1,36 @@
+name = "RetroWeb Community & Data Lab"
+domains = ["sim.retroweb.org", "*.sim.retroweb.org"]
+rss = true
+weather = true
+
+# Arbitrary external feeds are declared by the site operator, not the visitor.
+[[sources]]
+name = "earthquakes"
+url = "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_day.geojson"
+json_pointer = "/features"
+ttl_secs = 900
+limit = 8
+
+[[routes]]
+path = "/"
+template = "index.html"
+script = "index.rws"
+
+[[routes]]
+path = "/forum.txt"
+template = "export.txt"
+script = "index.rws"
+content_type = "text/plain; charset=utf-8"
+
+[[sources]]
+name = "radio_stations"
+url = "https://de1.api.radio-browser.info/json/stations/bycodec/MP3?limit=5&order=clickcount&reverse=true&hidebroken=true"
+ttl_secs = 900
+limit = 5
+
+[[routes]]
+path = "/listen.pls"
+template = "listen.pls"
+script = "index.rws"
+content_type = "audio/x-scpls"
+download = "tunein.pls"

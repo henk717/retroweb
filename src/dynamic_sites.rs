@@ -1,16 +1,7 @@
 //! Dynamic Legacy Website & CGI/PHTML/ASP Simulation Framework (`src/dynamic_sites.rs`).
 //!
-//! Designed to make remaking data-driven 1990s websites (such as `shoutcast.com` with live
-//! modern internet radio streams & `.pls` Winamp playlists, stock tickers, WebRings, TOP-100
-//! directories, or legacy `.phtml` / `.cgi` / `.asp` endpoints) effortless.
-//!
-//! Two ways to build a dynamic legacy site:
-//! 1. **Compiled Rust `LegacySiteApp` trait**: Register a struct in `DynamicSiteRegistry::with_builtin_apps()`
-//!    with full access to `DynamicRequestContext`, TTL-cached HTTPS JSON/XML feeds (`fetch_json_cached`),
-//!    vintage HTML 3.2 helpers, and Winamp `.pls` / `.m3u` response builders.
-//! 2. **Hot-Reloaded Declarative `data/dynamic/<site>/site.toml` + Templates**: Drop a `site.toml`
-//!    and `.html` / `.phtml` / `.pls` templates into `data/dynamic/<site>/` with `{{field}}`,
-//!    `{{#each items}}...{{/each}}`, and `{{#if field}}...{{/if}}` bindings backed by live JSON APIs.
+//! Hot-reloaded HTML/CGI routes, cached external data, portal news and weather,
+//! and bounded RetroScript programs with site-local persistent storage.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -51,12 +42,14 @@ pub struct DynamicRequestContext<'a> {
     pub query: HashMap<String, String>,
     pub form: HashMap<String, String>,
     pub link_mode: LinkMode,
+    #[allow(dead_code)] // Extension API for compiled LegacySiteApp implementations.
     pub http_client: &'a reqwest::Client,
     pub feed_cache: &'a DataFeedCache,
 }
 
 impl<'a> DynamicRequestContext<'a> {
     /// Get a parameter from query string first, then POST form body.
+    #[allow(dead_code)] // Extension API for compiled legacy apps.
     pub fn param(&self, key: &str) -> Option<&str> {
         self.query
             .get(key)
@@ -65,6 +58,7 @@ impl<'a> DynamicRequestContext<'a> {
     }
 
     /// Fetch and parse a modern HTTPS JSON endpoint with memory + disk TTL caching.
+    #[allow(dead_code)] // Extension API for compiled legacy apps.
     pub async fn fetch_json_cached(
         &self,
         cache_key: &str,
@@ -91,13 +85,14 @@ impl LegacyResponse {
         };
         HttpResponse::ok(
             "text/html; charset=iso-8859-1",
-            out.into_bytes(),
+            out.chars().map(|c| u8::try_from(c as u32).unwrap_or(b'?')).collect::<Vec<_>>(),
             source_tag,
         )
     }
 
     /// Build a downloadable Winamp 2.x SHOUTcast `.pls` (`audio/x-scpls`) playlist!
     /// Each entry is `(station_title, stream_url)`.
+    #[allow(dead_code)] // Extension API for compiled legacy apps.
     pub fn pls_playlist(filename: &str, entries: &[(String, String)]) -> HttpResponse {
         let mut body = format!("[playlist]\r\nnumberofentries={}\r\n", entries.len());
         for (idx, (title, stream_url)) in entries.iter().enumerate() {
@@ -115,6 +110,7 @@ impl LegacyResponse {
     }
 
     /// Build a classic `.m3u` (`audio/x-mpegurl`) stream playlist.
+    #[allow(dead_code)] // Extension API for compiled legacy apps.
     pub fn m3u_playlist(filename: &str, entries: &[(String, String)]) -> HttpResponse {
         let mut body = String::from("#EXTM3U\r\n");
         for (title, stream_url) in entries {
@@ -169,23 +165,33 @@ impl DataFeedCache {
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {
-                let text = resp.text().await?;
-                self.mem
-                    .write()
-                    .await
-                    .insert(cache_key.to_string(), (Instant::now(), text.clone()));
+            Ok(mut resp) if resp.status().is_success() => {
+                let mut bytes = Vec::new();
+                while let Some(chunk) = resp.chunk().await? {
+                    anyhow::ensure!(bytes.len() + chunk.len() <= 1024 * 1024, "dynamic feed exceeds 1 MiB");
+                    bytes.extend_from_slice(&chunk);
+                }
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                {
+                    let mut mem = self.mem.write().await;
+                    if mem.len() >= 128 && !mem.contains_key(cache_key) { mem.clear(); }
+                    mem.insert(cache_key.to_string(), (Instant::now(), text.clone()));
+                }
+                // Cache only successful bounded payloads; evict the oldest query variants.
                 let _ = tokio::fs::write(&disk_path, &text).await;
+                self.prune_disk_cache().await;
                 Ok(text)
             }
             Ok(resp) => {
                 if let Ok(stale) = tokio::fs::read_to_string(&disk_path).await {
+                    anyhow::ensure!(stale.len() <= 1024 * 1024, "cached feed too large");
                     return Ok(stale);
                 }
                 anyhow::bail!("upstream {} returned HTTP {}", url, resp.status())
             }
             Err(e) => {
                 if let Ok(stale) = tokio::fs::read_to_string(&disk_path).await {
+                    anyhow::ensure!(stale.len() <= 1024 * 1024, "cached feed too large");
                     return Ok(stale);
                 }
                 Err(e).with_context(|| format!("failed fetching dynamic feed {url}"))
@@ -193,6 +199,7 @@ impl DataFeedCache {
         }
     }
 
+    #[allow(dead_code)] // Extension API for compiled legacy apps.
     pub async fn fetch_json_cached(
         &self,
         client: &reqwest::Client,
@@ -206,6 +213,22 @@ impl DataFeedCache {
         let parsed: serde_json::Value =
             serde_json::from_str(&raw).with_context(|| format!("invalid JSON from {url}"))?;
         Ok(parsed)
+    }
+
+    async fn prune_disk_cache(&self) {
+        let Ok(mut entries) = tokio::fs::read_dir(&self.cache_dir).await else { return; };
+        let mut files = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry.path().extension().and_then(|s| s.to_str()) != Some("cache") { continue; }
+            if let Ok(meta) = entry.metadata().await {
+                if meta.is_file() { files.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), entry.path())); }
+            }
+        }
+        let excess = files.len().saturating_sub(256);
+        if excess > 0 {
+            files.sort_unstable_by_key(|v| v.0);
+            for (_, path) in files.into_iter().take(excess) { let _ = tokio::fs::remove_file(path).await; }
+        }
     }
 
     fn disk_file_for(&self, key: &str) -> PathBuf {
@@ -225,6 +248,10 @@ impl DataFeedCache {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeclarativeSiteManifest {
+    #[serde(default)]
+    pub rss: bool,
+    #[serde(default)]
+    pub weather: bool,
     pub name: String,
     pub domains: Vec<String>,
     #[serde(default)]
@@ -235,6 +262,8 @@ pub struct DeclarativeSiteManifest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeclarativeDataSource {
+    #[serde(default)]
+    pub format: String,
     pub name: String,
     pub url: String,
     #[serde(default = "default_ttl")]
@@ -247,6 +276,10 @@ pub struct DeclarativeDataSource {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeclarativeRoute {
+    #[serde(default)]
+    pub script: Option<String>,
+    #[serde(default)]
+    pub download: Option<String>,
     pub path: String,
     pub template: String,
     #[serde(default = "default_html_ct")]
@@ -273,20 +306,33 @@ fn default_html_ct() -> String {
 
 /// Central registry holding both compiled Rust `LegacySiteApp`s and disk-backed `data/dynamic/*` manifests.
 pub struct DynamicSiteRegistry {
-    data_dir: PathBuf,
     pub feed_cache: DataFeedCache,
     apps: Vec<Arc<dyn LegacySiteApp>>,
+    slots: tokio::sync::Semaphore,
+    manifests: Arc<std::sync::RwLock<Vec<(PathBuf, DeclarativeSiteManifest)>>>,
 }
 
 impl DynamicSiteRegistry {
     pub fn new(data_dir: &Path) -> Self {
         let dyn_dir = data_dir.join("dynamic");
         let _ = std::fs::create_dir_all(&dyn_dir);
-        let _ = seed_dynamic_readme(&dyn_dir);
+        if let Err(e) = seed_dynamic_demo(&dyn_dir) { tracing::warn!("Could not seed Dynamic Pages: {e}"); }
+        let manifests = Arc::new(std::sync::RwLock::new(Self::scan_manifests(&dyn_dir).unwrap_or_default()));
+        let weak = Arc::downgrade(&manifests);
+        let _ = std::thread::Builder::new().name("dynamic-discovery".into()).spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                let Some(manifests) = weak.upgrade() else { break; };
+                if let Some(fresh) = Self::scan_manifests(&dyn_dir) {
+                    *manifests.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+                }
+            }
+        });
         Self {
-            data_dir: data_dir.to_path_buf(),
+            manifests,
             feed_cache: DataFeedCache::new(data_dir),
-            apps: vec![Arc::new(SimShowcaseApp)],
+            apps: vec![],
+            slots: tokio::sync::Semaphore::new(16),
         }
     }
 
@@ -333,7 +379,7 @@ impl DynamicSiteRegistry {
     /// Attempt to serve `http://<host><path_and_query>` from a dynamic legacy app or manifest.
     pub async fn try_serve(
         &self,
-        http_client: &reqwest::Client,
+        state: &crate::config::AppState,
         host: &str,
         path_and_query: &str,
         req: &ParsedRequest,
@@ -345,6 +391,12 @@ impl DynamicSiteRegistry {
             .unwrap_or((path_and_query, ""));
         let path = if raw_path.is_empty() { "/" } else { raw_path };
 
+        if raw_query.len() > 16 * 1024 || req.body.len() > 64 * 1024 {
+            if self.matches_host(&h).await {
+                return Some(HttpResponse::retro_error(413, "Payload Too Large", "Dynamic request too large", "Use a smaller form or query."));
+            }
+            return None;
+        }
         let query: HashMap<String, String> = parse_query_params(raw_query).into_iter().collect();
         let form: HashMap<String, String> = if req.method == "POST" {
             parse_query_params(&String::from_utf8_lossy(&req.body))
@@ -360,7 +412,7 @@ impl DynamicSiteRegistry {
             query,
             form,
             link_mode,
-            http_client,
+            http_client: &state.http_client,
             feed_cache: &self.feed_cache,
         };
 
@@ -379,7 +431,7 @@ impl DynamicSiteRegistry {
                 continue;
             }
             if let Some(resp) = self
-                .serve_declarative_site(&site_dir, &manifest, &ctx)
+                .serve_declarative_site(&site_dir, &manifest, &ctx, state, req)
                 .await
             {
                 return Some(resp);
@@ -390,23 +442,22 @@ impl DynamicSiteRegistry {
     }
 
     async fn load_declarative_manifests(&self) -> Vec<(PathBuf, DeclarativeSiteManifest)> {
+        self.manifests.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn scan_manifests(root: &Path) -> Option<Vec<(PathBuf, DeclarativeSiteManifest)>> {
         let mut out = Vec::new();
-        let root = self.data_dir.join("dynamic");
-        let Ok(mut rd) = tokio::fs::read_dir(&root).await else {
-            return out;
-        };
-        while let Ok(Some(ent)) = rd.next_entry().await {
+        let rd = std::fs::read_dir(root).ok()?;
+        for ent in rd.flatten() {
             let dir = ent.path();
             let toml_path = dir.join("site.toml");
-            if toml_path.is_file() {
-                if let Ok(raw) = tokio::fs::read_to_string(&toml_path).await {
-                    if let Ok(manifest) = toml::from_str::<DeclarativeSiteManifest>(&raw) {
-                        out.push((dir, manifest));
-                    }
+            if let Ok(raw) = std::fs::read_to_string(&toml_path) {
+                if let Ok(manifest) = toml::from_str::<DeclarativeSiteManifest>(&raw) {
+                    out.push((dir, manifest));
                 }
             }
         }
-        out
+        Some(out)
     }
 
     async fn serve_declarative_site(
@@ -414,6 +465,8 @@ impl DynamicSiteRegistry {
         site_dir: &Path,
         manifest: &DeclarativeSiteManifest,
         ctx: &DynamicRequestContext<'_>,
+        state: &crate::config::AppState,
+        req: &ParsedRequest,
     ) -> Option<HttpResponse> {
         let route = manifest.routes.iter().find(|r| {
             r.path == ctx.path
@@ -422,8 +475,14 @@ impl DynamicSiteRegistry {
                 || r.path == "*"
         })?;
 
-        let tpl_path = site_dir.join(&route.template);
-        let tpl_raw = tokio::fs::read_to_string(&tpl_path).await.ok()?;
+        let Ok(_slot) = self.slots.try_acquire() else {
+            return Some(HttpResponse::retro_error(503, "Service Unavailable", "Dynamic Pages busy", "Please try again shortly."));
+        };
+        let error = || HttpResponse::retro_error(500, "Internal Server Error", "Dynamic Page error", "The site could not render this route. Check the server log.");
+        let tpl_raw = match read_site_file(site_dir, &route.template).await {
+            Ok(raw) => raw,
+            Err(e) => { tracing::warn!("Dynamic template: {e}"); return Some(error()); }
+        };
 
         // Build template data root object containing `query`, `host`, `path`, and all fetched `sources`
         let mut root_map = serde_json::Map::new();
@@ -444,47 +503,97 @@ impl DynamicSiteRegistry {
                 .entry(k.clone())
                 .or_insert_with(|| serde_json::Value::String(v.clone()));
         }
-        root_map.insert("params".to_string(), serde_json::Value::Object(q_map));
+        root_map.insert("params".to_string(), serde_json::Value::Object(q_map.clone()));
+        root_map.insert("query".into(), serde_json::json!(ctx.query));
+        root_map.insert("form".into(), serde_json::json!(ctx.form));
+        root_map.insert("method".into(), serde_json::json!(req.method));
+        if manifest.rss {
+            // Same news wire and background refresh as the built-in portals.
+            let news = state.rss_articles.read().await;
+            root_map.insert("rss".into(), serde_json::json!(news.iter().take(50).collect::<Vec<_>>()));
+        }
+        if manifest.weather {
+            let params: HashMap<String,String> = ctx.query.iter().chain(ctx.form.iter()).map(|(k,v)|(k.clone(),v.clone())).collect();
+            let (city, weather) = crate::startpages::visitor_weather(state, &params).await;
+            root_map.insert("weather".into(), serde_json::json!(weather));
+            root_map.insert("weather_city".into(), serde_json::json!(city));
+        }
 
-        for src in &manifest.sources {
-            // Substitute `{{params.foo}}` inside source URL so dynamic search/genre queries work!
-            let resolved_url =
-                render_legacy_template(&src.url, &serde_json::Value::Object(root_map.clone()));
-            let cache_key = format!("{}:{}:{}", manifest.name, src.name, resolved_url);
-            if let Ok(mut json_val) = ctx
-                .fetch_json_cached(&cache_key, &resolved_url, src.ttl_secs)
-                .await
-            {
-                if !src.json_pointer.is_empty() {
-                    if let Some(sub) = json_val.pointer(&src.json_pointer) {
-                        json_val = sub.clone();
-                    }
+        for src in manifest.sources.iter().take(8) {
+            if root_map.contains_key(&src.name) { continue; }
+            let Some(resolved_url) = resolve_source_url(&src.url, &serde_json::Value::Object(root_map.clone())) else {
+                tracing::warn!("Invalid dynamic source URL for {}", src.name);
+                continue;
+            };
+            let cache_key = format!("{}:{}:{}:{}", site_dir.display(), manifest.name, src.name, resolved_url);
+            let result = ctx.feed_cache.fetch_text_cached(&state.wayback_client, &cache_key, &resolved_url, src.ttl_secs).await;
+            if let Ok(raw) = result {
+                let value = match src.format.as_str() {
+                    "text" => Some(serde_json::Value::String(raw)),
+                    "rss" | "atom" => {
+                        let source = crate::rss_feeds::RssFeedSource {
+                            name: src.name.clone(), url: resolved_url.clone(), category: "Dynamic".into(), enabled: true
+                        };
+                        serde_json::to_value(crate::rss_feeds::parse_rss_or_atom_xml(&raw, &source)).ok()
+                    },
+                    "" | "json" => serde_json::from_str(&raw).ok(),
+                    _ => None,
+                };
+                if let Some(mut value) = value {
+                    if !src.json_pointer.is_empty() { value = value.pointer(&src.json_pointer).cloned().unwrap_or_default(); }
+                    if let Some(arr) = value.as_array_mut() { arr.truncate(src.limit.min(2048)); }
+                    root_map.insert(src.name.clone(), value);
                 }
-                if let serde_json::Value::Array(arr) = &mut json_val {
-                    if arr.len() > src.limit {
-                        arr.truncate(src.limit);
-                    }
-                }
-                root_map.insert(src.name.clone(), json_val);
             }
         }
 
-        let rendered = render_legacy_template(&tpl_raw, &serde_json::Value::Object(root_map));
+        let mut cookie = None;
+        let data = if let Some(script) = &route.script {
+            let program = match read_site_file(site_dir, script).await.and_then(|raw| crate::dynamic_script::parse(&raw)) {
+                Ok(program) => program,
+                Err(e) => { tracing::warn!("Dynamic script: {e}"); return Some(error()); }
+            };
+            let cookie_name = format!("rw_ds_{}", hex::encode(&Sha256::digest(ctx.host.as_bytes())[..12]));
+            let old = req.cookie(&cookie_name);
+            let method = req.method.clone();
+            let db = site_dir.join(".retroscript.sqlite");
+            let result = tokio::task::spawn_blocking(move || crate::dynamic_script::run(&program, root_map, &db, old.as_deref(), &method)).await;
+            match result {
+                Ok(Ok(page)) => {
+                    if page.cookie_changed {
+                        let path = match ctx.link_mode { LinkMode::ForwardProxy => "/".to_owned(), LinkMode::WebPortal => format!("/_proxy/http://{}/", ctx.host) };
+                        cookie = Some(format!("{cookie_name}={}; Path={path}; HttpOnly; SameSite=Lax", page.token));
+                    }
+                    page.data
+                },
+                Ok(Err(e)) => { tracing::warn!("Dynamic script failed: {e}"); return Some(error()); },
+                Err(e) => { tracing::warn!("Dynamic script worker failed: {e}"); return Some(error()); },
+            }
+        } else { serde_json::Value::Object(root_map) };
+        let rendered = render_legacy_template(&tpl_raw, &data);
+        if rendered.len() > 1024 * 1024 { return Some(error()); }
         let base_url = format!("http://{}{}", ctx.host, ctx.path);
-        if route.content_type.contains("text/html") {
-            Some(LegacyResponse::html(
-                &rendered,
-                &base_url,
-                ctx.link_mode,
-                "dynamic-site",
-            ))
+        let redirect = data.get("redirect").and_then(serde_json::Value::as_str)
+            .filter(|s| s.starts_with('/') && !s.starts_with("//") && !s.contains(['\r','\n','\\']) && s.len() <= 2048);
+        let mut response = if let Some(path) = redirect {
+            let location = match ctx.link_mode {
+                LinkMode::ForwardProxy => format!("http://{}{path}", ctx.host),
+                LinkMode::WebPortal => format!("/_proxy/http://{}{path}", ctx.host),
+            };
+            HttpResponse::redirect(location, "dynamic-site")
+        } else if route.content_type.contains("text/html") {
+            LegacyResponse::html(&rendered, &base_url, ctx.link_mode, "dynamic-site")
         } else {
-            Some(HttpResponse::ok(
-                route.content_type.clone(),
-                sanitize_utf8_for_vintage(&rendered).into_bytes(),
-                "dynamic-site",
-            ))
+            HttpResponse::ok(route.content_type.clone(), rendered.into_bytes(), "dynamic-site")
+        };
+        response = response.with_header("Cache-Control", "no-store");
+        if let Some(cookie) = cookie { response = response.with_header("Set-Cookie", cookie); }
+        if let Some(filename) = &route.download {
+            if !filename.is_empty() && filename.len() <= 128 && filename.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) {
+                response = response.with_header("Content-Disposition", format!("attachment; filename=\"{filename}\""));
+            }
         }
+        Some(response)
     }
 }
 
@@ -503,14 +612,18 @@ pub fn domain_matches(pattern: &str, host: &str) -> bool {
 /// Lightweight, zero-dependency Handlebars-style template renderer for 1990s dynamic sites:
 /// Supports `{{#each path}}...{{/each}}`, `{{#if path}}...{{/if}}`, `{{raw path}}`, `{{urlencode path}}`, and `{{path}}` (HTML-escaped + vintage-sanitized).
 pub fn render_legacy_template(template: &str, data: &serde_json::Value) -> String {
-    render_block(template, data, data)
+    render_block(template, data, data, 0, &mut 20_000)
 }
 
-fn render_block(tpl: &str, scope: &serde_json::Value, root: &serde_json::Value) -> String {
+fn render_block(tpl: &str, scope: &serde_json::Value, root: &serde_json::Value, depth: usize, fuel: &mut usize) -> String {
+    if depth >= 32 || *fuel == 0 { return String::new(); }
+    *fuel -= 1;
     let mut out = String::with_capacity(tpl.len());
     let mut idx = 0;
 
     while let Some(rel_open) = tpl[idx..].find("{{") {
+        if *fuel == 0 || out.len() > 1024 * 1024 { return out; }
+        *fuel -= 1;
         let open_pos = idx + rel_open;
         out.push_str(&tpl[idx..open_pos]);
 
@@ -530,11 +643,12 @@ fn render_block(tpl: &str, scope: &serde_json::Value, root: &serde_json::Value) 
                 let body = &tpl[close_pos + 2..close_pos + 2 + body_end_rel];
                 if let Some(serde_json::Value::Array(items)) = lookup_path(scope, root, list_key) {
                     for (item_idx, item) in items.iter().enumerate() {
+                        if *fuel == 0 || out.len() > 1024 * 1024 { break; }
                         let mut enriched = item.clone();
                         if let serde_json::Value::Object(ref mut m) = enriched {
                             m.insert("_index".to_string(), serde_json::Value::from(item_idx + 1));
                         }
-                        out.push_str(&render_block(body, &enriched, root));
+                        out.push_str(&render_block(body, &enriched, root, depth+1, fuel));
                     }
                 }
                 idx = close_pos + 2 + body_end_rel + end_tag.len();
@@ -548,7 +662,7 @@ fn render_block(tpl: &str, scope: &serde_json::Value, root: &serde_json::Value) 
             {
                 let body = &tpl[close_pos + 2..close_pos + 2 + body_end_rel];
                 if is_truthy(lookup_path(scope, root, cond_key)) {
-                    out.push_str(&render_block(body, scope, root));
+                    out.push_str(&render_block(body, scope, root, depth+1, fuel));
                 }
                 idx = close_pos + 2 + body_end_rel + end_tag.len();
                 continue;
@@ -564,8 +678,15 @@ fn render_block(tpl: &str, scope: &serde_json::Value, root: &serde_json::Value) 
                 out.push_str(&encoded);
             }
         } else if let Some(val) = lookup_path(scope, root, expr) {
-            let s = sanitize_utf8_for_vintage(&value_to_string(val));
-            out.push_str(&html_escape(&s));
+            // Normalize quote-shaped Unicode before escaping. Doing this
+            // afterwards could turn an unescaped curly quote into an HTML
+            // attribute delimiter.
+            let normalized: String = value_to_string(val).chars().map(|ch| match ch {
+                '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{02BC}' => '\'',
+                '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{00AB}' | '\u{00BB}' => '"',
+                ch => ch,
+            }).collect();
+            out.push_str(&sanitize_utf8_for_vintage(&html_escape(&normalized)));
         }
 
         idx = close_pos + 2;
@@ -603,6 +724,7 @@ fn lookup_path<'a>(
     if key == "this" || key == "." {
         return Some(scope);
     }
+    if let Some(stripped) = key.strip_prefix("this.") { return traverse_dot_path(scope, stripped); }
     if let Some(stripped) = key.strip_prefix("root.") {
         return traverse_dot_path(root, stripped);
     }
@@ -650,148 +772,51 @@ fn value_to_string(v: &serde_json::Value) -> String {
     }
 }
 
-/// Reference `LegacySiteApp` (`http://sim.retroweb.org/`) demonstrating live JSON feed caching,
-/// HTML 3.2 directory generation, and `.pls` / `.m3u` Winamp playlist synthesis.
-struct SimShowcaseApp;
-
-impl LegacySiteApp for SimShowcaseApp {
-    fn name(&self) -> &'static str {
-        "RetroWeb Dynamic Legacy Site Showcase (sim.retroweb.org)"
-    }
-
-    fn domains(&self) -> &'static [&'static str] {
-        &["sim.retroweb.org", "*.sim.retroweb.org"]
-    }
-
-    fn handle<'a>(
-        &'a self,
-        ctx: &'a DynamicRequestContext<'a>,
-    ) -> BoxFuture<'a, Option<HttpResponse>> {
-        Box::pin(async move {
-            if ctx.path == "/sbin/tunein-station.pls" {
-                let id = ctx.param("id").unwrap_or("101");
-                let title = ctx
-                    .param("name")
-                    .unwrap_or("RetroWeb Simulated MP3 Radio Stream");
-                let url = ctx
-                    .param("stream")
-                    .unwrap_or("http://ice1.somafm.com/groovesalad-128-mp3");
-                return Some(LegacyResponse::pls_playlist(
-                    &format!("tunein-{id}.pls"),
-                    &[(title.to_string(), url.to_string())],
-                ));
-            }
-
-            if ctx.path == "/sbin/tunein-station.m3u" {
-                let url = ctx
-                    .param("stream")
-                    .unwrap_or("http://ice1.somafm.com/groovesalad-128-mp3");
-                return Some(LegacyResponse::m3u_playlist(
-                    "tunein.m3u",
-                    &[("RetroWeb Stream".to_string(), url.to_string())],
-                ));
-            }
-
-            // Fetch live MP3 radio stations via `DataFeedCache` (falls back gracefully if offline)
-            let stations_json = ctx
-                .fetch_json_cached(
-                    "sim_top_stations",
-                    "https://de1.api.radio-browser.info/json/stations/bycodec/MP3?limit=10&order=clickcount&reverse=true",
-                    300,
-                )
-                .await
-                .ok();
-
-            let mut rows = String::new();
-            if let Some(arr) = stations_json.as_ref().and_then(|v| v.as_array()) {
-                for (i, st) in arr.iter().take(8).enumerate() {
-                    let name = st
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Live MP3 Station")
-                        .trim();
-                    let br = st.get("bitrate").and_then(|v| v.as_u64()).unwrap_or(128);
-                    let clicks = st.get("clickcount").and_then(|v| v.as_u64()).unwrap_or(100);
-                    let stream = st
-                        .get("url_resolved")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("http://ice1.somafm.com/groovesalad-128-mp3");
-                    let enc_name: String =
-                        url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
-                    let enc_url: String =
-                        url::form_urlencoded::byte_serialize(stream.as_bytes()).collect();
-                    let pls_href = format!("http://sim.retroweb.org/sbin/tunein-station.pls?id={}&name={enc_name}&stream={enc_url}", 101 + i);
-                    rows.push_str(&format!(
-                        "<tr bgcolor=\"#FFFFFF\"><td><a href=\"{pls_href}\"><b>[Tune In!]</b></a></td><td><b>{}</b></td><td align=\"center\">{br} kbps</td><td align=\"right\">{clicks}</td></tr>\r\n",
-                        html_escape(name),
-                    ));
-                }
-            }
-            if rows.is_empty() {
-                rows.push_str(
-                    "<tr bgcolor=\"#FFFFFF\"><td><a href=\"http://sim.retroweb.org/sbin/tunein-station.pls?id=101\"><b>[Tune In!]</b></a></td><td><b>SomaFM: Groove Salad (1999 Chillout)</b></td><td align=\"center\">128 kbps</td><td align=\"right\">942</td></tr>\r\n",
-                );
-            }
-
-            let html = format!(
-                "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">\r\n\
-<html><head><title>RetroWeb Dynamic Legacy Site Simulation Framework</title></head>\r\n\
-<body bgcolor=\"#000033\" text=\"#FFFFFF\" link=\"#FFCC00\" vlink=\"#66CCFF\">\r\n\
-<center>\r\n\
-<table width=\"620\" border=\"1\" cellpadding=\"8\" cellspacing=\"0\" bgcolor=\"#001A4D\" bordercolor=\"#FFCC00\">\r\n\
-  <tr bgcolor=\"#FF9900\"><td><font face=\"Verdana,Arial\" size=\"3\" color=\"#000000\"><b>RetroWeb Dynamic Legacy Website &amp; CGI Simulation Engine</b></font></td></tr>\r\n\
-  <tr><td><font face=\"Verdana,Arial\" size=\"2\">\r\n\
-  This live page (<code>sim.retroweb.org</code>) is powered by <code>src/dynamic_sites.rs</code> (<code>LegacySiteApp</code> + <code>DataFeedCache</code> + <code>LegacyResponse</code>), \
-  demonstrating how archived 1990s sites (such as a future <code>shoutcast.com</code> remake) bind modern live JSON/RSS streams to authentic HTML 3.2 tables &amp; Winamp <code>.pls</code>/<code>.m3u</code> playlists!\r\n\
-  </font></td></tr>\r\n\
-</table><br>\r\n\
-<table width=\"620\" border=\"1\" cellpadding=\"5\" cellspacing=\"0\" bgcolor=\"#000000\" bordercolor=\"#336699\">\r\n\
-  <tr bgcolor=\"#336699\"><th><font face=\"Verdana,Arial\" size=\"2\" color=\"#FFCC00\">Winamp .PLS</font></th><th align=\"left\"><font face=\"Verdana,Arial\" size=\"2\" color=\"#FFFFFF\">Live MP3 Radio Stream (Fetched via DataFeedCache)</font></th><th><font face=\"Verdana,Arial\" size=\"2\" color=\"#FFFFFF\">Bitrate</font></th><th><font face=\"Verdana,Arial\" size=\"2\" color=\"#FFFFFF\">Hits</font></th></tr>\r\n\
-  <font color=\"#000000\">{rows}</font>\r\n\
-</table>\r\n\
-<p><font face=\"Verdana,Arial\" size=\"1\" color=\"#CCCCCC\">Drop declarative manifests into <code>data/dynamic/&lt;site&gt;/site.toml</code> or register a Rust <code>LegacySiteApp</code> in <code>src/dynamic_sites.rs</code>.</font></p>\r\n\
-</center></body></html>\r\n"
-            );
-
-            Some(LegacyResponse::html(
-                &html,
-                "http://sim.retroweb.org/",
-                ctx.link_mode,
-                "dynamic-legacy-sim",
-            ))
-        })
-    }
+// Operator-authored files are constrained to the site directory, including symlinks.
+async fn read_site_file(dir: &Path, file: &str) -> Result<String> {
+    let dir = tokio::fs::canonicalize(dir).await?;
+    let path = tokio::fs::canonicalize(dir.join(file)).await?;
+    anyhow::ensure!(path.starts_with(&dir), "dynamic file escapes site directory");
+    anyhow::ensure!(tokio::fs::metadata(&path).await?.len() <= 256 * 1024, "dynamic file too large");
+    Ok(tokio::fs::read_to_string(path).await?)
 }
 
-fn seed_dynamic_readme(dyn_dir: &Path) -> Result<()> {
-    let p = dyn_dir.join("README.md");
-    if !p.exists() {
-        std::fs::write(
-            p,
-            r#"# RetroWeb Dynamic Legacy Website Framework (`data/dynamic/`)
+// URL interpolation is data, never authority or syntax. The administrator
+// controls each source origin; request parameters are always percent encoded.
+fn resolve_source_url(template: &str, data: &serde_json::Value) -> Option<String> {
+    let (_, rest) = template.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains("{{") { return None; }
+    let mut resolved = String::new();
+    let mut remaining = template;
+    while let Some(i) = remaining.find("{{") {
+        resolved.push_str(&remaining[..i]);
+        let end = remaining[i+2..].find("}}")? + i + 2;
+        let key = remaining[i+2..end].trim();
+        let key = key.strip_prefix("urlencode ").unwrap_or(key);
+        let value = lookup_path(data, data, key).map(value_to_string).unwrap_or_default();
+        if value.len() > 2048 { return None; }
+        resolved.extend(url::form_urlencoded::byte_serialize(value.as_bytes()));
+        remaining = &remaining[end+2..];
+    }
+    resolved.push_str(remaining);
+    let parsed = url::Url::parse(&resolved).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.username().is_empty() || parsed.password().is_some() || parsed.host_str().is_none() { return None; }
+    Some(parsed.to_string())
+}
 
-Drop a folder `data/dynamic/<site_name>/` with a `site.toml` and 1990s HTML / `.phtml` / `.pls`
-templates to simulate dynamic legacy sites backed by modern live HTTPS JSON APIs — or implement
-`crate::dynamic_sites::LegacySiteApp` in Rust for full custom CGI/playlist logic (e.g. `shoutcast.com`).
-
-## Example `site.toml`
-```toml
-name = "SHOUTcast Directory Demo"
-domains = ["shoutcast.example", "*.shoutcast.example"]
-
-[[sources]]
-name = "stations"
-url = "https://de1.api.radio-browser.info/json/stations/topclick/25"
-ttl_secs = 300
-limit = 25
-
-[[routes]]
-path = "/index.phtml"
-template = "index.phtml"
-content_type = "text/html"
-```
-"#,
-        )?;
+fn seed_dynamic_demo(dyn_dir: &Path) -> Result<()> {
+    let demo = dyn_dir.join("_example-retroscript");
+    std::fs::create_dir_all(&demo)?;
+    for (path, body) in [
+        (dyn_dir.join("RETROSCRIPT.md"), include_str!("../assets/dynamic/RETROSCRIPT.md")),
+        (demo.join("site.toml"), include_str!("../assets/dynamic/_example-retroscript/site.toml")),
+        (demo.join("index.html"), include_str!("../assets/dynamic/_example-retroscript/index.html")),
+        (demo.join("index.rws"), include_str!("../assets/dynamic/_example-retroscript/index.rws")),
+        (demo.join("export.txt"), include_str!("../assets/dynamic/_example-retroscript/export.txt")),
+        (demo.join("listen.pls"), include_str!("../assets/dynamic/_example-retroscript/listen.pls")),
+    ] {
+        if !path.exists() { std::fs::write(path, body)?; }
     }
     Ok(())
 }
@@ -799,6 +824,24 @@ content_type = "text/html"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_substitutions_cannot_change_origin_or_inject_query_fields() {
+        let data = serde_json::json!({"params":{"q":"a&evil=1#x","host":"localhost"}});
+        assert!(resolve_source_url("https://{{params.host}}/search", &data).is_none());
+        let url = resolve_source_url("https://example.org/search?q={{params.q}}", &data).unwrap();
+        let parsed = url::Url::parse(&url).unwrap();
+        assert_eq!(parsed.host_str(), Some("example.org"));
+        assert_eq!(parsed.query_pairs().collect::<Vec<_>>(), vec![("q".into(),"a&evil=1#x".into())]);
+    }
+
+    #[test]
+    fn legacy_template_normalizes_unicode_quotes_before_escaping_attributes() {
+        let data=serde_json::json!({"value":"\u{201c} onmouseover=\u{201d}test & \u{2019}"});
+        let rendered=render_legacy_template(r#"<input value="{{value}}">"#,&data);
+        assert!(rendered.contains("&quot; onmouseover=&quot;test &amp; &#39;"));
+        assert_eq!(rendered.matches('"').count(),2);
+    }
 
     #[test]
     fn test_legacy_template_loops_and_conditionals() {

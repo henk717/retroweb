@@ -26,8 +26,21 @@ use openssl::x509::{X509NameBuilder, X509Ref, X509};
 use openssl_sys::SSL_METHOD;
 
 const CA_COMMON_NAME: &str = "RetroWeb Local HTTPS CA";
-const MIN_CERT_TIME: i64 = 0; // 1970-01-01: tolerates vintage client clocks.
-const MAX_CERT_TIME: i64 = 2_493_072_000; // 2049-01-01 UTC.
+// UTCTime ends in 2049. Prefer its legacy-compatible representation until
+// renewal is necessary; afterwards X.509 mandates GeneralizedTime.
+const LEGACY_CERT_END: &str = "491231235959Z";
+const CERT_START: &str = "700101000000Z";
+const RENEW_BEFORE_DAYS: u32 = 365;
+
+fn root_expiry() -> Result<Asn1Time> {
+    let legacy_end = Asn1Time::from_str_x509(LEGACY_CERT_END)?;
+    let renewal_window = Asn1Time::days_from_now(RENEW_BEFORE_DAYS)?;
+    if legacy_end.compare(&renewal_window)? == std::cmp::Ordering::Greater {
+        Ok(legacy_end)
+    } else {
+        Ok(Asn1Time::days_from_now(20 * 365)?)
+    }
+}
 
 unsafe extern "C" {
     fn SSLv3_server_method() -> *const SSL_METHOD;
@@ -66,7 +79,17 @@ impl MitmAuthority {
                 if !cert.public_key()?.public_eq(&key) {
                     bail!("HTTPS CA certificate and private key do not match");
                 }
-                (key, cert)
+                let renewal_window = Asn1Time::days_from_now(RENEW_BEFORE_DAYS)?;
+                if cert.not_after().compare(&renewal_window)? != std::cmp::Ordering::Greater {
+                    let renewed = create_root_certificate(&key)?;
+                    let tmp = cert_dir.join("ca-cert-renewal.pem");
+                    fs::write(&tmp, renewed.to_pem()?)?;
+                    fs::rename(&tmp, &cert_path)?;
+                    tracing::warn!("RetroWeb HTTPS CA renewed with its existing key. Reinstall the updated public CA certificate on clients if required.");
+                    (key, renewed)
+                } else {
+                    (key, cert)
+                }
             }
             (false, false) => {
                 let key = PKey::from_rsa(Rsa::generate(2048).context("generating HTTPS CA RSA key")?)?;
@@ -233,6 +256,10 @@ impl MitmAuthority {
 }
 
 fn create_root_certificate(key: &PKey<Private>) -> Result<X509> {
+    create_root_certificate_until(key, root_expiry()?.as_ref())
+}
+
+fn create_root_certificate_until(key: &PKey<Private>, expiration: &openssl::asn1::Asn1TimeRef) -> Result<X509> {
     let mut name = X509NameBuilder::new()?;
     name.append_entry_by_text("CN", CA_COMMON_NAME)?;
     name.append_entry_by_text("O", "RetroWeb")?;
@@ -240,12 +267,17 @@ fn create_root_certificate(key: &PKey<Private>) -> Result<X509> {
 
     let mut builder = X509::builder()?;
     builder.set_version(2)?;
-    let serial = serial_number(1)?;
+    let mut random = [0u8; 16];
+    openssl::rand::rand_bytes(&mut random)?;
+    random[0] &= 0x7f;
+    random[0] |= 1;
+    let serial = BigNum::from_slice(&random)?.to_asn1_integer()?;
     builder.set_serial_number(&serial)?;
     builder.set_subject_name(&name)?;
     builder.set_issuer_name(&name)?;
     builder.set_pubkey(key)?;
-    builder.set_validity()?;
+    builder.set_not_before(Asn1Time::from_str_x509(CERT_START)?.as_ref())?;
+    builder.set_not_after(expiration)?;
     builder.append_extension(BasicConstraints::new().critical().ca().pathlen(0).build()?)?;
     builder.append_extension(
         KeyUsage::new()
@@ -282,7 +314,8 @@ fn create_host_certificate(
     builder.set_subject_name(&subject)?;
     builder.set_issuer_name(root_cert.subject_name())?;
     builder.set_pubkey(host_key)?;
-    builder.set_validity()?;
+    builder.set_not_before(Asn1Time::from_str_x509(CERT_START)?.as_ref())?;
+    builder.set_not_after(root_cert.not_after())?;
 
     builder.append_extension(BasicConstraints::new().critical().build()?)?;
     builder.append_extension(
@@ -360,20 +393,6 @@ fn set_private_file_permissions(path: &Path) -> Result<()> {
     Ok(())
 }
 
-trait SetCertificateValidity {
-    fn set_validity(&mut self) -> Result<()>;
-}
-
-impl SetCertificateValidity for openssl::x509::X509Builder {
-    fn set_validity(&mut self) -> Result<()> {
-        let not_before = Asn1Time::from_unix(MIN_CERT_TIME)?;
-        let not_after = Asn1Time::from_unix(MAX_CERT_TIME)?;
-        self.set_not_before(&not_before)?;
-        self.set_not_after(&not_after)?;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +432,27 @@ mod tests {
         assert!(reopened
             .acceptor_for_host("bad host", false, false)
             .is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn expired_ca_is_renewed_with_existing_key_and_leaf_bound() {
+        let dir = temp_ca_dir("ca-renewal");
+        let cert_dir = dir.join("https-ca");
+        std::fs::create_dir_all(&cert_dir).unwrap();
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let expired = Asn1Time::from_str_x509("000101000000Z").unwrap();
+        let old = create_root_certificate_until(&key, &expired).unwrap();
+        std::fs::write(cert_dir.join("ca-key.pem"), key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        std::fs::write(cert_dir.join("ca-cert.pem"), old.to_pem().unwrap()).unwrap();
+        let ca = MitmAuthority::load_or_create(&dir).unwrap();
+        assert!(ca.root_key.public_eq(&key));
+        assert_eq!(ca.root_cert.not_after().compare(&Asn1Time::days_from_now(RENEW_BEFORE_DAYS).unwrap()).unwrap(), std::cmp::Ordering::Greater);
+        let leaf = create_host_certificate(&ca.root_key, &ca.root_cert, &ca.host_key, "retro.example", None, 2).unwrap();
+        assert_eq!(leaf.not_after().compare(ca.root_cert.not_after()).unwrap(), std::cmp::Ordering::Equal);
+        assert!(leaf.verify(&key).unwrap());
+        assert_ne!(old.to_der().unwrap(), ca.ca_certificate_der());
+        drop(ca);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -35,7 +35,63 @@ pub struct SiteFileEntry {
     pub editable: bool,
 }
 
-/// Seed starter editable local sites (`www.cybercafe96.org`) and FTP files (`ftp.retroweb.org`) on first run.
+// These are the exact bytes shipped by older releases. Keep them only for
+// migration: never create these example files again and never delete a
+// user-modified file merely because it has the same name.
+const LEGACY_FTP_README: &str = "======================================================================\r\n\
+ WELCOME TO FTP.RETROWEB.ORG -- RETROWEB ANONYMOUS FTP ARCHIVE\r\n\
+======================================================================\r\n\
+\r\n\
+Drop any vintage shareware, drivers (.ZIP, .EXE, .HQX, .SIT), or text\r\n\
+files into `data/ftp/ftp.retroweb.org/pub/` on your host machine to\r\n\
+serve them immediately to vintage PCs & Macs over FTP-over-HTTP proxy!\r\n";
+const LEGACY_FTP_SETUP: &str = "CONFIGURING VINTAGE BROWSERS & MAIL CLIENTS FOR RETROWEB\r\n\
+--------------------------------------------------------\r\n\
+1. Netscape Navigator 2.x / 3.x:\r\n\
+   Options -> Network Preferences -> Proxies -> Manual Proxy Configuration\r\n\
+   HTTP Proxy: <your-server-ip>   Port: 8080\r\n\
+   FTP Proxy:  <your-server-ip>   Port: 8080\r\n\
+\r\n\
+2. Netscape Communicator 4.x / RetroZilla:\r\n\
+   Edit -> Preferences -> Advanced -> Proxies -> Manual Proxy Configuration\r\n\
+   HTTP & FTP Proxy: <your-server-ip> : 8080\r\n\
+\r\n\
+3. Microsoft Internet Explorer 4.0 / 5.0 (Windows 95/98/NT):\r\n\
+   View/Tools -> Internet Options -> Connections -> LAN Settings\r\n\
+   Check \"Use a proxy server\" -> Advanced -> HTTP & FTP: <your-server-ip> : 8080\r\n\
+\r\n\
+4. Outlook Express / Eudora / Netscape Mail / Claris Emailer:\r\n\
+   Register FREE at http://www.hotmail.com, http://www.aol.com/netmail, or http://www.prodigy.com/mail\r\n\
+   SMTP Server : <your-server-ip> (Port 2525 or 25)\r\n\
+   POP3 Server : <your-server-ip> (Port 1110 or 110)\r\n\
+   IMAP4 Server: <your-server-ip> (Port 1143 or 143)\r\n\
+\r\n\
+5. Live Browservice Rendering (Proxy-Only Port :88):\r\n\
+   Visit http://<any-modern-site>:88/ through the proxy for interactive live rendering!\r\n\
+\r\n\
+EMULATED STARTPAGES & WEBMAIL INCLUDED OUT OF THE BOX:\r\n\
+  * http://www.msn.com/        (MSN Portal + Live RSS News & Weather)\r\n\
+  * http://www.hotmail.com/    (MSN Hotmail Free Webmail + Signup)\r\n\
+  * http://www.yahoo.com/      (Yahoo! Directory + Headlines)\r\n\
+  * http://www.google.com/     (Google! 1998 Search + I'm Feeling Lucky)\r\n\
+  * http://www.aol.com/        (AOL.COM Channels + AOL NetMail + Keywords)\r\n\
+  * http://www.prodigy.com/    (Prodigy Personal Start Page + Mail + BBS)\r\n\
+  * http://www.mindspring.com/ (MindSpring Subscriber Start Page + WebMail)\r\n";
+
+fn remove_legacy_ftp_examples(ftp_pub: &Path) {
+    for (name, shipped) in [("README.TXT", LEGACY_FTP_README), ("WIN95_SETUP.TXT", LEGACY_FTP_SETUP)] {
+        let path = ftp_pub.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue; };
+        if !meta.is_file() || meta.len() != shipped.len() as u64 { continue; }
+        if std::fs::read(&path).is_ok_and(|bytes| bytes == shipped.as_bytes()) {
+            if let Err(error) = std::fs::remove_file(&path) {
+                tracing::warn!(%error, path = %path.display(), "Could not remove old generated FTP example");
+            }
+        }
+    }
+}
+
+/// Seed the starter editable local website and keep the FTP upload directory empty by default.
 pub fn seed_default_sites_if_missing(data_dir: &Path) -> Result<()> {
     let cyber = data_dir.join("sites").join("www.cybercafe96.org");
     if !cyber.exists() {
@@ -121,57 +177,7 @@ pub fn seed_default_sites_if_missing(data_dir: &Path) -> Result<()> {
 
     let ftp_pub = data_dir.join("ftp").join("ftp.retroweb.org").join("pub");
     std::fs::create_dir_all(&ftp_pub)?;
-    let readme = ftp_pub.join("README.TXT");
-    if !readme.exists() {
-        std::fs::write(
-            &readme,
-            "======================================================================\r\n\
- WELCOME TO FTP.RETROWEB.ORG -- RETROWEB ANONYMOUS FTP ARCHIVE\r\n\
-======================================================================\r\n\
-\r\n\
-Drop any vintage shareware, drivers (.ZIP, .EXE, .HQX, .SIT), or text\r\n\
-files into `data/ftp/ftp.retroweb.org/pub/` on your host machine to\r\n\
-serve them immediately to vintage PCs & Macs over FTP-over-HTTP proxy!\r\n",
-        )?;
-    }
-    let proxy_txt = ftp_pub.join("WIN95_SETUP.TXT");
-    if !proxy_txt.exists() {
-        std::fs::write(
-            &proxy_txt,
-            "CONFIGURING VINTAGE BROWSERS & MAIL CLIENTS FOR RETROWEB\r\n\
---------------------------------------------------------\r\n\
-1. Netscape Navigator 2.x / 3.x:\r\n\
-   Options -> Network Preferences -> Proxies -> Manual Proxy Configuration\r\n\
-   HTTP Proxy: <your-server-ip>   Port: 8080\r\n\
-   FTP Proxy:  <your-server-ip>   Port: 8080\r\n\
-\r\n\
-2. Netscape Communicator 4.x / RetroZilla:\r\n\
-   Edit -> Preferences -> Advanced -> Proxies -> Manual Proxy Configuration\r\n\
-   HTTP & FTP Proxy: <your-server-ip> : 8080\r\n\
-\r\n\
-3. Microsoft Internet Explorer 4.0 / 5.0 (Windows 95/98/NT):\r\n\
-   View/Tools -> Internet Options -> Connections -> LAN Settings\r\n\
-   Check \"Use a proxy server\" -> Advanced -> HTTP & FTP: <your-server-ip> : 8080\r\n\
-\r\n\
-4. Outlook Express / Eudora / Netscape Mail / Claris Emailer:\r\n\
-   Register FREE at http://www.hotmail.com, http://www.aol.com/netmail, or http://www.prodigy.com/mail\r\n\
-   SMTP Server : <your-server-ip> (Port 2525 or 25)\r\n\
-   POP3 Server : <your-server-ip> (Port 1110 or 110)\r\n\
-   IMAP4 Server: <your-server-ip> (Port 1143 or 143)\r\n\
-\r\n\
-5. Live Browservice Rendering (Proxy-Only Port :88):\r\n\
-   Visit http://<any-modern-site>:88/ through the proxy for interactive live rendering!\r\n\
-\r\n\
-EMULATED STARTPAGES & WEBMAIL INCLUDED OUT OF THE BOX:\r\n\
-  * http://www.msn.com/        (MSN Portal + Live RSS News & Weather)\r\n\
-  * http://www.hotmail.com/    (MSN Hotmail Free Webmail + Signup)\r\n\
-  * http://www.yahoo.com/      (Yahoo! Directory + Headlines)\r\n\
-  * http://www.google.com/     (Google! 1998 Search + I'm Feeling Lucky)\r\n\
-  * http://www.aol.com/        (AOL.COM Channels + AOL NetMail + Keywords)\r\n\
-  * http://www.prodigy.com/    (Prodigy Personal Start Page + Mail + BBS)\r\n\
-  * http://www.mindspring.com/ (MindSpring Subscriber Start Page + WebMail)\r\n",
-        )?;
-    }
+    remove_legacy_ftp_examples(&ftp_pub);
 
     let gb_path = data_dir.join("guestbook.json");
     if !gb_path.exists() {
@@ -188,28 +194,55 @@ EMULATED STARTPAGES & WEBMAIL INCLUDED OUT OF THE BOX:\r\n\
     Ok(())
 }
 
-/// Check if `data/sites/<host>` exists on disk (supporting `www.` alias fallback).
-pub fn resolve_local_site_dir(data_dir: &Path, host: &str) -> Option<PathBuf> {
-    let clean = sanitize_domain_dir(host);
-    if clean.is_empty() {
-        return None;
+/// In-memory directory names, refreshed away from HTTP worker threads. A
+/// page with 50 uncached images must not probe the same absent site 100 times.
+pub(crate) struct LocalSiteRegistry {
+    root: PathBuf,
+    names: std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, String>>>,
+}
+impl LocalSiteRegistry {
+    pub fn new(data_dir: &Path) -> Self {
+        let root = data_dir.join("sites");
+        let names = std::sync::Arc::new(std::sync::RwLock::new(Self::scan(&root).unwrap_or_default()));
+        let weak = std::sync::Arc::downgrade(&names);
+        let scan_root = root.clone();
+        let _ = std::thread::Builder::new().name("local-site-discovery".into()).spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let Some(names) = weak.upgrade() else { break; };
+                if let Some(fresh) = Self::scan(&scan_root) {
+                    *names.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+                }
+            }
+        });
+        Self { root, names }
     }
-    let exact = data_dir.join("sites").join(&clean);
-    if exact.is_dir() {
-        return Some(exact);
-    }
-    if let Some(stripped) = clean.strip_prefix("www.") {
-        let bare = data_dir.join("sites").join(stripped);
-        if bare.is_dir() {
-            return Some(bare);
+    fn scan(root: &Path) -> Option<std::collections::HashMap<String, String>> {
+        let mut names = std::collections::HashMap::new();
+        for entry in std::fs::read_dir(root).ok()? {
+            let entry = entry.ok()?;
+            if entry.path().is_dir() {
+                if let Some(name) = entry.file_name().to_str() { names.insert(name.to_ascii_lowercase(), name.to_owned()); }
+            }
         }
-    } else {
-        let with_www = data_dir.join("sites").join(format!("www.{clean}"));
-        if with_www.is_dir() {
-            return Some(with_www);
-        }
+        Some(names)
     }
-    None
+    pub fn resolve(&self, host: &str) -> Option<PathBuf> {
+        let clean = sanitize_domain_dir(host);
+        if clean.is_empty() { return None; }
+        let names = self.names.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(name) = names.get(&clean) { return Some(self.root.join(name)); }
+        let alias = clean.strip_prefix("www.").map(str::to_owned).unwrap_or_else(|| format!("www.{clean}"));
+        names.get(&alias).map(|name| self.root.join(name))
+    }
+    // Admin imports and edits are visible immediately, without a new disk
+    // scan across unrelated directories.
+    pub fn note_site(&self, domain: &str, present: bool) {
+        let clean = sanitize_domain_dir(domain);
+        if clean.is_empty() { return; }
+        let mut names = self.names.write().unwrap_or_else(|e| e.into_inner());
+        if present { names.insert(clean.clone(), clean); } else { names.remove(&clean); }
+    }
 }
 
 /// Serve a static or curated page from `data/sites/<host>/`.
@@ -231,7 +264,7 @@ pub async fn serve_local_site(
         target_path.push(seg);
     }
 
-    if target_path.is_dir() {
+    if tokio::fs::metadata(&target_path).await.is_ok_and(|m| m.is_dir()) {
         for index_name in [
             "index.html",
             "index.htm",
@@ -240,14 +273,14 @@ pub async fn serve_local_site(
             "home.html",
         ] {
             let cand = target_path.join(index_name);
-            if cand.is_file() {
+            if tokio::fs::metadata(&cand).await.is_ok_and(|m| m.is_file()) {
                 target_path = cand;
                 break;
             }
         }
     }
 
-    if target_path.is_dir() {
+    if tokio::fs::metadata(&target_path).await.is_ok_and(|m| m.is_dir()) {
         let html = render_directory_listing(&target_path, host, &decoded).await;
         let base_url = format!("http://{host}{}", ensure_trailing_slash(&decoded));
         let out = rewrite_archived_html(&html, &base_url, link_mode);
@@ -259,9 +292,9 @@ pub async fn serve_local_site(
         );
     }
 
-    if !target_path.is_file() {
+    if !tokio::fs::metadata(&target_path).await.is_ok_and(|m| m.is_file()) {
         let with_html = PathBuf::from(format!("{}.html", target_path.display()));
-        if with_html.is_file() {
+        if tokio::fs::metadata(&with_html).await.is_ok_and(|m| m.is_file()) {
             target_path = with_html;
         } else {
             return HttpResponse::retro_error(
@@ -317,7 +350,7 @@ pub async fn serve_ftp_over_http(
 ) -> HttpResponse {
     let clean_host = sanitize_domain_dir(host);
     let ftp_root = state.data_dir.join("ftp").join(&clean_host);
-    if !ftp_root.exists() {
+    if !tokio::fs::try_exists(&ftp_root).await.unwrap_or(false) {
         return HttpResponse::retro_error(
             404,
             "Not Found",
@@ -350,14 +383,14 @@ pub async fn serve_ftp_over_http(
         );
     }
 
-    if target.is_file() {
+    if tokio::fs::metadata(&target).await.is_ok_and(|m| m.is_file()) {
         if let Ok(bytes) = tokio::fs::read(&target).await {
             let mime = guess_mime_from_url(&target.to_string_lossy());
             return HttpResponse::ok(mime, bytes, "ftp-gateway");
         }
     }
 
-    if target.is_dir() {
+    if tokio::fs::metadata(&target).await.is_ok_and(|m| m.is_dir()) {
         let mut rows = String::new();
         let icon_folder = icon_url("folder", link_mode);
         let icon_doc = icon_url("doc", link_mode);
@@ -716,4 +749,29 @@ fn is_text_editable(path: &str) -> bool {
     ]
     .iter()
     .any(|ext| low.ends_with(ext))
+}
+
+
+#[cfg(test)]
+mod ftp_seed_tests {
+    use super::*;
+    #[test]
+    fn only_unchanged_generated_ftp_examples_are_removed() {
+        let dir = std::env::temp_dir().join(format!("retroweb-ftp-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        seed_default_sites_if_missing(&dir).unwrap();
+        let ftp = dir.join("ftp/ftp.retroweb.org/pub");
+        assert_eq!(std::fs::read_dir(&ftp).unwrap().count(), 0);
+        std::fs::write(ftp.join("README.TXT"), LEGACY_FTP_README).unwrap();
+        std::fs::write(ftp.join("WIN95_SETUP.TXT"), "My own settings").unwrap();
+        std::fs::write(ftp.join("my-file.txt"), "Keep this").unwrap();
+        seed_default_sites_if_missing(&dir).unwrap();
+        assert!(!ftp.join("README.TXT").exists());
+        assert_eq!(std::fs::read_to_string(ftp.join("WIN95_SETUP.TXT")).unwrap(), "My own settings");
+        assert_eq!(std::fs::read_to_string(ftp.join("my-file.txt")).unwrap(), "Keep this");
+        std::fs::write(ftp.join("WIN95_SETUP.TXT"), LEGACY_FTP_SETUP).unwrap();
+        seed_default_sites_if_missing(&dir).unwrap();
+        assert!(!ftp.join("WIN95_SETUP.TXT").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

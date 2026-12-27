@@ -1,0 +1,40 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 3.2 Final//EN">
+<html><head><title>RetroWeb Community &amp; Data Lab</title></head>
+<body bgcolor="#E9E9DF" text="#222222" link="#003366" vlink="#663366">
+<center><table width="92%" border="0" cellpadding="8" cellspacing="0">
+<tr bgcolor="#163C59"><td colspan="2"><font face="Arial" color="#FFFFFF" size="5"><b>RetroWeb Community &amp; Data Lab</b></font><br>
+<font face="Arial" color="#DCE8EE" size="2">A live, editable dynamic website running entirely on RetroScript.</font></td></tr>
+<tr bgcolor="#C2D3DA"><td colspan="2"><font face="Arial" size="2"><a href="/">Home</a> | <a href="#news">News</a> | <a href="#weather">Weather</a> | <a href="#data">Live Data</a> | <a href="#forum">Community Forum</a> | <a href="/forum.txt">Text Export</a></font></td></tr>
+<tr valign="top"><td width="62%" bgcolor="#FFFFFF">
+<a name="news"></a><font face="Arial" size="4"><b>Today's News Desk</b></font><hr size="1">
+<form method="GET" action="/">Filter headlines: <input name="search" value="{{query.search}}" size="20"><input type="submit" value="Search"></form>
+{{#if headlines}}<ul>{{#each headlines}}<li><a href="{{safe_url}}">{{title}}</a> <font color="#666666" size="2">({{source_name}})</font><br>{{summary}}</li>{{/each}}</ul>{{/if}}
+{{#if no_headlines}}<p>No matching news articles are cached yet.</p>{{/if}}
+<a name="data"></a><font face="Arial" size="4"><b>Live Earthquake Monitor</b></font><hr size="1">
+<p>Example: public USGS JSON, extracted using a JSON pointer, then rendered as a directory.</p>
+<table width="100%" border="1" cellspacing="0" cellpadding="3"><tr bgcolor="#C2D3DA"><th>Location</th><th>Magnitude</th></tr>
+{{#each earthquakes}}<tr><td>{{properties.place}}</td><td align="center">{{properties.mag}}</td></tr>{{/each}}</table>
+{{#if no_quakes}}<p>Feed unavailable or no recent entries.</p>{{/if}}
+</td><td width="38%" bgcolor="#F2F4F4">
+<a name="weather"></a><font face="Arial" size="4"><b>Weather Desk</b></font><hr size="1">
+<b>{{weather.location}}</b><br>{{weather.temp_c}} {{weather.condition}}<br>Wind: {{weather.wind_kmh}}
+<form method="GET" action="/"><input name="city" value="{{weather_city}}" size="14"><input type="submit" value="Go"></form>
+{{#each weather.forecast}}<font size="2">{{this.0}}: {{this.1}} / {{this.2}} {{this.3}}</font><br>{{/each}}
+<hr size="1"><font face="Arial" size="4"><b>Internet Radio</b></font>
+<p><font size="2">Live MP3 station directory. Tune in with a compatible player.</font></p>
+{{#each stations}}<a href="/listen.pls?station={{urlencode id}}">{{name}}</a> <font size="2">({{bitrate}} kbps)</font><br>{{/each}}
+{{#if no_stations}}<p><font size="2">No radio stations currently available.</font></p>{{/if}}
+<hr size="1"><a name="forum"></a><font face="Arial" size="4"><b>Community Forum</b></font>
+<p>{{message}}</p>
+{{#if user}}<p>Signed in as <b>{{user}}</b>.</p>
+<form method="POST" action="/"><input type="hidden" name="_csrf" value="{{csrf}}"><input type="hidden" name="action" value="logout"><input type="submit" value="Sign Out"></form>
+<form method="POST" action="/"><input type="hidden" name="_csrf" value="{{csrf}}"><input type="hidden" name="action" value="post">
+Subject:<br><input name="subject" size="24" maxlength="80"><br>Message:<br><textarea name="body" cols="25" rows="4"></textarea><br><input type="submit" value="Post Message"></form>{{/if}}
+{{#if guest}}<p>Sign in or create a local demo account (use a unique password of at least 8 characters).</p>
+<form method="POST" action="/"><input type="hidden" name="_csrf" value="{{csrf}}">
+Name:<br><input name="username" maxlength="64" size="20"><br>Password:<br><input type="password" name="password" size="20"><br>
+<input type="submit" name="action" value="Sign In"> <input type="submit" name="action" value="Register"></form>{{/if}}
+<hr size="1">{{#each posts}}<b>{{value.subject}}</b><br><font size="2">by {{value.author}}</font><p>{{value.body}}</p><hr size="1">{{/each}}
+{{#if no_posts}}<p>No messages yet. Create the first discussion.</p>{{/if}}
+</td></tr><tr bgcolor="#163C59"><td colspan="2"><font face="Arial" color="#FFFFFF" size="2">Edit data/dynamic/_example-retroscript/ to change this site. No recompile needed.</font></td></tr>
+</table></center></body></html>

@@ -24,11 +24,11 @@ use crate::config::{sanitize_era, AppState, BackendAddress, DomainMode, Pipeline
 use crate::html_retro::LinkMode;
 use crate::http_wire::{
     html_escape, parse_query_params, read_http_request, write_http_response,
-    write_http_response_ka, write_http_response_legacy_tls, HttpResponse, ParsedRequest,
+    write_http_response_ka, write_http_response_portal, write_http_response_legacy_tls, HttpResponse, ParsedRequest,
     TargetKind,
 };
 use crate::img_retro::{render_embedded_asset_gif, render_icon_16x16_gif};
-use crate::local_sites::{resolve_local_site_dir, serve_ftp_over_http, serve_local_site};
+use crate::local_sites::{serve_ftp_over_http, serve_local_site};
 use crate::mail_server::MailProvider;
 use crate::protoweb_upstream::{
     fetch_from_real_protoweb, is_cab_url, load_protoweb_cache, load_stale_cab, request_cache_read_safe, request_cache_write_safe, store_protoweb_cache, ProtoWebResult,
@@ -192,9 +192,23 @@ pub(crate) fn request_egress() -> serial_nat::egress::EgressPolicy {
     REQUEST_EGRESS.try_with(Clone::clone).unwrap_or_default()
 }
 
+async fn current_egress(state: &AppState) -> serial_nat::egress::EgressPolicy {
+    let retro_only = state.settings.read().await.retro_services_only;
+    state.load_egress_policy(retro_only).await
+}
+
+fn is_gateway_host(req: &ParsedRequest, gateway_ip: Option<std::net::IpAddr>) -> bool {
+    req.host_without_port().is_none_or(|host| {
+        host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+            || host.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback() || Some(ip) == gateway_ip)
+    })
+}
+
 async fn handle_connection_mode(stream: TcpStream, peer_addr: String, state: Arc<AppState>, transparent_http: bool) {
-    let configured = serial_nat::egress::EgressPolicy::load(&state.data_dir, state.settings.read().await.retro_services_only);
+    // A normal HTTP connection has no PPP session binding. Check actual live
+    // egress only at the outbound operation, never at accept or for portals.
     let policy = if transparent_http {
+        let configured = current_egress(&state).await;
         let tracked = stream.peer_addr().ok().zip(stream.local_addr().ok()).and_then(|(peer, local)| serial_nat::tcp::connection_policy(peer, local));
         match (configured, tracked) {
             (serial_nat::egress::EgressPolicy::RetroOnly, _) => serial_nat::egress::EgressPolicy::RetroOnly,
@@ -203,7 +217,7 @@ async fn handle_connection_mode(stream: TcpStream, peer_addr: String, state: Arc
             (serial_nat::egress::EgressPolicy::Direct, None) => serial_nat::egress::EgressPolicy::Direct,
             _ => serial_nat::egress::EgressPolicy::RetroOnly,
         }
-    } else if configured.restricted() { serial_nat::egress::EgressPolicy::RetroOnly } else { configured };
+    } else { serial_nat::egress::EgressPolicy::Direct };
     REQUEST_EGRESS.scope(policy, handle_connection_with_egress(stream, peer_addr, state, transparent_http)).await;
 }
 
@@ -271,6 +285,7 @@ async fn handle_connection_with_egress(
             (peer, local)
         })
     } else { None };
+    let gateway_ip = stream.local_addr().ok().map(|addr| addr.ip());
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = tokio::io::BufReader::with_capacity(8192, read_half);
 
@@ -380,7 +395,7 @@ async fn handle_connection_with_egress(
 
         let keep_alive = req_idx < 499 && req.wants_keep_alive();
         let mut settings_snap = state.settings.read().await.clone();
-        if serial_nat::egress::EgressPolicy::load(&state.data_dir, settings_snap.retro_services_only).restricted() { settings_snap.browservice_enabled = false; }
+        if settings_snap.retro_services_only || request_egress().restricted() { settings_snap.browservice_enabled = false; }
         let default_modem = settings_snap.modem_profile;
         let client_modem_override = req
             .cookie("rw_modem")
@@ -433,6 +448,7 @@ async fn handle_connection_with_egress(
                 // Virtual Proxy-Only Port `:88` -> Browservice live interactive viewport!
                 else if settings_snap.browservice_enabled
                     && *port == settings_snap.browservice_port
+                    && !current_egress(&state).await.restricted()
                 {
                     state.stats.browservice_hits.fetch_add(1, Ordering::Relaxed);
                     let r = state
@@ -580,7 +596,7 @@ async fn handle_connection_with_egress(
                             Some(port) => format!("http://{host}:{port}{path_and_query}"),
                             None => format!("http://{host}{path_and_query}"),
                         };
-                        let response = if settings_snap.browservice_enabled && host_port == Some(settings_snap.browservice_port) {
+                        let response = if settings_snap.browservice_enabled && host_port == Some(settings_snap.browservice_port) && !current_egress(&state).await.restricted() {
                             state.stats.browservice_hits.fetch_add(1, Ordering::Relaxed);
                             state.browservice.handle_proxy_request(&host, settings_snap.browservice_port,
                                 path_and_query, &req, &peer_addr, LinkMode::ForwardProxy, true).await
@@ -625,7 +641,7 @@ async fn handle_connection_with_egress(
                     }
                 }
                 // 3. Virtual-Host Retro Site if `Host:` header explicitly names an emulated startpage, webmail, dynamic site, or local site
-                else if let Some(vhost) = resolve_origin_vhost(&state, &req, path_and_query).await
+                else if let Some(vhost) = resolve_origin_vhost(&state, &req, path_and_query, gateway_ip).await
                 {
                     let r = route_retro_http(
                         &state,
@@ -658,7 +674,7 @@ async fn handle_connection_with_egress(
                         let r = dispatch_web_portal_proxy(&state, &target, &req, &peer_addr, None, None).await;
                         let modem = if is_browservice_port_url(&target, settings_snap.browservice_enabled, settings_snap.browservice_port) {
                             ModemProfile::Unlimited
-                        } else { default_modem };
+                        } else { client_modem_override.unwrap_or(default_modem) };
                         (r, "web-frame", redact_ftp_url(&target), modem)
                     } else {
                         let r = HttpResponse::redirect(recovered.clone(), "referer-recovery");
@@ -709,15 +725,16 @@ async fn handle_connection_with_egress(
         }
 
         resp.ppp_connection = ppp_connection;
-        match write_http_response_ka(
-            &mut write_half,
-            &req.version,
-            &req.method,
-            &resp,
-            if transparent_http { ModemProfile::Unlimited } else { effective_modem },
-            keep_alive,
-        )
-        .await
+        let wire_modem = if transparent_http { ModemProfile::Unlimited } else { effective_modem };
+        let result = if via_label == "web-frame" && wire_modem != ModemProfile::Unlimited {
+            let peer = peer_addr.parse::<std::net::SocketAddr>().map(|a| a.ip().to_string()).unwrap_or_else(|_| peer_addr.clone());
+            let browser = req.cookie("rw_browser").filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default();
+            let line = crate::throttle::portal_line(format!("{peer}/{browser}"));
+            write_http_response_portal(&mut write_half, &req.version, &req.method, &resp, wire_modem, keep_alive, &line).await
+        } else {
+            write_http_response_ka(&mut write_half, &req.version, &req.method, &resp, wire_modem, keep_alive).await
+        };
+        match result
         {
             Ok(true) => {}
             _ => return,
@@ -768,7 +785,10 @@ async fn resolve_origin_vhost(
     state: &AppState,
     req: &ParsedRequest,
     path_and_query: &str,
+    gateway_ip: Option<std::net::IpAddr>,
 ) -> Option<String> {
+    // The local gateway UI must not depend on remote filesystem discovery.
+    if is_gateway_host(req, gateway_ip) { return None; }
     let h = req.host_without_port()?;
     if is_ie_msn_home_redirect(&h, path_and_query)
         || is_ie_search_page_redirect(&h, path_and_query)
@@ -776,7 +796,7 @@ async fn resolve_origin_vhost(
         || classify_host(&h).is_some()
         || match_webmail_route(&h, path_and_query).is_some()
         || state.dynamic_sites.matches_host(&h).await
-        || resolve_local_site_dir(&state.data_dir, &h).is_some()
+        || state.local_sites.resolve(&h).is_some()
     {
         Some(h)
     } else {
@@ -1017,17 +1037,14 @@ pub(crate) async fn route_ftp_over_http(state:&AppState,raw:&str,req:&ParsedRequ
             Ok(ProtoWebResult::Hit(hit)) if hit.status==401 => {},
             Ok(ProtoWebResult::Hit(hit))=>{
                 if can_write_cache {
-                    if let Err(error)=store_protoweb_cache(&state.data_dir,&safe_url,user_agent,&hit,false).await {
-                        tracing::warn!("could not cache ProtoWeb FTP response: {error:#}");
-                    }
+                    schedule_protoweb_cache(state, &safe_url, user_agent, &hit, false).await;
                 }
                 state.stats.protoweb_hits.fetch_add(1,Ordering::Relaxed);
                 return ftp_protoweb_response(hit,&safe_url,mode,"ftp-protoweb")
             },
-            Ok(ProtoWebResult::HostMissing)=>{},
-            Ok(ProtoWebResult::Unavailable)|Err(_)=>{
+            Ok(ProtoWebResult::HostMissing)|Ok(ProtoWebResult::Unavailable)|Err(_)=>{
                 if can_read_cache {
-                    if let Some(hit)=load_protoweb_cache(&state.data_dir,&safe_url,user_agent).await {
+                    if let Some(hit)=read_protoweb_cache(state,&safe_url,user_agent).await {
                         return ftp_protoweb_response(hit,&safe_url,mode,"ftp-protoweb-cache");
                     }
                 }
@@ -1036,13 +1053,65 @@ pub(crate) async fn route_ftp_over_http(state:&AppState,raw:&str,req:&ParsedRequ
     }
     if matches!(request_egress(), serial_nat::egress::EgressPolicy::RetroOnly) { return egress_denied(); }
     use serial_nat::egress::EgressPolicy;
-    match (request_egress(),EgressPolicy::load(&state.data_dir,state.settings.read().await.retro_services_only)) {
+    match (request_egress(),current_egress(state).await) {
         (EgressPolicy::Direct,EgressPolicy::Direct)=>{},
         (EgressPolicy::Socks5(p),EgressPolicy::Socks5(a)) if !p.is_empty() && p.iter().all(|proxy| a.contains(proxy))=>{},
         _=>return egress_denied(),
     }
     crate::ftp_live::fetch(&url,req,mode).await
 }
+async fn schedule_protoweb_cache(state: &AppState, url: &str, ua: Option<&str>, hit: &crate::protoweb_upstream::ProtoWebHit, public: bool) {
+    use crate::protoweb_upstream::{cache_paths, response_cache_safe, PROTOWEB_CACHE_MAX_BYTES};
+    if !(200..400).contains(&hit.status) || matches!(hit.status, 206 | 304) { return; }
+    let (_, meta) = cache_paths(&state.data_dir, url, ua);
+    if !response_cache_safe(hit) {
+        // Never enqueue a private response body. Invalidation supersedes all
+        // earlier queued public copies (and waits only for the same key).
+        if !state.cache_writes.submit(&meta, 0, || {
+            let (dir, url, ua) = (state.data_dir.clone(), url.to_owned(), ua.map(str::to_owned));
+            async move { crate::protoweb_upstream::remove_protoweb_cache(&dir, &url, ua.as_deref()).await; }
+        }) {
+            state.cache_writes.invalidate(&meta, crate::protoweb_upstream::remove_protoweb_cache(&state.data_dir, url, ua)).await;
+        }
+        return;
+    }
+    if hit.body.len() > PROTOWEB_CACHE_MAX_BYTES { return; }
+    let _ = state.cache_writes.submit(&meta, hit.body.len(), || {
+        let dir = state.data_dir.clone();
+        let index = state.search_index.clone();
+        let (url, ua, hit, meta) = (url.to_owned(), ua.map(str::to_owned), hit.clone(), meta.clone());
+        async move {
+            if let Err(error) = store_protoweb_cache(&dir, &url, ua.as_deref(), &hit, public).await {
+                tracing::warn!("could not update ProtoWeb cache: {error:#}");
+            } else { if public { index.note_protoweb_variant(&url, ua.as_deref()); } index.notify(meta); }
+        }
+    });
+}
+
+async fn read_protoweb_cache(state: &AppState, url: &str, ua: Option<&str>) -> Option<crate::protoweb_upstream::ProtoWebHit> {
+    let (_, meta) = crate::protoweb_upstream::cache_paths(&state.data_dir, url, ua);
+    if !state.cache_writes.wait_key(&meta).await { return None; }
+    let (dir, url, ua) = (state.data_dir.clone(), url.to_owned(), ua.map(str::to_owned));
+    let index = state.search_index.clone();
+    state.cache_writes.read_wait(async move {
+        if let Some(hit) = load_protoweb_cache(&dir, &url, ua.as_deref()).await { return Some(hit); }
+        if url.contains('?') || !url.starts_with("http") { return None; }
+        let recent = index.recent_protoweb_variant(&url);
+        if let Some(alternate) = recent.as_deref() {
+            if Some(alternate) != ua.as_deref() {
+                if let Some(hit) = crate::protoweb_upstream::load_public_protoweb_cache(&dir, &url, alternate).await { return Some(hit); }
+            }
+        }
+        for alternate in index.protoweb_variants(&url).await {
+            if Some(alternate.as_str()) == ua.as_deref() || Some(alternate.as_str()) == recent.as_deref() { continue; }
+            if let Some(hit) = crate::protoweb_upstream::load_public_protoweb_cache(&dir, &url, &alternate).await {
+                return Some(hit);
+            }
+        }
+        None
+    }).await
+}
+
 fn ftp_protoweb_response(hit:crate::protoweb_upstream::ProtoWebHit,url:&str,mode:LinkMode,source:&str)->HttpResponse {
     build_protoweb_http_response(hit,mode,source,url)
 }
@@ -1088,7 +1157,7 @@ async fn dispatch_web_portal_proxy(
 
     // A year port forces an Archive.org capture for that exact year.
     let mut settings = state.settings.read().await.clone();
-    if serial_nat::egress::EgressPolicy::load(&state.data_dir, settings.retro_services_only).restricted() { settings.browservice_enabled = false; }
+    if settings.retro_services_only || request_egress().restricted() { settings.browservice_enabled = false; }
     if let Some(year) = parsed.port().and_then(archive_year_for_port) {
         return route_archive_year(state, host, &pq, &year, LinkMode::WebPortal, &req.method)
             .await
@@ -1099,6 +1168,7 @@ async fn dispatch_web_portal_proxy(
     }
 
     // Check if URL inside WebPortal explicitly targets Browservice port `:88`
+    if parsed.port() == Some(settings.browservice_port) && (settings.retro_services_only || request_egress().restricted() || current_egress(state).await.restricted()) { return egress_denied(); }
     if settings.browservice_enabled && parsed.port() == Some(settings.browservice_port) {
         state.stats.browservice_hits.fetch_add(1, Ordering::Relaxed);
         return state
@@ -1227,19 +1297,12 @@ pub async fn route_retro_http(
 ) -> HttpResponse {
     let host_low = host.to_ascii_lowercase();
     let mut settings = state.settings.read().await.clone();
-    if serial_nat::egress::EgressPolicy::load(&state.data_dir, settings.retro_services_only).restricted() { settings.browservice_enabled = false; }
-    let configured = serial_nat::egress::EgressPolicy::load(&state.data_dir, settings.retro_services_only);
-    let policy = request_egress();
-    let restricted = configured.restricted() || policy.restricted();
+    // Trusted archives, emulated portals, webmail and local sites must not
+    // fail merely because the policy file is slow or changed. Every live
+    // route separately verifies its current permission before dialing out.
+    let restricted = settings.retro_services_only || request_egress().restricted();
     if restricted { settings.browservice_enabled = false; }
-    if configured.restricted() && !policy.restricted() { return egress_denied(); }
-    if matches!(configured, serial_nat::egress::EgressPolicy::RetroOnly) && !matches!(policy, serial_nat::egress::EgressPolicy::RetroOnly) { return egress_denied(); }
-    if let serial_nat::egress::EgressPolicy::Socks5(ref selected) = policy {
-        if let serial_nat::egress::EgressPolicy::Socks5(ref allowed) = configured {
-            if !selected.iter().all(|proxy| allowed.contains(proxy)) { return egress_denied(); }
-        }
-    }
-    if restricted && raw_url.as_deref().is_some_and(|url| is_browservice_port_url(url, true, settings.browservice_port)) { return egress_denied(); }
+    if raw_url.as_deref().is_some_and(|url| is_browservice_port_url(url, true, settings.browservice_port)) && (restricted || current_egress(state).await.restricted()) { return egress_denied(); }
     let rule = settings.find_rule(&host_low).cloned();
     // An explicit mapping overrides built-in Messenger endpoints as well as the
     // usual emulated-site pipeline. Other modes keep their existing precedence.
@@ -1292,7 +1355,7 @@ pub async fn route_retro_http(
     // Mapping is a distinct direct route: it must never route through the
     // target domain's emulated, archive, or Docker rules.
     if let Some(r) = rule.as_ref().filter(|r| r.mode == DomainMode::Map) {
-        if restricted { return egress_denied(); }
+        if restricted || current_egress(state).await.restricted() { return egress_denied(); }
         let Some(destination) = r.target_domain.as_ref() else {
             return HttpResponse::retro_error(400, "Bad Request", "Missing Mapping Destination", "Set a target domain for this mapping.");
         };
@@ -1402,7 +1465,7 @@ pub async fn route_retro_http(
     if let Some(dyn_resp) = state
         .dynamic_sites
         .try_serve(
-            &state.http_client,
+            state,
             &host_low,
             path_and_query,
             req,
@@ -1466,7 +1529,7 @@ pub async fn route_retro_http(
     if let Some(ref r) = rule {
         match r.mode {
             DomainMode::Local => {
-                if let Some(site_dir) = resolve_local_site_dir(&state.data_dir, &host_low) {
+                if let Some(site_dir) = state.local_sites.resolve(&host_low) {
                     return serve_local_site(
                         state,
                         &site_dir,
@@ -1515,7 +1578,7 @@ pub async fn route_retro_http(
         return fetch_raw_live_site(state, &host_low, path_and_query, req, link_mode).await;
     }
     if effective_mode == RoutingMode::LocalOnly {
-        if let Some(site_dir) = resolve_local_site_dir(&state.data_dir, &host_low) {
+        if let Some(site_dir) = state.local_sites.resolve(&host_low) {
             return serve_local_site(state, &site_dir, &host_low, path_and_query, link_mode).await;
         }
         return HttpResponse::retro_error(
@@ -1535,7 +1598,7 @@ pub async fn route_retro_http(
         match stage {
             PipelineStage::LocalCache => {
                 // 4a. Locally authored / imported site in `data/sites/<host>`
-                if let Some(site_dir) = resolve_local_site_dir(&state.data_dir, &host_low) {
+                if let Some(site_dir) = state.local_sites.resolve(&host_low) {
                     return serve_local_site(
                         state,
                         &site_dir,
@@ -1554,6 +1617,11 @@ pub async fn route_retro_http(
                     use crate::protoweb_sessions::Status;
                     let user_agent = req.header("user-agent");
                     let can_read_cache = request_cache_read_safe(req);
+                    // Query-string substitution is a separate, deliberately
+                    // narrower CAB recovery policy. Do not substitute versions
+                    // for session-bearing or conditional requests.
+                    let can_read_stale_cab = can_read_cache &&
+                        !["cookie", "if-none-match", "if-modified-since"].iter().any(|name| req.header(name).is_some());
                     let can_write_cache = request_cache_write_safe(req, link_mode);
                     let safe_method = req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD");
                     let upstream = &settings.protoweb_proxy;
@@ -1574,13 +1642,12 @@ pub async fn route_retro_http(
                     if skip && !safe_method {
                         return archived_post_unavailable();
                     }
-                    let mut host_missing=skip;
                     if !skip && !upstream.trim().is_empty() {
                         match fetch_from_real_protoweb(upstream, &full_http_url, &host_low, req, link_mode, settings.protoweb_timeout_secs).await {
                             Ok(ProtoWebResult::Hit(pw)) => {
                                 if safe_method {state.protoweb_sessions.set(peer_addr,user_agent,upstream,&host_low,Status::Present).await;}
                                 drop(gate_guard);
-                                if can_read_cache && is_cab_url(&full_http_url) && matches!(pw.status, 404 | 410 | 500 | 502 | 503 | 504) {
+                                if can_read_stale_cab && is_cab_url(&full_http_url) && matches!(pw.status, 404 | 410 | 500 | 502 | 503 | 504) {
                                     if let Some(cached) = load_stale_cab(&state.data_dir, &full_http_url, user_agent).await {
                                         tracing::info!("serving stale cached CAB for {full_http_url} after upstream status {}", pw.status);
                                         return build_protoweb_http_response(cached, link_mode, "protoweb-cache-stale-cab", &full_http_url);
@@ -1590,17 +1657,11 @@ pub async fn route_retro_http(
                                 if can_write_cache {
                                     let search_public_request = req.method.eq_ignore_ascii_case("GET")
                                         && !req.headers.keys().any(|h| h.starts_with("x-") || h == "origin" || h == "proxy-authorization");
-                                    if let Err(error) = store_protoweb_cache(&state.data_dir, &full_http_url, user_agent, &pw, search_public_request).await {
-                                        tracing::warn!("could not update ProtoWeb cache for {full_http_url}: {error:#}");
-                                    } else {
-                                        let (_, meta)=crate::protoweb_upstream::cache_paths(&state.data_dir,&full_http_url,user_agent);
-                                        state.search_index.notify(meta);
-                                    }
+                                    schedule_protoweb_cache(state, &full_http_url, user_agent, &pw, search_public_request).await;
                                 }
                                 return build_protoweb_http_response(pw, link_mode, "real-protoweb", &full_http_url);
                             }
                             Ok(ProtoWebResult::HostMissing) => {
-                                host_missing=true;
                                 if safe_method {state.protoweb_sessions.set(peer_addr,user_agent,upstream,&host_low,Status::Missing).await;}
                                 tracing::debug!(host=%host_low, "ProtoWeb confirms host missing for this browser session");
                             }
@@ -1617,16 +1678,19 @@ pub async fn route_retro_http(
                         // Never replay a possibly completed state-changing POST.
                         return HttpResponse::retro_error(502, "Bad Gateway", "ProtoWeb Request Unavailable", "ProtoWeb did not return a complete response to this POST. RetroWeb did not retry it against another site.");
                     }
-                    // An explicit host-missing result goes straight to Wayback;
-                    // connection failures may still use the existing safe cache.
-                    if can_read_cache && !host_missing {
-                        if let Some(cached) = load_protoweb_cache(&state.data_dir, &full_http_url, user_agent).await {
+                    // Missing hosts and automatic archive redirects must not
+                    // hide an eligible saved ProtoWeb copy. ArchiveRedirect
+                    // still suppresses live ProtoWeb; explicit year routing bypasses this stage.
+                    if can_read_cache {
+                        if let Some(cached) = read_protoweb_cache(state, &full_http_url, user_agent).await {
                             tracing::info!("serving cached ProtoWeb response for {full_http_url}");
                             return build_protoweb_http_response(cached, link_mode, "protoweb-cache", &full_http_url);
                         }
-                        if let Some(cached) = load_stale_cab(&state.data_dir, &full_http_url, user_agent).await {
-                            tracing::info!("serving stale cached CAB for {full_http_url}");
-                            return build_protoweb_http_response(cached, link_mode, "protoweb-cache-stale-cab", &full_http_url);
+                        if can_read_stale_cab {
+                            if let Some(cached) = load_stale_cab(&state.data_dir, &full_http_url, user_agent).await {
+                                tracing::info!("serving stale cached CAB for {full_http_url}");
+                                return build_protoweb_http_response(cached, link_mode, "protoweb-cache-stale-cab", &full_http_url);
+                            }
                         }
                     }
                 }
@@ -1765,12 +1829,29 @@ fn archived_post_unavailable() -> HttpResponse {
     response
 }
 
+// A blank, untyped page is not a binary download. Preserve explicitly
+// attached files and named real binary assets, even when they are zero bytes.
+fn blank_page_type(url: &str, content_type: &str, disposition: Option<&str>, status: u16, body: &[u8]) -> bool {
+    if status != 200 || !body.is_empty() || disposition.is_some() ||
+        !matches!(content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str(), "" | "application/octet-stream" | "binary/octet-stream") {
+        return false;
+    }
+    url::Url::parse(url).ok().is_some_and(|u| {
+        if !matches!(u.scheme(), "http" | "https") { return false; }
+        let leaf = u.path().rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        !leaf.contains('.') || [".html",".htm",".shtml",".php",".asp",".aspx",".cgi",".jsp"].iter().any(|ext| leaf.ends_with(ext))
+    })
+}
+
 fn build_protoweb_http_response(
     mut hit: crate::protoweb_upstream::ProtoWebHit,
     link_mode: LinkMode,
     source: &str,
     base_url: &str,
 ) -> HttpResponse {
+    if blank_page_type(base_url, &hit.content_type, hit.content_disposition.as_deref(), hit.status, &hit.body) {
+        hit.content_type = "text/html".into();
+    }
     let mime = hit.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     if link_mode == LinkMode::WebPortal && matches!(mime.as_str(), "text/html" | "application/xhtml+xml" | "text/css")
         && !crate::download_headers::is_attachment(hit.content_disposition.as_deref())
@@ -1829,7 +1910,8 @@ fn build_wayback_http_response(wb: WaybackPayload, link_mode: LinkMode) -> HttpR
         format!("wayback-live ({})", wb.meta.snapshot_ts)
     };
 
-    let mut response = raw_upstream_response(wb.meta.status, &wb.meta.content_type, wb.body, &src_tag);
+    let content_type = if blank_page_type(&wb.meta.original_url, &wb.meta.content_type, wb.meta.content_disposition.as_deref(), wb.meta.status, &wb.body) { "text/html" } else { &wb.meta.content_type };
+    let mut response = raw_upstream_response(wb.meta.status, content_type, wb.body, &src_tag);
     if let Some(value) = wb.meta.content_disposition.as_deref().and_then(crate::download_headers::compatible_disposition) {
         response = response.with_header("Content-Disposition", value);
     }
@@ -2252,14 +2334,14 @@ async fn fetch_direct_raw_endpoint(
     req: &ParsedRequest, link_mode: LinkMode,
 ) -> HttpResponse {
     let policy = request_egress();
-    let configured = serial_nat::egress::EgressPolicy::load(&state.data_dir,state.settings.read().await.retro_services_only);
+    let configured = current_egress(state).await;
     use serial_nat::egress::EgressPolicy;
     let proxies = match (&policy,&configured) {
         (EgressPolicy::Direct,EgressPolicy::Direct) => &[][..],
         (EgressPolicy::Socks5(p),EgressPolicy::Socks5(a)) if !p.is_empty() && p.iter().all(|proxy| a.contains(proxy)) && backend.is_none() => p.as_slice(),
         _ => return egress_denied(),
     };
-    let mut cache_key = if !proxies.is_empty() { None } else { crate::raw_cache::key(req,raw_url,"domain-raw",backend) };
+    let mut cache_key = if !proxies.is_empty() { None } else { crate::raw_cache::key(req,raw_url,"domain-raw",backend,link_mode) };
     if cache_key.is_some() && raw_cache_lan_destination(raw_url,backend).await { cache_key=None; }
     let target = match url::Url::parse(raw_url) {
         Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host))
@@ -2341,7 +2423,7 @@ async fn fetch_direct_raw_endpoint(
         if crate::raw_cache::response_safe(status, &headers, target.as_str()) && !raw_cache_lan_destination(target.as_str(), backend).await {
             store_raw_response(state, key, &content_type, &headers, target.as_str(), &body).await;
         } else if !matches!(status, 502 | 503 | 504) {
-            crate::raw_cache::invalidate(&state.data_dir, key).await;
+            invalidate_raw_cache(state, key).await;
         }
     }
     let attachment = headers.get(reqwest::header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).map(|v| crate::download_headers::is_attachment(Some(v))).unwrap_or(false);
@@ -2444,7 +2526,7 @@ async fn fetch_raw_live_site_with_ip(
     link_mode: LinkMode,
 ) -> HttpResponse {
     let policy = request_egress();
-    let configured = serial_nat::egress::EgressPolicy::load(&state.data_dir,state.settings.read().await.retro_services_only);
+    let configured = current_egress(state).await;
     if !policy.permitted_by(&configured) { return egress_denied(); }
     let restricted = policy.restricted();
     let proxies = match &policy {
@@ -2453,7 +2535,7 @@ async fn fetch_raw_live_site_with_ip(
         _ => return egress_denied(),
     };
     let cache_url = format!("http://{host}{path_and_query}");
-    let mut cache_key = if restricted { None } else { crate::raw_cache::key(req, &cache_url, "live-raw", ip_override) };
+    let mut cache_key = if restricted { None } else { crate::raw_cache::key(req, &cache_url, "live-raw", ip_override,link_mode) };
     if cache_key.is_some() && raw_cache_lan_destination(&cache_url, ip_override).await { cache_key = None; }
     let client = if let Some(ip) = ip_override {
         match build_domain_ip_client(host, ip) {
@@ -2552,7 +2634,7 @@ async fn fetch_raw_live_site_with_ip(
         if crate::raw_cache::response_safe(status, &response_headers, &response_url) && !raw_cache_lan_destination(&response_url, ip_override).await {
             store_raw_response(state, key, &content_type, &response_headers, &response_url, &body).await;
         } else if !matches!(status, 502 | 503 | 504) {
-            crate::raw_cache::invalidate(&state.data_dir, key).await;
+            invalidate_raw_cache(state, key).await;
         }
     }
     if link_mode == LinkMode::WebPortal && !crate::download_headers::is_attachment(content_disposition.as_deref()) {
@@ -2576,7 +2658,7 @@ async fn fetch_raw_live_site_with_ip(
 // Cached bodies are always stored before portal URL rewriting so proxy and
 // portal clients can each receive the correct representation on replay.
 async fn store_raw_response(state: &AppState, key: &str, content_type: &str, headers: &reqwest::header::HeaderMap, final_url: &str, body: &[u8]) {
-    if body.len() > crate::raw_cache::MAX_BODY { crate::raw_cache::invalidate(&state.data_dir, key).await; return; }
+    if body.len() > crate::raw_cache::MAX_BODY { invalidate_raw_cache(state, key).await; return; }
     let mut saved = Vec::new();
     for name in ["content-encoding", "content-language", "content-disposition", "x-ua-compatible", "x-robots-tag"] {
         for v in headers.get_all(name).iter() {
@@ -2589,12 +2671,31 @@ async fn store_raw_response(state: &AppState, key: &str, content_type: &str, hea
             }
         }
     }
-    let entry = crate::raw_cache::Entry { content_type: content_type.to_string(), headers: saved, final_url: final_url.to_string(), body: body.to_vec() };
-    if let Err(e) = crate::raw_cache::store(&state.data_dir, key, &entry).await { tracing::warn!("could not store raw live cache: {e}"); } else { state.search_index.notify(crate::raw_cache::path(&state.data_dir,key)); }
+    let meta = crate::raw_cache::path(&state.data_dir, key);
+    let _ = state.cache_writes.submit(&meta, body.len(), || {
+        let entry = crate::raw_cache::Entry { content_type: content_type.to_string(), headers: saved, final_url: final_url.to_string(), body: body.to_vec() };
+        let (dir, key, meta, index) = (state.data_dir.clone(), key.to_owned(), meta.clone(), state.search_index.clone());
+        async move {
+            if let Err(e) = crate::raw_cache::store(&dir, &key, &entry).await { tracing::warn!("could not store raw live cache: {e}"); } else { index.notify(meta); }
+        }
+    });
+}
+
+async fn invalidate_raw_cache(state: &AppState, key: &str) {
+    let meta = crate::raw_cache::path(&state.data_dir, key);
+    if !state.cache_writes.submit(&meta, 0, || {
+        let (dir, key) = (state.data_dir.clone(), key.to_owned());
+        async move { crate::raw_cache::invalidate(&dir, &key).await; }
+    }) {
+        state.cache_writes.invalidate(&meta, crate::raw_cache::invalidate(&state.data_dir, key)).await;
+    }
 }
 
 async fn load_raw_fallback(state: &AppState, key: Option<&str>, link_mode: LinkMode) -> Option<HttpResponse> {
-    let mut entry = crate::raw_cache::load(&state.data_dir, key?).await?;
+    let key = key?;
+    if !state.cache_writes.wait_key(&crate::raw_cache::path(&state.data_dir, key)).await { return None; }
+    let (dir, key) = (state.data_dir.clone(), key.to_owned());
+    let mut entry = state.cache_writes.read(async move { crate::raw_cache::load(&dir, &key).await }).await?;
     // Reject old cache entries whose redirect target is now local as well.
     if raw_cache_lan_destination(&entry.final_url, None).await { return None; }
     let attachment = entry.headers.iter().find(|(k,_)| k == "content-disposition").map(|(_,v)| v.as_str());
@@ -2652,6 +2753,7 @@ async fn try_browservice_redirect(
     {
         return None;
     }
+    if current_egress(state).await.restricted() { return None; }
     if !state.browservice.ensure_runtime_ready().await {
         return None;
     }
@@ -3519,6 +3621,16 @@ mod archive_year_port_tests {
     }
 
     #[test]
+    fn empty_page_is_not_an_unrequested_download() {
+        for url in ["http://example.test/","http://example.test/index.php","http://example.test/empty.htm"] {
+            assert!(super::blank_page_type(url,"application/octet-stream",None,200,b""));
+        }
+        assert!(!super::blank_page_type("http://example.test/file.zip","application/octet-stream",None,200,b""));
+        assert!(!super::blank_page_type("http://example.test/","application/octet-stream",Some("attachment"),200,b""));
+        assert!(!super::blank_page_type("http://example.test/","application/octet-stream",None,200,b"content"));
+    }
+
+    #[test]
     fn raw_upstream_response_preserves_body_type_and_status() {
         let response = raw_upstream_response(
             404,
@@ -4016,7 +4128,7 @@ mod protoweb_offline_cache_tests {
             let req=mkreq(path,&[]);
             let response=route_retro_http(&state,host,path,&req,peer,LinkMode::ForwardProxy,None,None,None).await;
             assert_eq!(response.source_tag,"real-protoweb");
-            let cached=load_protoweb_cache(&state.data_dir,&format!("http://{host}{path}"),req.header("user-agent")).await.is_some();
+            let cached=read_protoweb_cache(&state,&format!("http://{host}{path}"),req.header("user-agent")).await.is_some();
             assert_eq!(cached,*expected,"{path}");
         }
         let req=mkreq("/gzip",&[("accept-encoding","gzip")]);
@@ -4047,11 +4159,18 @@ mod protoweb_offline_cache_tests {
             assert_eq!(response.source_tag,"protoweb-cache","{k}");
             assert_eq!(response.body,b"TEST","must not replay the logged-in response");
         }
-        for (k,v) in [("authorization","Basic test"),("range","bytes=0-1"),("if-match","\"different\""),("cache-control","no-store"),("accept-encoding","gzip, identity;q=0"),("user-agent","different browser")] {
+        for (k,v) in [("authorization","Basic test"),("range","bytes=0-1"),("if-match","\"different\""),("cache-control","no-store"),("accept-encoding","gzip, identity;q=0")] {
             let req=mkreq("/plain",&[(k,v)]);
             let response=route_retro_http(&state,host,"/plain",&req,peer,LinkMode::ForwardProxy,None,None,None).await;
             assert_ne!(response.source_tag,"protoweb-cache","{k}");
         }
+        let req=mkreq("/plain",&[("user-agent","different browser")]);
+        let response=route_retro_http(&state,host,"/plain",&req,peer,LinkMode::ForwardProxy,None,None,None).await;
+        assert_eq!(response.source_tag,"protoweb-cache");
+        assert_eq!(response.body,b"TEST");
+        let req=mkreq("/vary",&[("user-agent","different browser")]);
+        let response=route_retro_http(&state,host,"/vary",&req,peer,LinkMode::ForwardProxy,None,None,None).await;
+        assert_ne!(response.source_tag,"protoweb-cache","explicit Vary: User-Agent stays isolated");
         // A newly configured live endpoint must override and refresh a cached copy.
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         state.settings.write().await.protoweb_proxy=listener.local_addr().unwrap().to_string();
