@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool,AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 
@@ -57,15 +57,121 @@ fn same_bytes(path: &Path, bytes: &[u8]) -> bool {
     true
 }
 
-fn open_index(root: &Path) -> rusqlite::Result<Connection> {
+// Keep logical index updates in RAM, not in an open SQLite transaction.
+// Reads consult the overlay, including candidate digests from this batch;
+// only the short flush takes a SQLite writer lock or touches its journal.
+const BATCH_LIMIT:usize=128;
+const BATCH_AGE:std::time::Duration=std::time::Duration::from_secs(5);
+#[derive(Default)]
+struct PendingRef {digest:Option<Option<String>>,stamp:Option<Option<String>>}
+#[derive(Default)]
+struct PendingIndex {
+    refs:HashMap<String,PendingRef>,
+    dirs:HashMap<String,Option<String>>,
+    since:Option<std::time::Instant>,
+}
+impl PendingIndex {
+    fn len(&self)->usize {self.refs.len()+self.dirs.len()}
+    fn touch(&mut self) {self.since.get_or_insert_with(std::time::Instant::now);}
+}
+struct DedupIndex {
+    db:Connection,
+    root:PathBuf,
+    pending:std::cell::RefCell<PendingIndex>,
+    retry_at:std::cell::Cell<Option<std::time::Instant>>,
+}
+impl std::ops::Deref for DedupIndex {
+    type Target=Connection;
+    fn deref(&self)->&Connection {&self.db}
+}
+impl DedupIndex {
+    fn room(&self)->rusqlite::Result<()> {
+        if self.pending.borrow().len()>=BATCH_LIMIT {self.flush()?;}
+        Ok(())
+    }
+    fn due(&self)->bool {
+        let p=self.pending.borrow();
+        p.len()>=BATCH_LIMIT || p.since.is_some_and(|at|at.elapsed()>=BATCH_AGE)
+    }
+    fn flush_due(&self){if self.due(){let _=self.flush();}}
+    fn flush(&self)->rusqlite::Result<()> {
+        if self.pending.borrow().len()==0{return Ok(())}
+        if self.retry_at.get().is_some_and(|at|std::time::Instant::now()<at) {
+            return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),None));
+        }
+        let mut pending=self.pending.borrow_mut();
+        pending.dirs.retain(|path,stamp|match stamp {
+            Some(stamp)=>checkpoint_safe(stamp)&&directory_stamp(&self.root.join(path)).as_deref()==Some(stamp),
+            None=>true,
+        });
+        let result=(||->rusqlite::Result<()>{
+            let tx=self.db.unchecked_transaction()?;
+            for (path,entry) in &pending.refs {
+                match &entry.digest {
+                    Some(Some(digest))=>{tx.prepare_cached("INSERT INTO body_refs(path,digest) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET digest=excluded.digest")?.execute(params![path,digest])?;},
+                    Some(None)=>{tx.prepare_cached("DELETE FROM body_refs WHERE path=?1")?.execute([path])?;},None=>{}
+                }
+                match &entry.stamp {
+                    Some(Some(stamp))=>{tx.prepare_cached("INSERT INTO processed(path,stamp) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp")?.execute(params![path,stamp])?;},
+                    Some(None)=>{tx.prepare_cached("DELETE FROM processed WHERE path=?1")?.execute([path])?;},None=>{}
+                }
+            }
+            // Publish directory checkpoints in the same commit as their
+            // pending file fingerprints, never ahead of them.
+            for (path,stamp) in &pending.dirs {
+                if let Some(stamp)=stamp {tx.prepare_cached("INSERT INTO scanned_dirs(path,stamp) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp")?.execute(params![path,stamp])?;}
+                else {tx.prepare_cached("DELETE FROM scanned_dirs WHERE path=?1")?.execute([path])?;}
+            }
+            tx.commit()
+        })();
+        if result.is_ok() {
+            *pending=PendingIndex::default();
+            self.retry_at.set(None);
+        } else {
+            // Leave the bounded overlay intact; a failed network write must
+            // neither stamp a directory complete nor cause a busy retry loop.
+            self.retry_at.set(Some(std::time::Instant::now()+BATCH_AGE));
+            tracing::debug!("dedup index batch delayed: {:?}",result);
+        }
+        result
+    }
+    fn set_dir(&self,key:&str,stamp:Option<String>)->rusqlite::Result<()> {
+        self.room()?;let mut pending=self.pending.borrow_mut();pending.touch();pending.dirs.insert(key.to_owned(),stamp);Ok(())
+    }
+    fn dir_matches(&self,key:&str,stamp:&str)->bool {
+        if let Some(value)=self.pending.borrow().dirs.get(key){return value.as_deref()==Some(stamp);}
+        self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM scanned_dirs WHERE path=?1 AND stamp=?2)")
+            .and_then(|mut q|q.query_row(params![key,stamp],|r|r.get::<_,bool>(0))).unwrap_or(false)
+    }
+    fn candidates(&self,digest:&str,relative:&str)->Vec<String>{
+        let pending=self.pending.borrow();
+        let mut out:Vec<String>=pending.refs.iter().filter(|(p,r)|p.as_str()!=relative && r.digest.as_ref().and_then(|d|d.as_deref())==Some(digest)).take(8).map(|(p,_)|p.clone()).collect();
+        if out.len()<8 {
+            let paths=(||->rusqlite::Result<Vec<String>>{
+                let limit=(8+pending.refs.len()).min(BATCH_LIMIT+9);
+                let mut q=self.db.prepare_cached("SELECT path FROM body_refs WHERE digest=?1 AND path<>?2 LIMIT ?3")?;
+                let rows=q.query_map(params![digest,relative,limit],|r|r.get::<_,String>(0))?;
+                rows.collect()
+            })().unwrap_or_default();
+            for path in paths {
+                if pending.refs.get(&path).is_some_and(|r|r.digest.is_some())||out.contains(&path){continue;}
+                out.push(path);if out.len()==8{break;}
+            }
+        }
+        out
+    }
+}
+impl Drop for DedupIndex {fn drop(&mut self){if let Err(e)=self.flush(){tracing::debug!("dedup index writeback retained on disk only through the last commit: {e}");}}}
+
+fn open_index(root: &Path) -> rusqlite::Result<DedupIndex> {
     let db = Connection::open(root.join(".body-dedup.sqlite3"))?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
-    db.execute_batch("PRAGMA synchronous=NORMAL;
+    db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8192; PRAGMA temp_store=MEMORY; PRAGMA cache_spill=OFF;
         CREATE TABLE IF NOT EXISTS body_refs(path TEXT PRIMARY KEY, digest TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS body_digest ON body_refs(digest);
         CREATE TABLE IF NOT EXISTS processed(path TEXT PRIMARY KEY, stamp TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS scanned_dirs(path TEXT PRIMARY KEY, stamp TEXT NOT NULL);")?;
-    Ok(db)
+    Ok(DedupIndex{db,root:root.to_owned(),pending:Default::default(),retry_at:Default::default()})
 }
 
 // A portable fingerprint is intentionally cheap: no reading or hashing the
@@ -78,27 +184,29 @@ fn stamp(meta: &fs::Metadata) -> Option<String> {
 fn file_stamp(path: &Path) -> Option<String> {
     stamp(&fs::symlink_metadata(path).ok()?)
 }
-fn has_stamp(db: &Connection, relative: &str, fingerprint: &str) -> rusqlite::Result<bool> {
+fn has_stamp(db: &DedupIndex, relative: &str, fingerprint: &str) -> rusqlite::Result<bool> {
+    if let Some(value)=db.pending.borrow().refs.get(relative).and_then(|r|r.stamp.as_ref()) {
+        return Ok(value.as_deref()==Some(fingerprint));
+    }
     db.prepare_cached("SELECT EXISTS(SELECT 1 FROM processed WHERE path=?1 AND stamp=?2)")?
         .query_row(params![relative, fingerprint], |row| row.get(0))
 }
-fn record_stamp(db: &Connection, relative: &str, fingerprint: &str) -> rusqlite::Result<()> {
-    db.prepare_cached("INSERT INTO processed(path,stamp) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp")?
-        .execute(params![relative, fingerprint])?;
-    Ok(())
+fn record_stamp(db: &DedupIndex, relative: &str, fingerprint: &str) -> rusqlite::Result<()> {
+    db.room()?;let mut p=db.pending.borrow_mut();p.touch();
+    p.refs.entry(relative.to_owned()).or_default().stamp=Some(Some(fingerprint.to_owned()));Ok(())
 }
-fn forget_index(db: &Connection, relative: &str) {
-    let _=db.prepare_cached("DELETE FROM body_refs WHERE path=?1").and_then(|mut q|q.execute([relative]));
-    let _=db.prepare_cached("DELETE FROM processed WHERE path=?1").and_then(|mut q|q.execute([relative]));
-    if let Some((parent,_))=relative.rsplit_once('/') {let _=db.prepare_cached("DELETE FROM scanned_dirs WHERE path=?1").and_then(|mut q|q.execute([parent]));}
+fn forget_index(db: &DedupIndex, relative: &str) {
+    if db.room().is_err(){return;}
+    let mut p=db.pending.borrow_mut();p.touch();
+    p.refs.insert(relative.to_owned(),PendingRef{digest:Some(None),stamp:Some(None)});
+    if let Some((parent,_))=relative.rsplit_once('/') {p.dirs.insert(parent.to_owned(),None);}
 }
-fn index_body(db: &Connection, relative: &str, digest: &str, fingerprint: Option<&str>) -> bool {
-    // Never mark an unsuccessful index write completed.
-    if db.prepare_cached("INSERT INTO body_refs(path,digest) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET digest=excluded.digest")
-        .and_then(|mut q|q.execute(params![relative,digest])).is_ok() {
-        if let Some(fp)=fingerprint { return record_stamp(db,relative,fp).is_ok(); }
-    }
-    false
+fn index_body(db: &DedupIndex, relative: &str, digest: &str, fingerprint: Option<&str>) -> bool {
+    let Some(fp)=fingerprint else{return false;};
+    if db.room().is_err(){return false;}
+    let mut p=db.pending.borrow_mut();p.touch();
+    p.refs.insert(relative.to_owned(),PendingRef{digest:Some(Some(digest.to_owned())),stamp:Some(Some(fp.to_owned()))});
+    true
 }
 fn relative_raw_meta(root:&Path,path:&Path)->Option<String> {
     let rel=path.strip_prefix(root).ok()?;
@@ -226,11 +334,7 @@ fn write_body_sync(data_dir: &Path, dest: &Path, bytes: &[u8]) -> io::Result<boo
     let db = open_index(&root).ok();
     let mut linked = false;
     if let Some(db) = &db {
-        let paths = (|| -> rusqlite::Result<Vec<String>> {
-            let mut query = db.prepare("SELECT path FROM body_refs WHERE digest=?1 AND path<>?2")?;
-            let result = query.query_map(params![digest, relative], |row| row.get::<_, String>(0))?;
-            result.collect()
-        })().unwrap_or_default();
+        let paths=db.candidates(&digest,&relative);
         for candidate in paths {
             let Some(source) = safe_body(&root, &candidate) else {
                 forget_index(db, &candidate);
@@ -291,6 +395,10 @@ enum Job {
 }
 
 struct DirectoryWalk {path:PathBuf, entries:fs::ReadDir, initial:Option<String>, leaf:bool, complete:bool}
+pub(crate) fn checkpoint_safe(stamp:&str)->bool {
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|t|t.as_nanos()).unwrap_or(0);
+    stamp.parse::<u128>().ok().is_some_and(|t|now.saturating_sub(t)>=2_000_000_000)
+}
 fn directory_stamp(path:&Path)->Option<String> {
     let meta=fs::symlink_metadata(path).ok()?;
     if !meta.is_dir() || meta.file_type().is_symlink() {return None;}
@@ -298,25 +406,23 @@ fn directory_stamp(path:&Path)->Option<String> {
     Some(modified.as_nanos().to_string())
 }
 fn directory_key(root:&Path,path:&Path)->Option<String> {Some(path.strip_prefix(root).ok()?.to_str()?.replace('\\',"/"))}
-fn open_directory(db:&Connection,root:&Path,path:PathBuf,catch_up:bool)->Option<DirectoryWalk> {
+fn open_directory(db:&DedupIndex,root:&Path,path:PathBuf,catch_up:bool)->Option<DirectoryWalk> {
     let key=directory_key(root,&path)?;
     let initial=directory_stamp(&path)?;
     // Only completed leaf directories are stamped. A parent directory can
     // have unchanged mtime while a descendant receives new files.
-    if !catch_up && db.prepare_cached("SELECT EXISTS(SELECT 1 FROM scanned_dirs WHERE path=?1 AND stamp=?2)")
-        .and_then(|mut q|q.query_row(params![key,initial],|r|r.get::<_,bool>(0))).unwrap_or(false) {return None;}
+    if !catch_up && db.dir_matches(&key,&initial) {return None;}
     let entries=fs::read_dir(&path).ok()?;
     Some(DirectoryWalk{path,entries,initial:Some(initial),leaf:true,complete:true})
 }
-fn finish_directory(db:&Connection,root:&Path,walk:DirectoryWalk) {
+fn finish_directory(db:&DedupIndex,root:&Path,walk:DirectoryWalk) {
     // A changed directory is not checkpointed: a concurrent writer or our
     // own hard-link replacement could have changed the enumeration. Its
     // already processed files will still be skipped on the next visit.
     if walk.leaf && walk.complete {
         if let (Some(key),Some(fp))=(directory_key(root,&walk.path),walk.initial) {
             if directory_stamp(&walk.path).as_deref()==Some(&fp) {
-                let _=db.prepare_cached("INSERT INTO scanned_dirs(path,stamp) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp")
-                    .and_then(|mut q|q.execute(params![key,fp]));
+                let _=db.set_dir(&key,Some(fp));
             }
         }
     }
@@ -337,7 +443,7 @@ impl Backfill {
         let dirs=["wayback","protoweb","raw-live"].into_iter().map(|name|root.join(name)).collect();
         Self{root,dirs,stack:Vec::new(),runtime,retry_raw:None,catch_up}
     }
-    fn raw_step(&mut self,db:&Connection,path:PathBuf,attempt:u8) -> bool {
+    fn raw_step(&mut self,db:&DedupIndex,path:PathBuf,attempt:u8) -> bool {
         let Some(relative)=relative_raw_meta(&self.root,&path) else {return true;};
         let Some(fp)=file_stamp(&path) else {return false;};
         if has_stamp(db,&relative,&fp).unwrap_or(false) {return true;}
@@ -353,7 +459,7 @@ impl Backfill {
         // startup; never retry it indefinitely in the background.
         false
     }
-    fn step(&mut self,db:&Connection) -> bool {
+    fn step(&mut self,db:&DedupIndex) -> bool {
         if let Some((path,attempt,at))=self.retry_raw.take() {
             if std::time::Instant::now()<at {self.retry_raw=Some((path,attempt,at));}
             else if !self.raw_step(db,path,attempt) && self.retry_raw.is_none() {if let Some(top)=self.stack.last_mut(){top.complete=false;}}
@@ -431,10 +537,18 @@ fn take_catch_up()->(HashSet<PathBuf>,HashSet<(PathBuf,PathBuf)>) {
 // Keep one SQLite connection per active root, not one open/schema check for
 // every asset. Close handles when the worker goes idle. Failed opens are
 // suppressed for the rest of that work burst instead of hammering the share.
-fn index_for<'a>(indexes:&'a mut HashMap<PathBuf,Option<Connection>>,root:&Path)->Option<&'a Connection> {
+fn index_for<'a>(indexes:&'a mut HashMap<PathBuf,Option<DedupIndex>>,root:&Path)->Option<&'a DedupIndex> {
     indexes.entry(root.to_owned()).or_insert_with(||open_index(root).ok()).as_ref()
 }
 const WORK_PACE:std::time::Duration=std::time::Duration::from_millis(100);
+static INDEX_STOP:AtomicBool=AtomicBool::new(false);
+static INDEX_STOPPED:AtomicBool=AtomicBool::new(false);
+pub(crate) fn request_shutdown(){
+    INDEX_STOP.store(true,Ordering::Release);
+    if let Some(tx)=worker(){let (done,_)=mpsc::channel();let _=tx.try_send(Job::Barrier(done));}
+    else {INDEX_STOPPED.store(true,Ordering::Release);}
+}
+pub(crate) fn shutdown_finished()->bool {INDEX_STOPPED.load(Ordering::Acquire)}
 fn worker() -> Option<&'static mpsc::SyncSender<Job>> {
     static WORKER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
     WORKER.get_or_init(|| {
@@ -442,8 +556,11 @@ fn worker() -> Option<&'static mpsc::SyncSender<Job>> {
         std::thread::Builder::new().name("cache-dedup".into()).spawn(move || {
             let mut scans=VecDeque::<Backfill>::new();
             let mut roots=HashMap::<PathBuf,Option<tokio::runtime::Handle>>::new();
-            let mut indexes=HashMap::<PathBuf,Option<Connection>>::new();
-            loop {
+            let mut indexes=HashMap::<PathBuf,Option<DedupIndex>>::new();
+            let mut last_work=std::time::Instant::now();
+            'work: loop {
+                if INDEX_STOP.load(Ordering::Acquire){break;}
+                for db in indexes.values().flatten(){db.flush_due();}
                 let received=match rx.try_recv() {
                     Ok(job)=>Ok(job),
                     Err(mpsc::TryRecvError::Disconnected)=>break,
@@ -464,15 +581,21 @@ fn worker() -> Option<&'static mpsc::SyncSender<Job>> {
                         }
                     },
                 };
+                if INDEX_STOP.load(Ordering::Acquire){break;}
                 let job=match received {
                     Ok(job)=>job,
                     Err(mpsc::RecvTimeoutError::Timeout)=>{
                         if idle() {
                             if let Some(mut scan)=scans.pop_front() {
+                                last_work=std::time::Instant::now();
                                 if let Some(db)=index_for(&mut indexes,&scan.root) {
                                     if scan.step(db){scans.push_back(scan);}
                                 }
-                            } else {indexes.clear();}
+                            } else {
+                                for db in indexes.values().flatten(){let _=db.flush();}
+                                // Keep SQLite's clean page cache across browsing bursts.
+                                if last_work.elapsed()>=std::time::Duration::from_secs(60){indexes.clear();}
+                            }
                         }
                         continue;
                     },
@@ -484,7 +607,13 @@ fn worker() -> Option<&'static mpsc::SyncSender<Job>> {
                     if !scans.iter().any(|s|s.root==scan.root) {scans.push_back(scan);}
                     continue;
                 }
-                loop {std::thread::sleep(WORK_PACE);if idle(){break;}}
+                loop {
+                    std::thread::sleep(WORK_PACE);
+                    if INDEX_STOP.load(Ordering::Acquire){break 'work;}
+                    for db in indexes.values().flatten(){db.flush_due();}
+                    if idle(){break;}
+                }
+                last_work=std::time::Instant::now();
                 let _guard=LOCK.lock().unwrap_or_else(|e|e.into_inner());
                 match job {
                     Job::Body{root,path,revision,expected} => {
@@ -499,6 +628,8 @@ fn worker() -> Option<&'static mpsc::SyncSender<Job>> {
                     Job::Barrier(_) | Job::Backfill(_) => unreachable!(),
                 }
             }
+            indexes.clear(); // flush the current batches, not the unbounded work queue
+            INDEX_STOPPED.store(true,Ordering::Release);
         }).ok().map(|_|tx)
     }).as_ref()
 }
@@ -512,7 +643,7 @@ fn enqueue(job: Job) {
 #[derive(Debug,PartialEq,Eq)]
 enum DedupOutcome { AlreadyDone, Hashed, Deferred }
 // Fresh writes force a check even on filesystems with coarse mtimes.
-fn dedup_existing(db:&Connection,root: &Path, dest: &Path, version: &Revision, expected: u64, force: bool) -> DedupOutcome {
+fn dedup_existing(db:&DedupIndex,root: &Path, dest: &Path, version: &Revision, expected: u64, force: bool) -> DedupOutcome {
     let Some(relative)=relative_body(root,dest) else {return DedupOutcome::Deferred;};
     if *version.lock().unwrap_or_else(|e|e.into_inner())!=expected {return DedupOutcome::Deferred;}
     let Ok(meta)=fs::symlink_metadata(dest) else {return DedupOutcome::Deferred;};
@@ -522,8 +653,8 @@ fn dedup_existing(db:&Connection,root: &Path, dest: &Path, version: &Revision, e
         // Upgrade a pre-fingerprint index without re-reading every already
         // indexed body on an existing network drive. Stale legacy digests
         // are still byte-verified before any linking, just as previously.
-        let old=db.prepare_cached("SELECT digest FROM body_refs WHERE path=?1 AND NOT EXISTS(SELECT 1 FROM processed WHERE path=?1)")
-            .and_then(|mut q|q.query_row([&relative],|r|r.get::<_,String>(0)).optional()).ok().flatten();
+        let old=if db.pending.borrow().refs.contains_key(&relative){None}else{db.prepare_cached("SELECT digest FROM body_refs WHERE path=?1 AND NOT EXISTS(SELECT 1 FROM processed WHERE path=?1)")
+            .and_then(|mut q|q.query_row([&relative],|r|r.get::<_,String>(0)).optional()).ok().flatten()};
         if old.is_some() {return if record_stamp(db,&relative,&fp).is_ok() {DedupOutcome::AlreadyDone} else {DedupOutcome::Deferred};}
     }
     let Some(path)=safe_body(root,&relative) else {return DedupOutcome::Deferred;};
@@ -532,11 +663,7 @@ fn dedup_existing(db:&Connection,root: &Path, dest: &Path, version: &Revision, e
     if meta.len()>128*1024*1024 {return if record_stamp(db,&relative,&fp).is_ok() {DedupOutcome::AlreadyDone} else {DedupOutcome::Deferred};}
     let Ok(bytes)=fs::read(&path) else {return DedupOutcome::Deferred;};
     let digest=hex::encode(Sha256::digest(&bytes));
-    let paths=(|| -> rusqlite::Result<Vec<String>> {
-        let mut query=db.prepare_cached("SELECT path FROM body_refs WHERE digest=?1 AND path<>?2 LIMIT 8")?;
-        let rows=query.query_map(params![digest,relative],|row|row.get::<_,String>(0))?;
-        rows.collect()
-    })().unwrap_or_default();
+    let paths=db.candidates(&digest,&relative);
     let mut published_stamp=fp.clone();
     for candidate in paths {
         let Some(source)=safe_body(root,&candidate) else {forget_index(db,&candidate);continue;};
@@ -616,7 +743,8 @@ pub async fn remove_body(data_dir: &Path,path: &Path) {
     }).await;
 }
 
-fn prune_wayback(db:&Connection,root: &Path) {
+fn prune_wayback(db:&DedupIndex,root: &Path) {
+    if db.flush().is_err(){return;}
     let _=db.execute("DELETE FROM scanned_dirs WHERE path='wayback' OR path LIKE 'wayback/%'",[]);
     let paths=(|| -> rusqlite::Result<Vec<String>> {
         let mut query=db.prepare_cached("SELECT path FROM body_refs WHERE path LIKE 'wayback/%' UNION SELECT path FROM processed WHERE path LIKE 'wayback/%'")?;
@@ -723,6 +851,33 @@ mod tests {
     use crate::{protoweb_upstream::{ProtoWebHit, store_protoweb_cache, load_protoweb_cache, cache_paths}, raw_cache};
 
     #[test]
+    fn buffered_dedup_updates_share_one_commit_and_overlay_candidates() {
+        let root=std::env::temp_dir().join(format!("retroweb-dedup-batch-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+        fs::create_dir_all(&root).unwrap();
+        let db=open_index(&root).unwrap();
+        let reader=Connection::open(root.join(".body-dedup.sqlite3")).unwrap();
+        let version: u64=reader.query_row("PRAGMA data_version",[],|r|r.get(0)).unwrap();
+        for n in 0..64 {
+            let path=format!("protoweb/batch/{n}.body");
+            assert!(index_body(&db,&path,"identical",Some("10:123")));
+            assert!(has_stamp(&db,&path,"10:123").unwrap());
+        }
+        assert!(!db.candidates("identical","unrelated").is_empty());
+        assert_eq!(reader.query_row("SELECT count(*) FROM body_refs",[],|r|r.get::<_,usize>(0)).unwrap(),0);
+        assert_eq!(reader.query_row("PRAGMA data_version",[],|r|r.get::<_,u64>(0)).unwrap(),version);
+        forget_index(&db,"protoweb/batch/0.body");
+        assert!(!has_stamp(&db,"protoweb/batch/0.body","10:123").unwrap());
+        db.flush().unwrap();
+        assert_eq!(reader.query_row("SELECT count(*) FROM body_refs",[],|r|r.get::<_,usize>(0)).unwrap(),63);
+        assert_eq!(reader.query_row("SELECT count(*) FROM processed",[],|r|r.get::<_,usize>(0)).unwrap(),63);
+        assert_eq!(reader.query_row("PRAGMA data_version",[],|r|r.get::<_,u64>(0)).unwrap(),version+1);
+        drop(reader);drop(db);
+        let db=open_index(&root).unwrap();
+        assert!(has_stamp(&db,"protoweb/batch/63.body","10:123").unwrap());
+        drop(db);let _=fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn smb_directory_and_temp_collisions_are_recoverable() {
         let root=std::env::temp_dir().join(format!("retroweb-collisions-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir_all(&root).unwrap();
@@ -820,6 +975,7 @@ mod tests {
         let mut walk=open_directory(&db,&root,dir.clone(),false).unwrap();
         assert_eq!(walk.entries.by_ref().count(),1);
         finish_directory(&db,&root,walk);
+        std::thread::sleep(std::time::Duration::from_secs(2));
         drop(db);
         let db=open_index(&root).unwrap();
         assert!(open_directory(&db,&root,dir.clone(),false).is_none());

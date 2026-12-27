@@ -629,6 +629,15 @@ async fn server_main() -> Result<()> {
                     _ = shutdown_signal() => {
                         info!("shutting down RetroWeb...");
                         if !state.cache_writes.flush(std::time::Duration::from_secs(5)).await { warn!("cache writes still pending at shutdown"); }
+                        // Publish the current RAM index batches if the drive is responsive;
+                        // never wait for the full maintenance backlog on exit.
+                        state.search_index.request_shutdown();
+                        crate::cache_dedup::request_shutdown();
+                        let _=tokio::time::timeout(std::time::Duration::from_secs(1),async {
+                            while !state.search_index.shutdown_finished() || !crate::cache_dedup::shutdown_finished() {
+                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                            }
+                        }).await;
                         break;
                     }
                 }

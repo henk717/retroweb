@@ -469,7 +469,7 @@ fn summary_dir_stamp(path:&Path)->Option<String> {
 fn summary_index(data_dir:&Path)->Option<rusqlite::Connection> {
     let db=rusqlite::Connection::open(data_dir.join("cache/.wayback-summary.sqlite3")).ok()?;
     db.busy_timeout(std::time::Duration::from_secs(2)).ok()?;
-    db.execute_batch("PRAGMA synchronous=NORMAL;
+    db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-4096; PRAGMA cache_spill=OFF;
         CREATE TABLE IF NOT EXISTS hosts(era TEXT NOT NULL, host TEXT NOT NULL, stamp TEXT NOT NULL, snapshots INTEGER NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(era,host));").ok()?;
     Some(db)
 }
@@ -495,10 +495,29 @@ fn count_host_summary(path:&Path)->Option<(usize,u64)> {
         }
     }
 }
+// Host summaries are computed before taking the SQLite writer lock.
+// Repeated directory counts are published together, not one fsync per host.
+type HostSummaryRow=(String,String,String,usize,u64);
+fn flush_host_summaries(db:&rusqlite::Connection,root:&Path,pending:&mut Vec<HostSummaryRow>)->rusqlite::Result<()>{
+    if pending.is_empty(){return Ok(())}
+    pending.retain(|(era,host,stamp,_,_)|crate::cache_dedup::checkpoint_safe(stamp)&&summary_dir_stamp(&root.join(era).join(host)).as_deref()==Some(stamp));
+    if pending.is_empty(){return Ok(())}
+    let tx=db.unchecked_transaction()?;
+    {
+        let mut q=tx.prepare_cached("INSERT INTO hosts(era,host,stamp,snapshots,bytes) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(era,host) DO UPDATE SET stamp=excluded.stamp,snapshots=excluded.snapshots,bytes=excluded.bytes")?;
+        for (era,host,stamp,files,bytes) in pending.iter(){q.execute(rusqlite::params![era,host,stamp,files,bytes])?;}
+    }
+    tx.commit()?;
+    pending.clear();
+    Ok(())
+}
 fn summarize_cache_checkpointed(data_dir:&Path)->CacheSummary {
     let mut summary=CacheSummary{total_files:0,total_bytes:0,domains:Vec::new()};
     let root=data_dir.join("cache/wayback");
     let db=summary_index(data_dir);
+    let mut pending=Vec::<HostSummaryRow>::new();
+    let mut last_flush=std::time::Instant::now();
+    let mut save_failed=false;
     if let Ok(eras)=std::fs::read_dir(&root) {
         for era in eras.flatten() {
             let era_name=era.file_name().to_string_lossy().into_owned();
@@ -516,8 +535,17 @@ fn summarize_cache_checkpointed(data_dir:&Path)->CacheSummary {
                     let Some(result)=count_host_summary(&path) else {continue;};
                     if summary_dir_stamp(&path).as_deref()==Some(&stamp) {
                         if let Some(db)=&db {
-                            let _=db.prepare_cached("INSERT INTO hosts(era,host,stamp,snapshots,bytes) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(era,host) DO UPDATE SET stamp=excluded.stamp,snapshots=excluded.snapshots,bytes=excluded.bytes")
-                                .and_then(|mut q|q.execute(rusqlite::params![era_name,domain,stamp,result.0,result.1]));
+                            if !save_failed {
+                                pending.push((era_name.clone(),domain.clone(),stamp,result.0,result.1));
+                                if pending.len()>=64 || last_flush.elapsed()>=std::time::Duration::from_secs(5){
+                                    if let Err(e)=flush_host_summaries(db,&root,&mut pending){
+                                        tracing::debug!("Wayback summary writeback failed: {e}");
+                                        // Do not hammer an unavailable share or grow the batch.
+                                        save_failed=true;pending.clear();
+                                    }
+                                    last_flush=std::time::Instant::now();
+                                }
+                            }
                         }
                     }
                     result
@@ -529,6 +557,7 @@ fn summarize_cache_checkpointed(data_dir:&Path)->CacheSummary {
             }
         }
     }
+    if let Some(db)=&db {if !save_failed {let _=flush_host_summaries(db,&root,&mut pending);}}
     summary.domains.sort_by(|a,b|b.bytes.cmp(&a.bytes));summary
 }
 pub(crate) async fn summarize_cache_for_status(data_dir:&Path)->CacheSummary {

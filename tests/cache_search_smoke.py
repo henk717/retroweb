@@ -8,6 +8,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
   text=b'<html><title>Fresh Proto</title><body>gorgonzola virtual museum</body></html>'
   if self.path.endswith('/update'):text=b'<html><title>Fresh Proto</title><body>mandarin virtual museum</body></html>'
   if self.path.endswith('/new') and getattr(self.server,'updated',False):text=b'<html><title>Fresh Proto</title><body>mandarin virtual museum</body></html>'
+  if self.path.endswith('/crash'):text=b'<html><title>Crash recovery</title><body>mangosteencrashunique</body></html>'
   if self.path.endswith('/apikey'):text=b'<html><title>Private API</title><body>apikeysecretunique</body></html>'
   if self.path.endswith('/private'):text=b'<html><title>Private Proto</title><body>secretunsearchable</body></html>'
   self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(text)))
@@ -124,6 +125,17 @@ try:
    wait(lambda:status()['running'] and not status()['scanning'])
    with db() as c:assert c.execute("SELECT count(*) FROM docs WHERE url='http://museum.example/history'").fetchone()[0]==0
    assert matches('mandarin') and not matches('gorgonzola');print('PASS: persistent index, removed cache entries reconciled after restart')
+   # Kill before the staged search batch reaches SQLite. The cache response
+   # itself has already been published, and is rediscovered on restart.
+   assert request(pnum,'http://fresh.example/crash')[0]==200
+   wait(lambda:status()['pending_writeback']>0 and not matches('mangosteencrashunique'),seconds=4)
+   before=status()['indexed'];assert before>0
+   proc.kill();proc.wait(timeout=8)
+   proc=start()
+   wait(lambda:status()['running'] and not status()['scanning'] and matches('mangosteencrashunique'))
+   with db() as c:assert c.execute('PRAGMA integrity_check').fetchone()==('ok',)
+   assert status()['indexed']>=before
+   print('PASS: abrupt task kill before bulk writeback preserves committed search entries and recovers pending cached page')
   finally:
    proc.terminate();proc.wait(timeout=8);log.close()
 finally:up.shutdown();up.server_close()

@@ -611,6 +611,27 @@ are paced and separated by a cooldown; cache search also skips completed
 unchanged cache directories and paces scan and reconciliation I/O. Studio
 cache totals use persistent per-host directory checkpoints and a five-minute
 automatic refresh interval; a manual refresh still updates changed hosts.
+
+The three cache-maintenance SQLite databases use bounded memory writeback:
+dedup records and directory checkpoints (128 pending records), prepared
+search/ProtoWeb lookup records (64 records or 8 MiB), and host summaries
+(64 hosts) are committed as batches, normally within five seconds or at a
+completed scan/burst. Deduplication looks up pending digests and fingerprints
+in RAM as well as the persistent index, and retains the SQLite page cache for
+recent browsing bursts. The search worker also caches up to 4096 previous
+ProtoWeb URL-variant lookups, including brief negative results, invalidated on
+a variant-index commit. Exact body lookups do not need SQLite or a directory
+walk. The write transactions do not enclose file reads, idle waits or scans;
+rollback journaling is retained (no WAL on SMB). A crash can lose the current
+advisory in-memory batch but not already committed records or saved response
+bodies. Directory checkpoints are committed with their records and checked
+against the current directory stamp before publishing; very recent coarse
+timestamps are not checkpointed. Restart maintenance discovers unfinished
+work in changed or uncheckpointed directories, not a full cache-body rehash.
+The same limits apply irrespective of cache size. A graceful stop gives current
+index batches a further bounded one-second opportunity to flush after cache
+writers finish, without waiting for the maintenance backlog.
+
 Cache reads are limited and time-bounded on the request path, and a graceful
 exit gives pending writers up to five seconds to finish.
 
