@@ -101,6 +101,56 @@ supplies, so APE artifacts come from `./build-ape.sh`. Building the APE through
 `build-ape.sh` is the supported route, because it also exports `RUST_APE_HOME` to
 the path the SSL40 step expects.
 
+### Optional Browservice ad blocking
+
+Put the files of a **trusted, unpacked** Chromium-compatible ad-blocking
+extension directly in the configured data directory's `adblock/` folder
+(default `data/adblock/`). For example:
+
+```text
+data/adblock/
+  manifest.json
+  rules/
+  ...
+```
+
+Use a Manifest V3 blocker compatible with your installed runtime (for example
+uBlock Origin Lite, configured to block without a toolbar interaction). A
+Manifest V2 extension only works on runtimes that still support it. Do not put
+a ZIP, CRX file, or extension ID in the directory. RetroWeb does not download
+extensions or request access to the browser store. The empty or missing
+directory means ad blocking is off. Remove its contents to disable the feature.
+
+The extension is installed into the same isolated profile used for every
+Browservice viewport, not into your personal desktop browser. Native Edge
+WebView2 on Windows uses the runtime's extension API (requires a recent
+runtime with `ICoreWebView2Profile7`); Chromium's new headless mode uses
+`--load-extension` and verifies the enabled extension before serving pages.
+Recent branded Edge and Chrome desktop releases ignore that switch: use
+WebView2 on Windows or Chromium / Chrome for Testing for the CLI backend.
+If a candidate cannot enable the extension, RetroWeb tries another backend
+rather than silently serving an unblocked Browservice viewport. If all fail,
+the usual runtime-unavailable handling applies (including raw-live fallback
+where the configured pipeline allows it). Check the server logs for details.
+Ad blocking affects Browservice, not the raw, historical or other HTTP routes.
+
+Restart RetroWeb to apply extension changes immediately, or wait until the
+Browservice backend is stopped by its idle timer. Browser profiles remain
+ephemeral, so extension settings and cookies reset with each backend restart.
+Install a blocker that works with its packaged default settings; extension
+toolbar popups and interactive configuration are not exposed by RetroWeb.
+The extension runs with its requested host permissions in the backend, so
+only install extensions you trust.
+
+Test network-request blocking and a cosmetic rule against a local fixture:
+
+```sh
+python3 tests/browservice_adblock_smoke.py /path/to/retroweb.com /path/to/chromium
+```
+
+On Windows, omit the second argument to exercise the automatically selected
+WebView2 backend instead.
+
 ### Viewport compatibility smoke tests
 
 The served client can be exercised against IE5-like missing JavaScript APIs and

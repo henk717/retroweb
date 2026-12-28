@@ -338,7 +338,7 @@ fn find_dotnet_csc() -> Option<PathBuf> {
     None
 }
 
-const WV2_HOST_VERSION: &str = "v8";
+const WV2_HOST_VERSION: &str = "v9";
 
 /// Self-contained C# 5 Win32 WebView2 COM host (`retroweb-wv2-host-v7-{arch}.exe`):
 /// - Calls Win32 `SetProcessDPIAware()` + `--force-device-scale-factor=1 --high-dpi-support=1`
@@ -370,6 +370,70 @@ public struct tagRECT {
     public int top;
     public int right;
     public int bottom;
+}
+
+// Separate COM IUnknown interfaces (Options6 does not inherit Options).
+[ComImport, Guid("2FDE08A8-1E9A-4766-8C05-95A9CEB9D1C5"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface ICoreWebView2EnvironmentOptions {
+    [PreserveSig] int get_AdditionalBrowserArguments(out IntPtr value);
+    [PreserveSig] int put_AdditionalBrowserArguments([MarshalAs(UnmanagedType.LPWStr)] string value);
+    [PreserveSig] int get_Language(out IntPtr value);
+    [PreserveSig] int put_Language([MarshalAs(UnmanagedType.LPWStr)] string value);
+    [PreserveSig] int get_TargetCompatibleBrowserVersion(out IntPtr value);
+    [PreserveSig] int put_TargetCompatibleBrowserVersion([MarshalAs(UnmanagedType.LPWStr)] string value);
+    [PreserveSig] int get_AllowSingleSignOnUsingOSPrimaryAccount(out int value);
+    [PreserveSig] int put_AllowSingleSignOnUsingOSPrimaryAccount(int value);
+}
+
+[ComImport, Guid("57D29CC3-C84F-42A0-B0E2-EFFBD5E179DE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface ICoreWebView2EnvironmentOptions6 {
+    [PreserveSig] int get_AreBrowserExtensionsEnabled(out int value);
+    [PreserveSig] int put_AreBrowserExtensionsEnabled(int value);
+}
+
+[ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+public class AdblockEnvironmentOptions : ICoreWebView2EnvironmentOptions, ICoreWebView2EnvironmentOptions6 {
+    string arguments, language;
+    // The WebView2 SDK that introduced Profile7 targets this browser version.
+    string targetVersion = "120.0.2210.55";
+    int sso, extensions = 1;
+    static IntPtr CopyString(string value) {
+        return value == null ? IntPtr.Zero : Marshal.StringToCoTaskMemUni(value);
+    }
+    public int get_AdditionalBrowserArguments(out IntPtr value) { value = CopyString(arguments); return 0; }
+    public int put_AdditionalBrowserArguments(string value) { arguments = value; return 0; }
+    public int get_Language(out IntPtr value) { value = CopyString(language); return 0; }
+    public int put_Language(string value) { language = value; return 0; }
+    public int get_TargetCompatibleBrowserVersion(out IntPtr value) { value = CopyString(targetVersion); return 0; }
+    public int put_TargetCompatibleBrowserVersion(string value) { targetVersion = value; return 0; }
+    public int get_AllowSingleSignOnUsingOSPrimaryAccount(out int value) { value = sso; return 0; }
+    public int put_AllowSingleSignOnUsingOSPrimaryAccount(int value) { sso = value; return 0; }
+    public int get_AreBrowserExtensionsEnabled(out int value) { value = extensions; return 0; }
+    public int put_AreBrowserExtensionsEnabled(int value) { extensions = value; return 0; }
+}
+
+[ComImport, Guid("DF1AAB27-82B9-4AB6-AAE8-017A49398C14"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface ICoreWebView2ProfileAddBrowserExtensionCompletedHandler {
+    [PreserveSig] int Invoke(int errorCode, IntPtr extension);
+}
+
+[ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+public class AdblockInstallHandler : ICoreWebView2ProfileAddBrowserExtensionCompletedHandler {
+    readonly ManualResetEvent ready;
+    public AdblockInstallHandler(ManualResetEvent ready) { this.ready = ready; }
+    public int Invoke(int errorCode, IntPtr extension) {
+        if (errorCode < 0 || extension == IntPtr.Zero) {
+            Program.AdblockFailure("AddBrowserExtension failed: 0x" + errorCode.ToString("X8"));
+            return 0;
+        }
+        try {
+            Program.AdblockInstalled = true;
+            File.WriteAllText(Program.AdblockReadyFile, "ready");
+            Program.LogMsg("Browservice adblock extension installed");
+            ready.Set();
+        } catch (Exception ex) { Program.AdblockFailure(ex.Message); }
+        return 0;
+    }
 }
 
 [ComImport, Guid("4E8A3389-C9D8-4BD2-B6B5-124FEE6CC14D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -734,6 +798,13 @@ public class OffscreenSlot :
             }
         }
 
+        // The first blank controller owns the default shared profile. Install
+        // once before advertising readiness or allowing any guest target.
+        if (ReadySignal != null && !string.IsNullOrEmpty(Program.AdblockPath) && !Program.AdblockInstalled) {
+            if (WebView == null) Program.AdblockFailure("No WebView2 controller");
+            else Program.InstallAdblock(WebView, ReadySignal);
+            return 0;
+        }
         if (ReadySignal != null) ReadySignal.Set();
         return 0;
     }
@@ -804,6 +875,55 @@ public class Program : ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandle
     static Program _self;
     static string _logPath;
     static int _ctrlPort;
+    public static string AdblockPath, AdblockReadyFile;
+    public static bool AdblockInstalled;
+    static AdblockEnvironmentOptions _adblockOptions;
+    static AdblockInstallHandler _adblockHandler;
+
+    public static void AdblockFailure(string reason) {
+        LogMsg("Browservice adblock: " + reason);
+        Environment.Exit(7);
+    }
+
+    // Only the two required methods of these long, versioned COM interfaces
+    // are called. Slot counts include the 3 IUnknown entries and all inherited
+    // methods (WebView2 SDK ICoreWebView2_13 and ICoreWebView2Profile7).
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int GetProfileDelegate(IntPtr self, out IntPtr profile);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int AddExtensionDelegate(IntPtr self, [MarshalAs(UnmanagedType.LPWStr)] string path, IntPtr handler);
+
+    static IntPtr MethodAt(IntPtr self, int slot) {
+        return Marshal.ReadIntPtr(Marshal.ReadIntPtr(self), slot * IntPtr.Size);
+    }
+
+    public static void InstallAdblock(ICoreWebView2 webview, ManualResetEvent ready) {
+        IntPtr unk = IntPtr.Zero, wv13 = IntPtr.Zero, profile = IntPtr.Zero, profile7 = IntPtr.Zero, handler = IntPtr.Zero;
+        try {
+            unk = Marshal.GetIUnknownForObject(webview);
+            Guid wv13Id = new Guid("F75F09A8-667E-4983-88D6-C8773F315E84");
+            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(unk, ref wv13Id, out wv13));
+            // 3 + 58 + 7 + 5 + 4 + 2 + 1 + 1 + 7 + 9 + 2 + 3 + 3 = 105.
+            var getProfile = (GetProfileDelegate)Marshal.GetDelegateForFunctionPointer(MethodAt(wv13, 105), typeof(GetProfileDelegate));
+            Marshal.ThrowExceptionForHR(getProfile(wv13, out profile));
+            if (profile == IntPtr.Zero) throw new InvalidOperationException("No WebView2 profile");
+            Guid profile7Id = new Guid("7B4C7906-A1AA-4CB4-B723-DB09F813D541");
+            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(profile, ref profile7Id, out profile7));
+            // 3 + 7 + 3 + 2 + 2 + 1 + 4 = 22.
+            var addExtension = (AddExtensionDelegate)Marshal.GetDelegateForFunctionPointer(MethodAt(profile7, 22), typeof(AddExtensionDelegate));
+            _adblockHandler = new AdblockInstallHandler(ready);
+            handler = Marshal.GetComInterfaceForObject(_adblockHandler, typeof(ICoreWebView2ProfileAddBrowserExtensionCompletedHandler));
+            Marshal.ThrowExceptionForHR(addExtension(profile7, AdblockPath, handler));
+        } catch (Exception ex) {
+            AdblockFailure("Unable to install extension (a current WebView2 Runtime is required): " + ex.Message);
+        } finally {
+            if (handler != IntPtr.Zero) Marshal.Release(handler);
+            if (profile7 != IntPtr.Zero) Marshal.Release(profile7);
+            if (profile != IntPtr.Zero) Marshal.Release(profile);
+            if (wv13 != IntPtr.Zero) Marshal.Release(wv13);
+            if (unk != IntPtr.Zero) Marshal.Release(unk);
+        }
+    }
 
     public static void ForgetSlot(OffscreenSlot slot) { lock (_slots) { _slots.Remove(slot); } }
 
@@ -975,6 +1095,8 @@ public class Program : ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandle
         string cdpPort = args[2];
         _ctrlPort = int.Parse(args[3]);
         _logPath = Path.Combine(userDataDir, "wv2-host.log");
+        AdblockPath = args.Length > 6 ? args[6] : null;
+        AdblockReadyFile = Path.Combine(userDataDir, "retroweb-adblock-ready");
 
         try {
             try { SetProcessDPIAware(); } catch {}
@@ -1013,7 +1135,17 @@ public class Program : ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandle
             ctrlThread.Start();
 
             _self = new Program();
-            int hr = createEnv(1, 0, userDataDir, IntPtr.Zero, _self);
+            IntPtr options = IntPtr.Zero;
+            int hr;
+            try {
+                if (!string.IsNullOrEmpty(AdblockPath)) {
+                    _adblockOptions = new AdblockEnvironmentOptions();
+                    options = Marshal.GetComInterfaceForObject(_adblockOptions, typeof(ICoreWebView2EnvironmentOptions));
+                }
+                hr = createEnv(1, 0, userDataDir, options, _self);
+            } finally {
+                if (options != IntPtr.Zero) Marshal.Release(options);
+            }
             if (hr != 0) {
                 LogMsg("CreateWebViewEnvironmentWithOptionsInternal failed: 0x" + hr.ToString("X8"));
                 return 5;
@@ -1207,6 +1339,7 @@ pub struct BrowserviceEngine {
     candidates: Vec<BrowserBackendInfo>,
     active_backend_label: Arc<RwLock<Option<String>>>,
     profile_dir: PathBuf,
+    adblock_dir: PathBuf,
     instance: Arc<Mutex<Option<HeadlessInstance>>>,
     windows: Arc<Mutex<HashMap<String, Arc<TabHandle>>>>,
     claimed_targets: Arc<Mutex<HashSet<String>>>,
@@ -1239,11 +1372,16 @@ impl BrowserviceEngine {
             .first()
             .map(|b| format!("{} ({})", b.display_name, b.executable.display()));
         let profile_dir = data_dir.join("cache").join("browservice_profile");
+        let adblock_dir = data_dir.join("adblock");
+        if let Err(e) = std::fs::create_dir_all(&adblock_dir) {
+            warn!("Unable to create optional Browservice adblock directory {}: {e}", adblock_dir.display());
+        }
 
         Self {
             candidates,
             active_backend_label: Arc::new(RwLock::new(initial_label)),
             profile_dir,
+            adblock_dir,
             instance: Arc::new(Mutex::new(None)),
             windows: Arc::new(Mutex::new(HashMap::new())),
             claimed_targets: Arc::new(Mutex::new(HashSet::new())),
@@ -1384,12 +1522,19 @@ impl BrowserviceEngine {
         }
 
         std::fs::create_dir_all(&self.profile_dir)?;
+        // Re-read on every new backend process, including idle restarts.
+        let adblock = find_adblock_extension(&self.adblock_dir)?;
 
         let mut errors = Vec::new();
         for backend in &self.candidates {
             let cdp_port = allocate_ephemeral_loopback_port()?;
-            match spawn_candidate_browser(backend, &self.profile_dir, cdp_port, &self.http_client)
-                .await
+            match spawn_candidate_browser(
+                backend,
+                &self.profile_dir,
+                adblock.as_deref(),
+                cdp_port,
+                &self.http_client,
+            ).await
             {
                 Ok(inst) => {
                     let ctrl = inst.wv2_ctrl_port;
@@ -3025,9 +3170,33 @@ async fn spawn_tab_worker(
 // Headless Browser Process Spawning (Windows WebView2 COM v7 + Chromium CLI)
 // ============================================================================
 
+/// Only an explicitly provided unpacked extension is loaded. A missing or
+/// empty directory leaves the original browser startup path unchanged.
+fn find_adblock_extension(dir: &Path) -> Result<Option<PathBuf>> {
+    let mut entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
+    };
+    if entries.next().transpose()?.is_none() {
+        return Ok(None);
+    }
+    let manifest = dir.join("manifest.json");
+    let bytes = std::fs::read(&manifest).with_context(|| {
+        format!("Unpack the Browservice adblock extension directly into {} (manifest.json required)", dir.display())
+    })?;
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("invalid extension manifest {}", manifest.display()))?;
+    if !matches!(parsed.get("manifest_version").and_then(|v| v.as_u64()), Some(2 | 3)) {
+        return Err(anyhow!("{} must declare manifest_version 2 or 3", manifest.display()));
+    }
+    Ok(Some(std::fs::canonicalize(dir)?))
+}
+
 async fn spawn_candidate_browser(
     backend: &BrowserBackendInfo,
     profile_dir: &Path,
+    adblock: Option<&Path>,
     cdp_port: u16,
     http_client: &reqwest::Client,
 ) -> Result<HeadlessInstance> {
@@ -3051,13 +3220,14 @@ async fn spawn_candidate_browser(
                 &csc_path,
                 platform_flag,
                 profile_dir,
+                adblock,
                 cdp_port,
                 http_client,
             )
             .await
         }
         BrowserBackendKind::ChromiumCli => {
-            spawn_chromium_cli_browser(backend, profile_dir, cdp_port, http_client).await
+            spawn_chromium_cli_browser(backend, profile_dir, adblock, cdp_port, http_client).await
         }
     }
 }
@@ -3086,6 +3256,7 @@ async fn spawn_webview2_com_host(
     csc_path: &Path,
     platform_flag: &str,
     profile_dir: &Path,
+    adblock: Option<&Path>,
     cdp_port: u16,
     http_client: &reqwest::Client,
 ) -> Result<HeadlessInstance> {
@@ -3151,22 +3322,26 @@ async fn spawn_webview2_com_host(
     // process creation time so even reuse before OpenProcess fails closed.
     let (native_pid, native_creation) = crate::win_parent::current_process_identity()
         .context("obtain native Windows parent identity for WebView host")?;
-    let child = Command::new(&host_exe)
-        .args([
-            &win_dll,
-            &win_data,
-            &cdp_port.to_string(),
-            &ctrl_port.to_string(),
-            &native_pid.to_string(),
-            &native_creation.to_string(),
-        ])
+    let mut command = Command::new(&host_exe);
+    command.args([
+        &win_dll,
+        &win_data,
+        &cdp_port.to_string(),
+        &ctrl_port.to_string(),
+        &native_pid.to_string(),
+        &native_creation.to_string(),
+    ]);
+    if let Some(path) = adblock {
+        command.arg(to_native_os_path(path));
+    }
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("spawn WebView2 COM host {}", host_exe.display()))?;
 
-    wait_for_cdp_ready(
+    let mut instance = wait_for_cdp_ready(
         child,
         cdp_port,
         Some(ctrl_port),
@@ -3174,12 +3349,39 @@ async fn spawn_webview2_com_host(
         http_client,
         wv2_data_dir,
     )
-    .await
+    .await?;
+    if adblock.is_some() {
+        let marker = instance.profile_dir.join("retroweb-adblock-ready");
+        let log = instance.profile_dir.join("wv2-host.log");
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            if marker.is_file() {
+                info!("Browservice adblock extension installed in Edge WebView2");
+                break;
+            }
+            let failure = if let Some(status) = instance.child.try_wait()? {
+                Some(format!("WebView2 exited ({status}) before installing the adblock extension"))
+            } else if Instant::now() >= deadline {
+                Some("WebView2 timed out installing the adblock extension".to_string())
+            } else {
+                None
+            };
+            if let Some(reason) = failure {
+                // The profile (and host log) is removed on failed-instance drop.
+                let details = std::fs::read_to_string(&log).unwrap_or_default();
+                let last = details.lines().last().unwrap_or("");
+                return Err(anyhow!("{reason}: {last}"));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    Ok(instance)
 }
 
 async fn spawn_chromium_cli_browser(
     backend: &BrowserBackendInfo,
     profile_dir: &Path,
+    adblock: Option<&Path>,
     cdp_port: u16,
     http_client: &reqwest::Client,
 ) -> Result<HeadlessInstance> {
@@ -3219,6 +3421,14 @@ async fn spawn_chromium_cli_browser(
         args.push("--no-sandbox".to_string());
         args.push("--disable-dev-shm-usage".to_string());
     }
+    if let Some(path) = adblock {
+        let native_path = to_native_os_path(path);
+        // Chromium parses this switch as a comma-separated path list.
+        if native_path.contains(',') {
+            return Err(anyhow!("Chromium adblock extension path cannot contain a comma: {native_path}"));
+        }
+        args.push(format!("--load-extension={native_path}"));
+    }
     args.push("about:blank".to_string());
 
     let child = Command::new(&backend.executable)
@@ -3229,7 +3439,73 @@ async fn spawn_chromium_cli_browser(
         .spawn()
         .with_context(|| format!("spawn headless browser {}", backend.executable.display()))?;
 
-    wait_for_cdp_ready(child, cdp_port, None, backend.clone(), http_client, cdp_profile_dir).await
+    let instance = wait_for_cdp_ready(
+        child, cdp_port, None, backend.clone(), http_client, cdp_profile_dir,
+    )
+    .await?;
+    if let Some(path) = adblock {
+        verify_chromium_adblock(cdp_port, http_client, path).await?;
+        info!("Browservice adblock extension enabled in {}", backend.display_name);
+    }
+    Ok(instance)
+}
+
+/// A browser may accept --load-extension but silently ignore it (notably
+/// some branded Chrome/Edge releases). Inspect the internal extension manager
+/// before serving any guest page; an enabled extension need not have a
+/// background/service-worker CDP target. The temporary tab is never a guest tab.
+async fn verify_chromium_adblock(cdp_port: u16, http_client: &reqwest::Client, path: &Path) -> Result<()> {
+    let base = format!("http://127.0.0.1:{cdp_port}");
+    let target: CdpTargetInfo = tokio::time::timeout(
+        Duration::from_secs(2),
+        async {
+            Ok::<_, anyhow::Error>(http_client.put(format!("{base}/json/new?chrome://extensions/"))
+                .send().await?.error_for_status()?.json().await?)
+        },
+    ).await.context("open Chromium extension manager")??;
+    let expected = to_native_os_path(path);
+    let verification = tokio::time::timeout(Duration::from_secs(6), async {
+        let ws_url = target.ws_url.as_deref().ok_or_else(|| anyhow!("No extension manager CDP URL"))?;
+        let mut ws = CdpSocket::connect(ws_url).await?;
+        let mut id = 0u64;
+        loop {
+            id += 1;
+            ws.send_command(id, "Runtime.evaluate", serde_json::json!({
+                "expression": "typeof chrome !== 'undefined' && chrome.developerPrivate ? new Promise(resolve => chrome.developerPrivate.getExtensionsInfo({includeDisabled:true,includeTerminated:true}, xs => resolve(xs.map(e => ({path:e.path,state:e.state,location:e.location}))))) : null",
+                "awaitPromise": true,
+                "returnByValue": true
+            })).await?;
+            loop {
+                let frame = ws.read_frame().await?;
+                let Ok(msg) = serde_json::from_slice::<serde_json::Value>(&frame) else { continue; };
+                if msg.get("id").and_then(|v| v.as_u64()) != Some(id) { continue; }
+                if let Some(items) = msg.pointer("/result/result/value").and_then(|v| v.as_array()) {
+                    if items.iter().any(|e| {
+                        e.get("state").and_then(|v| v.as_str()) == Some("ENABLED")
+                            && e.get("location").and_then(|v| v.as_str()) == Some("UNPACKED")
+                            && e.get("path").and_then(|v| v.as_str()).is_some_and(|p| {
+                                if is_windows_host() {
+                                    // Canonicalize browser-native paths through the same
+                                    // host conversion used for the launch switch.
+                                    to_native_os_path(Path::new(&normalize_host_path(p)))
+                                        .eq_ignore_ascii_case(&expected)
+                                } else {
+                                    p == expected
+                                }
+                            })
+                    }) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await;
+    // Do not leave an extension manager page open in the guest backend.
+    let _ = tokio::time::timeout(Duration::from_secs(1), http_client.get(format!("{base}/json/close/{}", target.id)).send()).await;
+    verification
+        .context("Browser did not confirm the unpacked adblock extension is enabled; use Chromium/Chrome for Testing or Edge WebView2")?
 }
 
 async fn wait_for_cdp_ready(
@@ -4967,6 +5243,33 @@ impl CdpSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_browservice_adblock_extension_discovery() {
+        let root = std::env::temp_dir().join(format!(
+            "retroweb-adblock-discovery-{}-{}",
+            std::process::id(),
+            SLOT_SEQ.fetch_add(1, Ordering::Relaxed),
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let dir = root.join("adblock with spaces");
+        assert!(find_adblock_extension(&dir).unwrap().is_none());
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(find_adblock_extension(&dir).unwrap().is_none());
+        std::fs::write(dir.join("manifest.json"), b"invalid").unwrap();
+        assert!(find_adblock_extension(&dir).is_err());
+        std::fs::write(dir.join("manifest.json"), br#"{"manifest_version":3}"#).unwrap();
+        assert_eq!(find_adblock_extension(&dir).unwrap(), Some(std::fs::canonicalize(&dir).unwrap()));
+        std::fs::remove_file(dir.join("manifest.json")).unwrap();
+        std::fs::write(dir.join("blocker.crx"), b"not unpacked").unwrap();
+        assert!(find_adblock_extension(&dir).is_err());
+    }
 
     #[test]
     fn test_webview2_default_context_menus_are_disabled() {
