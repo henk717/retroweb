@@ -1075,13 +1075,13 @@ fn wrap_webmail_chrome(
       </table><br>\r\n\
       <font face=\"Verdana,Arial\" size=\"2\" color=\"{sidebar_fg}\">\r\n\
       <b>Folders</b><br>\r\n\
-      &bull; <a href=\"{base_href}/inbox?sid={sid}&amp;folder=INBOX\"><font color=\"{sidebar_fg}\"><b>Inbox</b></font></a><br>\r\n\
-      &bull; <a href=\"{base_href}/inbox?sid={sid}&amp;folder=Sent\"><font color=\"{sidebar_fg}\">Sent Messages</font></a><br>\r\n\
-      &bull; <a href=\"{base_href}/inbox?sid={sid}&amp;folder=Drafts\"><font color=\"{sidebar_fg}\">Drafts</font></a><br>\r\n\
-      &bull; <a href=\"{base_href}/inbox?sid={sid}&amp;folder=Trash\"><font color=\"{sidebar_fg}\">Trash Can</font></a><br><br>\r\n\
+      - <a href=\"{base_href}/inbox?sid={sid}&amp;folder=INBOX\"><font color=\"{sidebar_fg}\"><b>Inbox</b></font></a><br>\r\n\
+      - <a href=\"{base_href}/inbox?sid={sid}&amp;folder=Sent\"><font color=\"{sidebar_fg}\">Sent Messages</font></a><br>\r\n\
+      - <a href=\"{base_href}/inbox?sid={sid}&amp;folder=Drafts\"><font color=\"{sidebar_fg}\">Drafts</font></a><br>\r\n\
+      - <a href=\"{base_href}/inbox?sid={sid}&amp;folder=Trash\"><font color=\"{sidebar_fg}\">Trash Can</font></a><br><br>\r\n\
       <b>Tools</b><br>\r\n\
-      &bull; <a href=\"{base_href}/setup?sid={sid}\"><font color=\"{sidebar_fg}\">POP3 / IMAP Setup</font></a><br>\r\n\
-      &bull; <a href=\"{base_href}/logout?sid={sid}\"><font color=\"{sidebar_fg}\">Sign Out</font></a><br>\r\n\
+      - <a href=\"{base_href}/setup?sid={sid}\"><font color=\"{sidebar_fg}\">POP3 / IMAP Setup</font></a><br>\r\n\
+      - <a href=\"{base_href}/logout?sid={sid}\"><font color=\"{sidebar_fg}\">Sign Out</font></a><br>\r\n\
       </font>\r\n\
     </td>\r\n\
     <td bgcolor=\"#FFFFFF\">{inner_html}</td>\r\n\

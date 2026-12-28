@@ -1013,7 +1013,7 @@ Bulletin:<br><textarea name="message" rows="3" cols="58"></textarea><br>
     for s in &local_sites {
         let u = href(&format!("http://{}/", s.domain), mode);
         homestead_html.push_str(&format!(
-            "&bull; <a href=\"{u}\"><b>{}</b></a> ({} files)<br>\r\n",
+            "- <a href=\"{u}\"><b>{}</b></a> ({} files)<br>\r\n",
             html_escape(&s.domain),
             s.file_count
         ));
@@ -1079,16 +1079,16 @@ Bulletin:<br><textarea name="message" rows="3" cols="58"></textarea><br>
 <font face="Arial, Helvetica" size="2" color="#001F5B"><b>Prodigy Classic Communities</b></font>
 <hr size="1">
 <font face="Arial, Helvetica" size="2">
-&bull; <a href="{bbs}"><b>Member Bulletin Board</b></a><br>
-&bull; <a href="{gb}"><b>RetroWeb Guestbook</b></a><br>
-&bull; <a href="{rand}"><b>Random '90s Time Capsule</b></a><br><br>
+- <a href="{bbs}"><b>Member Bulletin Board</b></a><br>
+- <a href="{gb}"><b>RetroWeb Guestbook</b></a><br>
+- <a href="{rand}"><b>Random '90s Time Capsule</b></a><br><br>
 <b>Personal Web Pages:</b><br>
 {homestead_html}
 <br>
 <b>Living Digital:</b><br>
-&bull; <a href="{slashdot}">Slashdot Computing</a><br>
-&bull; <a href="{idsoft}">Quake &amp; Doom Shrine</a><br>
-&bull; <a href="{nasa}">NASA Space Watch</a>
+- <a href="{slashdot}">Slashdot Computing</a><br>
+- <a href="{idsoft}">Quake &amp; Doom Shrine</a><br>
+- <a href="{nasa}">NASA Space Watch</a>
 </font>
 <hr size="1">
 <center><img src="{counter}" width="86" height="22" alt="[Counter]"></center>

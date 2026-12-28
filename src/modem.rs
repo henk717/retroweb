@@ -41,7 +41,7 @@ pub struct HayesCommandEngine {
     line: Vec<u8>,
     last_line: Vec<u8>,
     echo: bool,
-    // An explicit E0/E1 command takes precedence over bare-AT auto-detection.
+    // An explicit E0/E1 command takes precedence over dialer auto-detection.
     echo_explicit: bool,
     // A single terminal AT is normal. Require a second consecutive bare
     // serial probe before treating the caller as an echo-sensitive dialer.
@@ -128,10 +128,15 @@ impl HayesCommandEngine {
                 echoed.push(self.registers[4]);
             }
             let mut line = std::mem::take(&mut self.line);
-            // Only a fully received, exact AT command is a probe. Don't
-            // match a prefix, a normalized compound line, or A/ replay.
-            if line.eq_ignore_ascii_case(b"AT") && !self.echo_explicit && self.echo {
-                if self.bare_at_pending {
+            // XP retries bare AT; Windows 98 instead sends +++ATH and
+            // retries ATH if it cannot parse the echoed response. The escape
+            // plus hangup is unusual in a terminal, so treat it as a probe
+            // immediately. Match only complete, exact serial commands.
+            let escaped_hangup = line.eq_ignore_ascii_case(b"+++ATH");
+            if (line.eq_ignore_ascii_case(b"AT") || escaped_hangup)
+                && !self.echo_explicit && self.echo
+            {
+                if self.bare_at_pending || escaped_hangup {
                     self.echo = false;
                     self.bare_at_pending = false;
                 } else {
@@ -831,7 +836,46 @@ mod tests {
     }
 
     #[test]
-    fn only_bare_at_disables_default_echo() {
+    fn windows_98_escape_hangup_disables_default_echo_for_retries() {
+        for probe_first in [false, true] {
+            let mut modem = HayesCommandEngine::default();
+            if probe_first {
+                assert_eq!(serial_command(&mut modem, b"AT\r"), b"AT\r\nOK\r\n");
+                assert!(modem.echo_enabled());
+            }
+            // Echo already emitted while receiving the command cannot be
+            // withdrawn, but the very next hangup must be completely silent
+            // apart from its result code.
+            assert_eq!(serial_command(&mut modem, b"+++aTh\r"), b"+++aTh\r\nOK\r\n");
+            assert!(!modem.echo_enabled());
+            for _ in 0..5 {
+                assert_eq!(serial_command(&mut modem, b"ATH\r"), b"\r\nOK\r\n");
+            }
+            assert_eq!(serial_command(&mut modem, b"+++ATH\r"), b"\r\nOK\r\n");
+            assert_eq!(serial_command(&mut modem, b"ATI0\r"), b"28800\r\n\r\nOK\r\n");
+        }
+    }
+
+    #[test]
+    fn ordinary_hangup_and_explicit_echo_setting_are_preserved() {
+        let mut modem = HayesCommandEngine::default();
+        for command in [b"ATH\r".as_slice(), b"ATH\r", b"+++ATH0\r"] {
+            let mut expected = command.to_vec();
+            expected.extend_from_slice(b"\nOK\r\n");
+            assert_eq!(serial_command(&mut modem, command), expected);
+            assert!(modem.echo_enabled());
+        }
+        serial_command(&mut modem, b"ATE1\r");
+        assert_eq!(serial_command(&mut modem, b"+++ATH\r"), b"+++ATH\r\nOK\r\n");
+        assert_eq!(serial_command(&mut modem, b"ATH\r"), b"ATH\r\nOK\r\n");
+        assert!(modem.echo_enabled());
+        serial_command(&mut modem, b"ATE0\r");
+        assert_eq!(serial_command(&mut modem, b"+++ATH\r"), b"\r\nOK\r\n");
+        assert!(!modem.echo_enabled());
+    }
+
+    #[test]
+    fn ordinary_terminal_commands_do_not_disable_default_echo() {
         let mut modem = HayesCommandEngine::default();
         assert_eq!(serial_command(&mut modem, b"ATS0=0\r"), b"ATS0=0\r\nOK\r\n");
         assert!(modem.echo_enabled());
