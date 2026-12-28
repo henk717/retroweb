@@ -1618,6 +1618,21 @@ pub(crate) fn mail_login(base: &str, flash_html: &str, newer: bool) -> HttpRespo
     } else {
         Y99_MAIL_LOGIN.to_string()
     };
+    if newer {
+        // The archived external stylesheet is unavailable. Supply local,
+        // IE-compatible class colors so the purple sign-in panel stays readable.
+        doc = doc.replace(
+            r#"<link type="text/css" rel="stylesheet" href="http://us.i1.yimg.com/us.yimg.com/i/reg/mail_style.css">"#,
+            r#"<style type="text/css"><!--
+.bodywhite, .bodywhite b, .bodywhite span {color:#ffffff;font-family:Arial,Helvetica,sans-serif;font-size:13px}
+.bodywhite span {font-size:15px}
+.bodywhite a, .bodywhite a:visited {color:#7ae8ff}
+.bodyblue, .headlineblue {color:#000066;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:17px}
+.headlineblue {font-size:16px}
+.buttonwhite, .buttonpurple {font-family:Arial,Helvetica,sans-serif;font-size:12px}
+--></style>"#,
+        );
+    }
     sanitize(&mut doc, "http://login.yahoo.com/");
     let hidden = "<input type=\"hidden\" name=\"action\" value=\"login\">";
     retarget_forms(&mut doc, "login.yahoo.com/config/login", &format!("{base}/login"), hidden);
@@ -1706,6 +1721,16 @@ mod tests {
             wind_kmh: "12".into(),
             forecast: vec![("Today".into(), "9".into(), "2".into(), "Sun".into())],
         }
+    }
+
+    #[test]
+    fn new_mail_login_supplies_missing_local_stylesheet() {
+        let modern = String::from_utf8_lossy(&mail_login("http://mail.yahoo.com", "", true).body).into_owned();
+        assert!(modern.contains(".bodywhite, .bodywhite b, .bodywhite span {color:#ffffff"));
+        assert!(!modern.contains("mail_style.css"));
+        assert!(modern.contains("http://mail.yahoo.com/login"));
+        let classic = String::from_utf8_lossy(&mail_login("http://mail.yahoo.com", "", false).body).into_owned();
+        assert!(!classic.contains(".bodywhite, .bodywhite b"));
     }
 
     #[test]

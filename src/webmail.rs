@@ -885,6 +885,9 @@ fn render_compose_ui(
     body_val: &str,
     err_msg: Option<&str>,
 ) -> HttpResponse {
+    if theme.yahoo_2004 {
+        return yahoo_mail_2004::compose(base_href, acc, sid, to_val, subj_val, body_val, err_msg);
+    }
     if theme.hotmail_explorer {
         return hotmail_explorer::compose(base_href, acc, sid, to_val, subj_val, body_val, err_msg);
     }
@@ -940,6 +943,9 @@ fn render_read_message_ui(
         percent_encode_param(&format!("\n\n--- Original Message ---\n{quoted}")),
     );
 
+    if theme.yahoo_2004 {
+        return yahoo_mail_2004::read(base_href, acc, sid, msg, &reply_href);
+    }
     if theme.hotmail_explorer {
         return hotmail_explorer::read(base_href, acc, sid, msg, &reply_href);
     }
@@ -1015,6 +1021,9 @@ fn wrap_webmail_chrome(
     sid: &str,
     inner_html: &str,
 ) -> HttpResponse {
+    if theme.yahoo_2004 {
+        return yahoo_mail_2004::shell(base_href, acc, sid, inner_html);
+    }
     if theme.provider == MailProvider::Aol {
         if theme.aol_2004 { return aol_mail_2004::shell(base_href, acc, sid, inner_html); }
         return aol_mail::shell(base_href, acc, sid, inner_html);

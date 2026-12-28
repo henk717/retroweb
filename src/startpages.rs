@@ -104,7 +104,7 @@ pub fn classify_host(host: &str) -> Option<StartpageKind> {
         | "pages.prodigy.net" => Some(StartpageKind::Prodigy),
         "aol.com" | "www.aol.com" => Some(StartpageKind::Aol),
         "mindspring.com" | "www.mindspring.com" | "mindspring.net" | "www.mindspring.net"
-        | "mindscape.com" | "www.mindscape.com" => Some(StartpageKind::MindSpring),
+        | "start.mindspring.net" | "mindscape.com" | "www.mindscape.com" => Some(StartpageKind::MindSpring),
         "home.netscape.com" | "www.home.netscape.com" | "netscape.com" | "www.netscape.com"
         | "search.netscape.com" | "directory.netscape.com" | "news.netscape.com"
         | "my.netscape.com" | "webmail.netscape.com" | "dailynews.netscape.com" => {
@@ -733,6 +733,13 @@ mod msn_agent_tests {
     }
 
     #[test]
+    fn mindspring_start_alias_reaches_the_emulated_startpage() {
+        use super::{classify_host, StartpageKind};
+        assert_eq!(classify_host("start.mindspring.net"), Some(StartpageKind::MindSpring));
+        assert_eq!(classify_host("START.MINDSPRING.NET"), Some(StartpageKind::MindSpring));
+    }
+
+    #[test]
     fn netscape_aliases_reach_the_emulated_startpage() {
         use super::{classify_host, StartpageKind};
         assert_eq!(classify_host("home.netscape.com"), Some(StartpageKind::Netscape));
@@ -1357,7 +1364,7 @@ async fn render_mindspring(
             mode,
         );
         hot_news_html.push_str(&format!(
-            "<tr><td valign=\"top\">&bull;</td><td><font face=\"Verdana,Arial,Helvetica\" size=\"2\"><a href=\"{u}\"><b>{}</b></a> <font size=\"1\" color=\"#666666\">[{}]</font><br><font size=\"1\">{}</font></font></td></tr>\r\n",
+            "<tr><td valign=\"top\">-</td><td><font face=\"Verdana,Arial,Helvetica\" size=\"2\"><a href=\"{u}\"><b>{}</b></a> <font size=\"1\" color=\"#666666\">[{}]</font><br><font size=\"1\">{}</font></font></td></tr>\r\n",
             html_escape(&art.title),
             html_escape(&art.source_name),
             html_escape(&art.summary),
@@ -1391,19 +1398,19 @@ async fn render_mindspring(
         <hr size="1" noshade color="#000066">
         <font face="Verdana,Arial,Helvetica" size="2" color="#000066">
         <b>Subscriber Tools</b><br>
-        &bull; <a href="{ms_mail}"><b>Check WebMail</b></a><br>
-        &bull; <a href="{ms_signup}"><b>Get @mindspring.com</b></a><br>
-        &bull; <a href="{pops}">Access Numbers</a><br>
-        &bull; <a href="{ref_p}">Reference Desk</a><br>
-        &bull; <a href="{ftp}">TUCOWS / FTP Files</a><br>
-        &bull; <a href="{status}">Help Desk &amp; Proxy</a><br>
+        - <a href="{ms_mail}"><b>Check WebMail</b></a><br>
+        - <a href="{ms_signup}"><b>Get @mindspring.com</b></a><br>
+        - <a href="{pops}">Access Numbers</a><br>
+        - <a href="{ref_p}">Reference Desk</a><br>
+        - <a href="{ftp}">TUCOWS / FTP Files</a><br>
+        - <a href="{status}">Help Desk &amp; Proxy</a><br>
         <hr size="1" noshade color="#000066">
         <b>Business &amp; Web</b><br>
-        &bull; <a href="{msn}">MSN.com</a><br>
-        &bull; <a href="{yahoo}">Yahoo! Guide</a><br>
-        &bull; <a href="{aol}">AOL.com</a><br>
-        &bull; <a href="{hotmail}">MSN Hotmail</a><br>
-        &bull; <a href="{gb}">Spring Community</a>
+        - <a href="{msn}">MSN.com</a><br>
+        - <a href="{yahoo}">Yahoo! Guide</a><br>
+        - <a href="{aol}">AOL.com</a><br>
+        - <a href="{hotmail}">MSN Hotmail</a><br>
+        - <a href="{gb}">Spring Community</a>
         </font>
         <br><br>
         <center>

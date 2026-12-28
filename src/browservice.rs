@@ -1373,8 +1373,8 @@ impl BrowserviceEngine {
             .map(|b| format!("{} ({})", b.display_name, b.executable.display()));
         let profile_dir = data_dir.join("cache").join("browservice_profile");
         let adblock_dir = data_dir.join("adblock");
-        if let Err(e) = std::fs::create_dir_all(&adblock_dir) {
-            warn!("Unable to create optional Browservice adblock directory {}: {e}", adblock_dir.display());
+        if let Err(e) = seed_adblock_readme(&adblock_dir) {
+            warn!("Unable to initialize optional Browservice adblock directory {}: {e}", adblock_dir.display());
         }
 
         Self {
@@ -3170,15 +3170,65 @@ async fn spawn_tab_worker(
 // Headless Browser Process Spawning (Windows WebView2 COM v7 + Chromium CLI)
 // ============================================================================
 
+const ADBLOCK_README: &str = r#"Browservice optional ad blocking
+================================
+
+To enable ad blocking, extract a trusted, unpacked Chromium-compatible ad
+blocker directly into this folder. The extension's manifest.json must be here
+(next to this README), along with all its scripts, rules and other files.
+
+Example:
+    adblock/README.txt
+    adblock/manifest.json
+    adblock/rules/
+    adblock/...
+
+Use a Manifest V3 extension such as uBlock Origin Lite, with default settings
+that work without a toolbar or interactive setup. Manifest V2 only works on
+runtimes that still support it. Do not copy a ZIP, CRX file or extension ID
+here instead of the extracted files.
+
+Restart RetroWeb after installing, updating or removing the extension.
+An empty folder (or just this README) disables ad blocking. Only Browservice
+pages are affected, and browser profiles/settings reset on idle restarts.
+On Windows use a current Edge WebView2 Runtime; on Linux/macOS use Chromium
+or Chrome for Testing, since recent branded Chrome/Edge desktop versions
+restrict command-line extension loading.
+
+RetroWeb does not download extensions. Only use extensions you trust.
+"#;
+
+fn seed_adblock_readme(dir: &Path) -> Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    // Never overwrite an existing operator README.
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join("README.txt")) {
+        Ok(mut file) => file.write_all(ADBLOCK_README.as_bytes())?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
 /// Only an explicitly provided unpacked extension is loaded. A missing or
-/// empty directory leaves the original browser startup path unchanged.
+/// README-only directory leaves the original browser startup path unchanged.
 fn find_adblock_extension(dir: &Path) -> Result<Option<PathBuf>> {
     let mut entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
     };
-    if entries.next().transpose()?.is_none() {
+    let mut has_extension_files = false;
+    for entry in &mut entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.eq_ignore_ascii_case("README.txt") && !name.eq_ignore_ascii_case("README.md") {
+            has_extension_files = true;
+            break;
+        }
+    }
+    if !has_extension_files {
         return Ok(None);
     }
     let manifest = dir.join("manifest.json");
@@ -5260,7 +5310,14 @@ mod tests {
         let _cleanup = Cleanup(root.clone());
         let dir = root.join("adblock with spaces");
         assert!(find_adblock_extension(&dir).unwrap().is_none());
-        std::fs::create_dir_all(&dir).unwrap();
+        seed_adblock_readme(&dir).unwrap();
+        assert!(std::fs::read_to_string(dir.join("README.txt")).unwrap().contains("manifest.json"));
+        assert!(find_adblock_extension(&dir).unwrap().is_none());
+        std::fs::write(dir.join("README.txt"), b"operator notes").unwrap();
+        seed_adblock_readme(&dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("README.txt")).unwrap(), b"operator notes");
+        // Preserve and tolerate instructions from the earlier patch.
+        std::fs::write(dir.join("README.md"), b"previous instructions").unwrap();
         assert!(find_adblock_extension(&dir).unwrap().is_none());
         std::fs::write(dir.join("manifest.json"), b"invalid").unwrap();
         assert!(find_adblock_extension(&dir).is_err());

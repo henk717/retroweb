@@ -31,11 +31,15 @@ a:hover{text-decoration:underline}\
 .tab{background:#dbe4f0;border:1px solid #a4b6cd;border-bottom:none;padding:4px 10px}\
 .tabhere{background:#ffffff;border:1px solid #a4b6cd;border-bottom:1px solid #ffffff;padding:4px 10px}\
 .bar{background:#f4f7fb;border-top:1px solid #a4b6cd;border-bottom:1px solid #a4b6cd;padding:5px}\
-.hd{background:#dbe4f0;color:#264b8c;text-align:left;padding:3px 4px;border-bottom:1px solid #a4b6cd}\
+.hd td{background:#dbe4f0;color:#264b8c;text-align:left;padding:3px 4px;border-bottom:1px solid #a4b6cd}\
 .rw td{padding:3px 4px;border-bottom:1px solid #e4e9f0}\
 .unread td{background:#ffffe3}\
 .cnt{color:#6b6b6b}\
-.btn{border:1px solid #7f9db9;background:#e8eef7;padding:1px 6px;color:#264b8c}";
+.btn{border:1px solid #7f9db9;background:#e8eef7;padding:4px 6px;color:#264b8c}\
+.btn a{display:block;color:#264b8c;text-decoration:none}\
+.fields{background:#f4f7fb}\
+.fields td{padding:5px;border-bottom:1px solid #dbe4f0}\
+.msgbody{padding:10px;font-size:12px;line-height:1.4}";
 
 /// Folders as the 2004 rail listed them, with the store folder each one reads.
 const FOLDERS: &[(&str, &str)] = &[
@@ -82,8 +86,10 @@ pub(super) fn shell(base: &str, acc: &MailAccount, sid: &str, inner: &str) -> Ht
 <input type="submit" value="Search"></form></td></tr></table>
 <table width="100%" cellpadding="0" cellspacing="0" border="0"><tr valign="top">
 <td class=rail width="150" nowrap>
-<div><a href="{base}/inbox?sid={sid}"><span class=btn>Check Mail</span></a> &nbsp;
-<a href="{base}/compose?sid={sid}"><span class=btn>Compose</span></a></div>
+<table width="100%" cellpadding="0" cellspacing="3" border="0">
+<tr><td class=btn bgcolor="#e8eef7" align="center" nowrap><a href="{base}/inbox?sid={sid}"><b>Check Mail</b></a></td></tr>
+<tr><td class=btn bgcolor="#e8eef7" align="center" nowrap><a href="{base}/compose?sid={sid}"><b>Compose</b></a></td></tr>
+</table>
 <div class=grp><b>Mail Folders</b></div>
 {rail}
 <div class=grp><a href="{base}/setup?sid={sid}">Contacts</a><br>
@@ -173,7 +179,7 @@ pub(super) fn mailbox(
     let folder_field = html_escape(folder);
     let inner = format!(
         r##"<table width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
-<td valign="bottom" nowrap>{tabrow}<td width="100%"></td></tr></table>
+{tabrow}<td width="100%"></td></tr></table>
 <form method="POST" action="{base}/delete-selected">
 <input type="hidden" name="sid" value="{sid}">
 <input type="hidden" name="folder" value="{folder_field}">
@@ -200,6 +206,91 @@ pub(super) fn mailbox(
         shown_n = shown.len(),
         total = msgs.len(),
         from_to = if folder.eq_ignore_ascii_case("Sent") { "To" } else { "From" },
+    );
+    shell(base, acc, sid, &inner)
+}
+
+
+/// Keep the newer mailbox tab, action bar and folder rail on message views.
+fn view_tab(label: &str) -> String {
+    format!(
+        r#"<table width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+<td class=tabhere nowrap><b>{}</b></td><td width="100%">&nbsp;</td></tr></table>"#,
+        html_escape(label)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compose(
+    base: &str,
+    acc: &MailAccount,
+    sid: &str,
+    to: &str,
+    subject: &str,
+    message: &str,
+    error: Option<&str>,
+) -> HttpResponse {
+    let tab = view_tab("Compose");
+    let flash = build_flash_banner(None, error);
+    let inner = format!(
+        r##"{tab}
+<form method="POST" action="{base}/send" style="margin:0">
+<input type="hidden" name="sid" value="{sid}">
+<input type="hidden" name="action" value="send">
+<table width="100%" cellpadding="5" cellspacing="0" border="0" class=bar bgcolor="#f4f7fb"><tr>
+<td nowrap><input type="submit" value="Send"> &nbsp;
+<a href="{base}/inbox?sid={sid}">Cancel</a></td></tr></table>
+{flash}
+<table width="100%" cellpadding="5" cellspacing="0" border="0" class=fields bgcolor="#f4f7fb">
+<tr><td width="80" align="right" nowrap><b>From:</b></td><td>{name} &lt;{email}&gt;</td></tr>
+<tr><td align="right" nowrap><b>To:</b></td><td><input type="text" name="to" size="48" style="width:95%" value="{to}"></td></tr>
+<tr><td align="right" nowrap><b>Subject:</b></td><td><input type="text" name="subject" size="48" style="width:95%" value="{subject}"></td></tr>
+</table>
+<table width="100%" cellpadding="6" cellspacing="0" border="0"><tr><td>
+<textarea name="body" rows="15" cols="55" style="width:98%" wrap="virtual">{message}</textarea>
+</td></tr></table>
+<table width="100%" cellpadding="5" cellspacing="0" border="0" class=bar bgcolor="#f4f7fb"><tr>
+<td><input type="submit" value="Send"> &nbsp; <a href="{base}/inbox?sid={sid}">Cancel</a></td></tr></table>
+</form>"##,
+        name = html_escape(&acc.full_name),
+        email = html_escape(&acc.email),
+        to = html_escape(to),
+        subject = html_escape(subject),
+        message = html_escape(message),
+    );
+    shell(base, acc, sid, &inner)
+}
+
+pub(super) fn read(
+    base: &str,
+    acc: &MailAccount,
+    sid: &str,
+    msg: &MailMessage,
+    reply_href: &str,
+) -> HttpResponse {
+    let tab = view_tab("Read Message");
+    let folder = percent_encode_param(&msg.folder);
+    // Reading an inbox message changes its status to old/read.
+    let back = if msg.folder.eq_ignore_ascii_case("INBOX") { "&amp;show=old" } else { "" };
+    let inner = format!(
+        r##"{tab}
+<table width="100%" cellpadding="5" cellspacing="0" border="0" class=bar bgcolor="#f4f7fb"><tr>
+<td nowrap><a href="{base}/inbox?sid={sid}&amp;folder={folder}{back}">Back to {folder_label}</a> &nbsp;|&nbsp;
+<a href="{reply_href}"><b>Reply</b></a> &nbsp;|&nbsp;
+<a href="{base}/delete?sid={sid}&amp;uid={uid}&amp;folder={folder}{back}">Delete</a></td></tr></table>
+<table width="100%" cellpadding="5" cellspacing="0" border="0" class=fields bgcolor="#f4f7fb">
+<tr><td width="80" align="right" nowrap><b>Subject:</b></td><td><b>{subject}</b></td></tr>
+<tr><td align="right" nowrap><b>From:</b></td><td>{from}</td></tr>
+<tr><td align="right" nowrap><b>To:</b></td><td>{to}</td></tr>
+<tr><td align="right" nowrap><b>Date:</b></td><td>{date}</td></tr></table>
+<table width="100%" cellpadding="10" cellspacing="0" border="0"><tr><td class=msgbody>{body}</td></tr></table>"##,
+        folder_label = html_escape(&msg.folder),
+        uid = msg.uid,
+        subject = html_escape(&msg.subject),
+        from = html_escape(&msg.from),
+        to = html_escape(&msg.to),
+        date = html_escape(&msg.date_rfc2822),
+        body = html_escape(&msg.body_text).replace("\r\n", "\n").replace('\n', "<br>"),
     );
     shell(base, acc, sid, &inner)
 }
@@ -260,6 +351,20 @@ mod tests {
         assert!(b.contains("<p>inner</p>"), "body not embedded");
     }
 
+    #[test]
+    fn compose_and_read_use_the_new_shell_and_mail_actions() {
+        let c = body(&compose("http://mail.yahoo.com", &acc(), "s", "a@example.test", "<subject>", "<body>", Some("Missing recipient")));
+        assert!(c.contains("04_maillogo.gif") && c.contains("class=tabhere"));
+        assert!(c.contains("action=\"http://mail.yahoo.com/send\"") && c.contains("name=\"body\""));
+        assert!(c.contains("&lt;subject&gt;") && c.contains("&lt;body&gt;") && c.contains("Missing recipient"));
+        let mut m = msg(42, "INBOX", true, "<subject>");
+        m.body_text = "<script>bad</script>\r\nSecond line".into();
+        let r = body(&read("http://mail.yahoo.com", &acc(), "s", &m, "/compose?sid=s&amp;to=a"));
+        assert!(r.contains("04_maillogo.gif") && r.contains("Read Message"));
+        assert!(r.contains("folder=INBOX&amp;show=old"));
+        assert!(r.contains("uid=42") && r.contains("/compose?sid=s&amp;to=a"));
+        assert!(r.contains("&lt;script&gt;bad&lt;/script&gt;<br>Second line"));
+    }
     #[test]
     fn mailbox_tab_and_list_match_the_folder() {
         let b = body(&mailbox(
