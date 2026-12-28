@@ -10,6 +10,12 @@ use std::sync::atomic::{AtomicBool,AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 
+mod network_mount;
+
+// Set before serving requests; automatic maintenance stays off for this
+// process when the configured cache is a network mount.
+static NETWORK_DEDUP_DISABLED: AtomicBool = AtomicBool::new(false);
+
 static LOCK: Mutex<()> = Mutex::new(());
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -500,7 +506,18 @@ impl Backfill {
 }
 
 /// Opportunistic one-pass startup backfill. Already handled files aren't read.
-pub fn start_idle_backfill(data_dir:&Path) { enqueue(Job::Backfill(Backfill::new(data_dir.join("cache"),tokio::runtime::Handle::try_current().ok(),false))); }
+pub fn start_idle_backfill(data_dir:&Path) {
+    let root=data_dir.join("cache");
+    let force=std::env::var("RETROWEB_FORCE_NETWORK_DEDUP")
+        .is_ok_and(|v|matches!(v.trim().to_ascii_lowercase().as_str(),"1"|"true"|"yes"|"on"));
+    let disabled=!force && network_mount::is_network_mount(&root);
+    NETWORK_DEDUP_DISABLED.store(disabled,Ordering::Release);
+    if disabled {
+        tracing::info!(cache=%root.display(),"automatic cache deduplication disabled on network storage; run cache compaction locally instead");
+        return;
+    }
+    enqueue(Job::Backfill(Backfill::new(root,tokio::runtime::Handle::try_current().ok(),false)));
+}
 
 // Keep exceptional overflow work by path rather than throwing away all scan
 // progress. This is memory-only and never blocks a response on network I/O.
@@ -551,6 +568,7 @@ pub(crate) fn request_shutdown(){
 pub(crate) fn shutdown_finished()->bool {INDEX_STOPPED.load(Ordering::Acquire)}
 fn worker() -> Option<&'static mpsc::SyncSender<Job>> {
     static WORKER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
+    if NETWORK_DEDUP_DISABLED.load(Ordering::Acquire) {return None;}
     WORKER.get_or_init(|| {
         let (tx,rx)=mpsc::sync_channel(1024);
         std::thread::Builder::new().name("cache-dedup".into()).spawn(move || {
