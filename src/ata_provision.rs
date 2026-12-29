@@ -53,8 +53,8 @@ fn xml_text(value: &str) -> anyhow::Result<String> {
 }
 
 fn render_profile(proxy: &str, account: &SipAccount) -> anyhow::Result<String> {
-    // Deliberately omit global, provisioning, dial-plan, regional and Line 2
-    // fields. Only settings necessary for the modem's Line 1 are supplied.
+    // Deliberately omit global, provisioning, regional and Line 2 fields.
+    // Only settings necessary for the modem's Line 1 are supplied.
     let user = account.username.trim();
     let fields = [
         ("Line_Enable", "Yes"),
@@ -95,16 +95,17 @@ fn render_profile(proxy: &str, account: &SipAccount) -> anyhow::Result<String> {
         ("DTMF_Tx_Method", "Auto"),
         ("DTMF_Tx_Mode", "Strict"),
         ("Modem_Line", "No"),
+        // A single digit followed by zero or more digits. Let the gateway
+        // route both short extensions and longer custom phone numbers.
+        ("Dial_Plan", "(xx.)"),
     ];
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<flat-profile>\n");
     for (name, value) in fields {
         let element = format!("{name}_1_");
-        // Explicit empty XML elements clear a conflicting old proxy/auth value.
-        if value.is_empty() {
-            xml.push_str(&format!("  <{element} ua=\"na\"/>\n"));
-        } else {
-            xml.push_str(&format!("  <{element} ua=\"na\">{}</{element}>\n", xml_text(value)?));
-        }
+        // Cisco's provisioning format distinguishes <tag/> (leave current
+        // value alone) from <tag></tag> (assign the empty string). In
+        // particular we must clear stale proxy, auth ID and password values.
+        xml.push_str(&format!("  <{element} ua=\"na\">{}</{element}>\n", xml_text(value)?));
     }
     xml.push_str("</flat-profile>\n");
     Ok(xml)

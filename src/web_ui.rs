@@ -747,7 +747,7 @@ const STUDIO_HTML: &str = concat!(r##"<!DOCTYPE html>
             <h4 style="margin:0 0 4px;">Recommended ATA settings (manual setup)</h4>
             <div style="font-size:11px;margin:4px 0;">Apply these to the line connected to your modem. Names vary by model; use the equivalent settings where available. Values reflect the saved RetroWeb SIP settings. Save changes and reopen this guide to update them.</div>
             <table class="win-table"><thead><tr><th>Setting</th><th>Recommended value</th></tr></thead><tbody id="ataRecommendedBody"></tbody></table>
-            <div style="font-size:11px;margin:4px 0;">Use a higher jitter buffer if latency varies or the modem drops carrier. The dial plan shown uses Cisco/Linksys syntax; on other ATAs use the equivalent digit-passing rule. Do not change unrelated lines.</div>
+            <div style="font-size:11px;margin:4px 0;">Use a higher jitter buffer if latency varies or the modem drops carrier. The dial plan uses Cisco/Linksys syntax and accepts any non-empty number, including one-digit extensions. On other ATAs use the equivalent digit-passing rule. Do not change unrelated lines.</div>
             <button type="button" class="win-btn" onclick="closeAtaRecommendedSettings()">Close</button>
           </div>
           <div class="bevel-in" id="ataProfileBox" style="display:none;padding:6px;margin:4px 0;">
@@ -1928,7 +1928,7 @@ function ataRecommendedSettings(account, host, bindAddress, alaw) {
     ['Modem Line', 'Yes'],
     ['Network Jitter Level', 'High, Very High or Extremely High (depending on distance / network quality)'],
     ['Call Waiting Serv', 'No'],
-    ['Dial Plan', '(x0.)'],
+    ['Dial Plan', '(xx.)'],
   ];
 }
 
