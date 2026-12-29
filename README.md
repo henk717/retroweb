@@ -91,9 +91,8 @@ RetroWeb **server**, then sends `CONNECT` and starts the PPP or custom dial
 session. It does not play in the browser or on the vintage client. The WebUI's
 Virtual Hayes Modem section has a default-on **Play dial-up sound on server**
 checkbox; turn it off for immediate connections. Changes apply without dropping
-an existing data session. For a fresh installation, the same default can be set
-with `modem_dial_sound_enabled = false` in `config.toml`; saved WebUI runtime
-settings take precedence once present (older saved settings default to on).
+an existing data session. The same setting is `modem_dial_sound_enabled = false` in `config.toml`;
+Web UI changes are saved directly to that file.
 
 On Windows the APE uses the host's WinMM audio device. On macOS it uses
 `afplay`; on Linux/BSD it tries `pw-play`, `paplay`, `aplay`, or `aucat`.
@@ -176,6 +175,29 @@ Create hot-reloaded sites in `data/dynamic/<site>/site.toml` with HTML/CGI templ
 # Inspect status, pipeline order, mail accounts & Browservice backend
 ./bin/retroweb.com status
 ```
+
+### Configuration and upgrades
+
+RetroWeb uses one authoritative configuration file: `config.toml`, or the TOML
+file selected with `-c`. Both startup settings and live Web UI settings are in
+that file. Web UI saves preserve unrelated top-level fields and unchanged
+comments; stop RetroWeb before editing the file manually, then restart it.
+
+On the first launch after upgrading from the two-file layout, RetroWeb merges
+explicitly saved fields from `data/runtime_state.json` into the selected TOML
+file. Saved Web UI values win for overlapping settings, while TOML-only values
+are retained. The existing explicit TOML hybrid dial-plan override retains its
+precedence during migration. The old JSON is backed up as
+`runtime_state.json.migrated` (with a numbered suffix when needed), and is
+no longer read once migration is recorded in TOML. An invalid legacy file is
+reported rather than silently discarded. The admin password is stored as
+`admin_token` in TOML, including an explicit empty value when removed. Treat
+both the configuration and migration backup as private: they may contain
+credentials.
+
+Use a separate data directory for each independent installation/configuration.
+Other data files (caches, accounts, databases and telemetry) are not configuration
+and remain in `data/`.
 
 ### MSN.com, February 2000 style
 
@@ -502,11 +524,11 @@ different passwords on the shared `noproxy` login create separate bundles.
 To revert to PPP-only behavior, set the following in `config.toml`:
 
 ```toml
-modem_hybrid_main_numbers = false
+dial_plan.hybrid_main_numbers = false
 ```
 
-If the override is absent, the saved `dial_plan.hybrid_main_numbers` in
-`data/runtime_state.json` controls the feature (default: true). Explicit
+The default is true. The old top-level `modem_hybrid_main_numbers` spelling
+is still read for compatibility and converted on the next save. Explicit
 dial-plan routes still override the built-in numbers.
 
 ### Pass a SIP call through to a VoIP number

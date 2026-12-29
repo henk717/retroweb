@@ -2415,7 +2415,7 @@ pub async fn handle_web_ui_or_api(
                 cur.rss_refresh_minutes = inc.rss_refresh_minutes.clamp(1, 1440);
                 cur.rss_feeds = inc.rss_feeds;
             }
-            let _ = state.persist_settings().await;
+            if let Err(e) = state.persist_settings().await { return HttpResponse::error_json(500, "Internal Server Error", format!("Could not save configuration: {e}")); }
             let count = refresh_all_feeds(state, true).await;
             HttpResponse::json(&serde_json::json!({ "ok": true, "article_count": count }))
         }
@@ -2495,10 +2495,6 @@ pub async fn handle_web_ui_or_api(
             };
             let token = inc.token.trim().to_string();
             state.set_admin_password(&token);
-            {
-                let mut cur = state.settings.write().await;
-                cur.admin_token_override = Some(token.clone());
-            }
             if let Err(e) = state.persist_settings().await {
                 return HttpResponse::error_json(500, "Internal Server Error", format!("Could not save the admin password: {e}"));
             }
@@ -2780,7 +2776,7 @@ pub async fn handle_web_ui_or_api(
                 }
                 crate::modem_sip::apply_settings(&mut cur);
             }
-            let _ = state.persist_settings().await;
+            if let Err(e) = state.persist_settings().await { return HttpResponse::error_json(500, "Internal Server Error", format!("Could not save configuration: {e}")); }
             HttpResponse::json(&serde_json::json!({ "ok": true }))
         }
         ("GET", "/_api/sites") => {

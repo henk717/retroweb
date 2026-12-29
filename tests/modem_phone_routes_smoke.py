@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """End-to-end serial modem phone directory / Telnet and legacy-program test."""
+import tomllib
 import http.client, json, os, pathlib, pty, select, socket, subprocess, sys, tempfile, threading, time
 binary=str(pathlib.Path(sys.argv[1]).resolve())
+def phone_route(**fields):
+ return dict(label='', route_type='', dial_number='', command='', sip_trunk=dict(server='',username='',password='',realm=''), modem_mode='') | fields
 def api(p, method, path, data=None):
  c=http.client.HTTPConnection('127.0.0.1',p,timeout=8); c.request(method,path,None if data is None else json.dumps(data),{'Content-Type':'application/json'}); r=c.getresponse(); body=r.read(); c.close(); return r.status,json.loads(body)
 def wait(fn, seconds=25):
@@ -49,7 +52,7 @@ with tempfile.TemporaryDirectory(prefix='retroweb-phone-') as tmp:
     seen.append(buf);conn.sendall(b'BYE');time.sleep(.15)
    finally:conn.close()
   t=threading.Thread(target=peer,daemon=True);t.start()
-  routes=[settings['modem_custom_dials'][0],{'dial_number':'55502','label':'Test BBS','route_type':'telnet','command':f'127.0.0.1:{serverport}'}]
+  routes=[settings['modem_custom_dials'][0],phone_route(dial_number='55502',label='Test BBS',route_type='telnet',command=f'127.0.0.1:{serverport}')]
   assert api(webport,'POST','/_api/modem-routes',routes)[0]==200
   # The manager restarts the serial modem after any route change.
   wait(lambda:(root/'log').read_text(errors='replace').count('virtual Hayes modem command port ready')>=2)
@@ -71,7 +74,7 @@ with tempfile.TemporaryDirectory(prefix='retroweb-phone-') as tmp:
    except (socket.timeout,ConnectionResetError): pass
    finally:raw.append(acc);conn.close();srv2.close()
   second=threading.Thread(target=peer2,daemon=True);second.start()
-  route2={'dial_number':'55504','label':'Second','route_type':'telnet','command':f'127.0.0.1:{peer_port}'}
+  route2=phone_route(dial_number='55504',label='Second',route_type='telnet',command=f'127.0.0.1:{peer_port}')
   routes.append(route2)
   before=(root/'log').read_text(errors='replace').count('virtual Hayes modem command port ready')
   assert api(webport,'POST','/_api/modem-routes',routes)[0]==200
@@ -85,7 +88,7 @@ with tempfile.TemporaryDirectory(prefix='retroweb-phone-') as tmp:
   assert api(webport,'POST','/_api/modem-routes',routes+[{'dial_number':'4','route_type':'telnet','command':'example.org','label':''}])[0]==400
   assert api(webport,'POST','/_api/modem-routes',routes+[{'dial_number':'55502','route_type':'program','command':'x','label':''}])[0]==400
   assert api(webport,'POST','/_api/modem-routes',routes+[{'dial_number':'55503','route_type':'telnet','command':'host:99999','label':''}])[0]==400
-  assert json.loads((root/'data'/'runtime_state.json').read_text())['modem_custom_dials']==routes
+  assert tomllib.loads(cfg.read_text())['modem_custom_dials']==routes
   # A refused connection returns NO CARRIER without announcing CONNECT.
   with socket.socket() as unused: unused.bind(('127.0.0.1',0)); unavailable=unused.getsockname()[1]
   changed=[routes[0],dict(routes[1],command=f'127.0.0.1:{unavailable}'),routes[2]]

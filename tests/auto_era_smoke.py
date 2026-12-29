@@ -7,9 +7,10 @@ binary=str(pathlib.Path(sys.argv[1]).resolve())
 UAS={
  '1996':['Mozilla/2.0 (compatible; MSIE 3.0; Windows 3.11)', 'Mozilla/4.0 (compatible; MSIE 5.5; Windows 95)', 'Mozilla/4.0 (compatible; MSIE 5.0; Windows NT 4.0)'],
  '1999':['Mozilla/4.0 (compatible; MSIE 5.5; Windows 98)', 'Mozilla/4.0 (compatible; MSIE 5.5; Win 9x 4.90)', 'Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.0)'],
- '2004':['Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)', 'Mozilla/5.0 (Windows NT 5.2; Win64; x64)', 'Mozilla/4.0 (compatible; MSIE 6.0; Windows XP)', 'Mozilla/4.0 (compatible; MSIE 6.0; WinXP)'],
- '2007':['Mozilla/5.0 (Windows NT 6.0)', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'],
- '1998':['Mozilla/5.0 (X11; Linux x86_64)', 'Mozilla/4.0 (compatible; MSIE 5.0; Win32)', '']}
+ '2004':['Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)', 'Mozilla/5.0 (Windows NT 5.2; Win64; x64)', 'Mozilla/4.0 (compatible; MSIE 6.0; Windows XP)', 'Mozilla/4.0 (compatible; MSIE 6.0; WinXP)', 'Mozilla/5.0 (X11; Linux x86_64)'],
+ '2007':['Mozilla/5.0 (Windows NT 6.0)'],
+ '2010':['Mozilla/5.0 (Windows NT 10.0; Win64; x64)'],
+ '1998':['Mozilla/4.0 (compatible; MSIE 5.0; Win32)', '']}
 def port():
  with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
 def cache(data,host,years):
@@ -19,7 +20,12 @@ def cache(data,host,years):
   m={'original_url':url,'host':host,'requested_era':year,'snapshot_ts':year+'1201000000','status':200,'content_type':'text/plain','redirect_location':None,'cached_unix':1}
   (d/(key+'.meta.json')).write_text(json.dumps(m));(d/(key+'.body')).write_bytes(('snapshot-'+year).encode())
 def launch(root,settings):
- p=port();cfg=root/'config.toml';cfg.write_text(f'listen="127.0.0.1:{p}"\ndata_dir="{root}/data"\nmail_enabled=false\nbrowservice_enabled=false\nrss_feeds=[]\nmodem_profile="unlimited"\npipeline_order=["archive_org"]\n'+settings)
+ cfg=root/'config.toml'
+ if cfg.exists():
+  import tomllib
+  p=int(tomllib.loads(cfg.read_text())['listen'].rsplit(':',1)[1])
+ else:
+  p=port();cfg.write_text(f'listen="127.0.0.1:{p}"\ndata_dir="{root}/data"\nmail_enabled=false\nbrowservice_enabled=false\nrss_feeds=[]\nmodem_profile="unlimited"\npipeline_order=["archive_org"]\n'+settings)
  log=(root/'log').open('a+');proc=subprocess.Popen(['/bin/sh',binary,'run','-c',str(cfg)],cwd=root,stdout=log,stderr=subprocess.STDOUT,env=dict(os.environ,NO_COLOR='1'))
  for _ in range(500):
   if proc.poll() is not None:raise RuntimeError((root/'log').read_text())
@@ -41,7 +47,7 @@ def check(p,path,ua,year,cookie=None):
  status,h,b=req(p,path,ua,cookie);assert status==200 and h['x-retroweb-source'].startswith('wayback-cache') and b==('snapshot-'+year).encode(),(path,ua,year,status,h,b)
 
 with tempfile.TemporaryDirectory(prefix='retroweb-auto-era-') as d:
- root=pathlib.Path(d);data=root/'data';years=['1996','1998','1999','2001','2002','2004','2007']
+ root=pathlib.Path(d);data=root/'data';years=['1996','1998','1999','2001','2002','2004','2007','2010']
  for host in ['era.example.test','rule.example.test']:cache(data,host,years)
  # An old persisted state without the new setting migrates to auto.
  (data/'runtime_state.json').write_text(json.dumps({'pipeline_order':['archive_org'],'browservice_enabled':False,'modem_profile':'unlimited','domain_rules':[{'domain':'rule.example.test','mode':'wayback','era':'2001'}]}))

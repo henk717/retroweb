@@ -475,13 +475,6 @@ async fn server_main() -> Result<()> {
             state.docker_sites.spawn_idle_reaper();
             state.search_index.start();
 
-            {
-                let mut rt = state.settings.write().await;
-                rt.default_era = cfg.default_era.clone();
-                rt.modem_profile = cfg.modem_profile;
-                rt.default_mode = cfg.default_mode;
-            }
-
             if cfg.mail_enabled {
                 spawn_mail_servers(
                     state.mail_store.clone(),

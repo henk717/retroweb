@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """40-bit default, disable switch, UI settings and IE-style hello smoke test."""
+import tomllib
 import http.client,json,os,pathlib,socket,subprocess,sys,tempfile,time
 
 def freeport():
@@ -42,7 +43,7 @@ with tempfile.TemporaryDirectory(prefix='retroweb-40-settings-') as d:
             settings['https_export40_enabled']=False
             api(port,'POST','/_api/settings',settings)
             assert send_hello(port)[:1] != b'\x16', '40-bit should stop when explicitly disabled'
-            assert json.loads((d/'data/runtime_state.json').read_text())['https_export40_enabled'] is False
+            assert tomllib.loads(cfg.read_text())['https_export40_enabled'] is False
             # Older control clients that omit this new field should not reset it.
             del settings['https_export40_enabled']; api(port,'POST','/_api/settings',settings)
             assert api(port,'GET','/_api/status')['settings']['https_export40_enabled'] is False

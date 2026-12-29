@@ -285,23 +285,6 @@ pub struct Config {
     pub listen: String,
     #[serde(default = "default_data_dir")]
     pub data_dir: String,
-    #[serde(default = "default_startpage")]
-    pub default_startpage: String,
-    #[serde(default = "default_emulated_startpages")]
-    pub emulated_startpages: Vec<String>,
-    #[serde(default = "default_pipeline_order")]
-    pub pipeline_order: Vec<PipelineStage>,
-    #[serde(default = "default_protoweb_proxy")]
-    pub protoweb_proxy: String,
-    #[serde(default = "default_protoweb_timeout")]
-    pub protoweb_timeout_secs: u64,
-    /// Include ProtoWeb Comet results in unified search.
-    #[serde(default = "default_true")]
-    pub protoweb_search_enabled: bool,
-    #[serde(default = "default_true")]
-    pub browservice_enabled: bool,
-    #[serde(default = "default_browservice_port")]
-    pub browservice_port: u16,
     #[serde(default)]
     pub browservice_binary: Option<String>,
     #[serde(default = "default_true")]
@@ -315,146 +298,191 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub try_standard_mail_ports: bool,
     #[serde(default)]
-    pub default_mode: RoutingMode,
-    #[serde(default = "default_era")]
-    pub default_era: String,
-    /// Derive the default archive year from the requesting Windows browser.
-    #[serde(default = "default_true")]
-    pub auto_era: bool,
-    #[serde(default)]
-    pub modem_profile: ModemProfile,
-    /// Play the dial recording on the server before entering data mode.
-    #[serde(default = "default_true")]
-    pub modem_dial_sound_enabled: bool,
-    /// Optional config.toml override for the persisted dial-plan setting.
+    pub admin_token: String,
+    /// Legacy TOML spelling; canonicalized to dial_plan.hybrid_main_numbers on save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modem_hybrid_main_numbers: Option<bool>,
-    #[serde(default)]
-    pub retro_services_only: bool,
-    #[serde(default = "default_true")]
-    pub https_interception_enabled: bool,
-    #[serde(default = "default_true")]
-    pub https_sslv3_enabled: bool,
-    /// Obsolete 40-bit export SSL; on for vintage compatibility, isolated networks only.
-    #[serde(default = "default_true")]
-    pub https_export40_enabled: bool,
-    /// Pinned weather city, for every visitor. Empty (the default) leaves the
-    /// desk to `weather_from_ip`.
-    #[serde(default = "default_weather_city")]
-    pub weather_city: String,
-    /// Pinned coordinates, which outrank `weather_city`. Zero means unset.
-    #[serde(default = "default_weather_lat")]
-    pub weather_lat: f64,
-    #[serde(default = "default_weather_lon")]
-    pub weather_lon: f64,
-    /// Take the weather location from the visitor's IP address. Behind a tunnel
-    /// that is the address in `CF-Connecting-IP` / `X-Forwarded-For`; for a
-    /// visitor on the LAN it is this node's own public address.
-    #[serde(default = "default_true")]
-    pub weather_from_ip: bool,
-    /// Believe those two headers. Required for cloudflared and every other
-    /// reverse proxy, because the socket is the tunnel's, not the visitor's.
-    /// Turn it off only on a node the internet reaches directly.
-    #[serde(default = "default_true")]
-    pub trust_forwarded_headers: bool,
-    /// Desk shown when no address could be placed at all.
-    #[serde(default = "default_weather_fallback_city")]
-    pub weather_fallback_city: String,
-    #[serde(default = "default_weather_cache_secs")]
-    pub weather_cache_secs: u64,
-    #[serde(default = "default_geo_cache_secs")]
-    pub geo_cache_secs: u64,
-    #[serde(default = "default_geo_timeout_secs")]
-    pub geo_timeout_secs: u64,
-    #[serde(default)]
-    pub admin_token: String,
-    #[serde(default = "default_rss_refresh")]
-    pub rss_refresh_minutes: u64,
-    #[serde(default = "default_rss_feeds")]
-    pub rss_feeds: Vec<RssFeedSource>,
-    #[serde(default)]
-    pub domain_rules: Vec<DomainRule>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    runtime_state_migrated: bool,
+    #[serde(flatten)]
+    runtime: RuntimeSettings,
+    #[serde(skip)]
+    config_path: Option<PathBuf>,
+}
+
+// Keep callers of Config using the same field names without defining them twice.
+impl std::ops::Deref for Config {
+    type Target = RuntimeSettings;
+    fn deref(&self) -> &Self::Target { &self.runtime }
+}
+impl std::ops::DerefMut for Config {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.runtime }
 }
 
 impl Default for Config {
     fn default() -> Self {
-        toml::from_str(EMBEDDED_EXAMPLE_CONFIG).unwrap_or(Self {
-            listen: default_listen(),
-            data_dir: default_data_dir(),
-            default_startpage: default_startpage(),
-            emulated_startpages: default_emulated_startpages(),
-            pipeline_order: default_pipeline_order(),
-            protoweb_proxy: default_protoweb_proxy(),
-            protoweb_timeout_secs: default_protoweb_timeout(),
-            protoweb_search_enabled: true,
-            browservice_enabled: true,
-            browservice_port: default_browservice_port(),
-            browservice_binary: None,
-            mail_enabled: true,
-            smtp_listen: default_smtp_listen(),
-            pop3_listen: default_pop3_listen(),
-            imap_listen: default_imap_listen(),
-            try_standard_mail_ports: true,
-            default_mode: RoutingMode::Hybrid,
-            default_era: default_era(),
-            auto_era: true,
-            modem_profile: ModemProfile::Unlimited,
-            modem_dial_sound_enabled: true,
-            modem_hybrid_main_numbers: None,
-            retro_services_only: false,
-            https_interception_enabled: true,
-            https_sslv3_enabled: true,
-            https_export40_enabled: true,
-            weather_city: default_weather_city(),
-            weather_lat: default_weather_lat(),
-            weather_lon: default_weather_lon(),
-            weather_from_ip: true,
-            trust_forwarded_headers: true,
-            weather_fallback_city: default_weather_fallback_city(),
-            weather_cache_secs: default_weather_cache_secs(),
-            geo_cache_secs: default_geo_cache_secs(),
-            geo_timeout_secs: default_geo_timeout_secs(),
-            admin_token: String::new(),
-            rss_refresh_minutes: default_rss_refresh(),
-            rss_feeds: default_rss_feeds(),
-            domain_rules: Vec::new(),
-        })
+        toml::from_str(EMBEDDED_EXAMPLE_CONFIG)
+            .unwrap_or_else(|_| toml::from_str("").expect("default configuration"))
     }
 }
 
 impl Config {
     pub fn load_or_create_default(path: &Path, allow_auto_create: bool) -> Result<(Self, bool)> {
-        if !path.exists() {
-            if allow_auto_create {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                }
-                std::fs::write(path, EMBEDDED_EXAMPLE_CONFIG).with_context(|| {
-                    format!("failed writing default config to {}", path.display())
-                })?;
-                let mut cfg: Self = toml::from_str(EMBEDDED_EXAMPLE_CONFIG)
-                    .context("failed parsing embedded example config")?;
-                cfg.data_dir = normalize_host_path(&cfg.data_dir);
-                migrate_startpage_slugs(&mut cfg.emulated_startpages);
-                return Ok((cfg, true));
+        let created = !path.exists();
+        if created {
+            if !allow_auto_create {
+                anyhow::bail!("configuration file not found: {}", path.display());
             }
-            anyhow::bail!("configuration file not found: {}", path.display());
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() { std::fs::create_dir_all(parent)?; }
+            }
+            std::fs::write(path, EMBEDDED_EXAMPLE_CONFIG).with_context(|| {
+                format!("failed writing default config to {}", path.display())
+            })?;
         }
-
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed reading {}", path.display()))?;
-        let mut cfg: Self =
-            toml::from_str(&raw).with_context(|| format!("failed parsing {}", path.display()))?;
+        let mut cfg: Self = toml::from_str(&raw)
+            .with_context(|| format!("failed parsing {}", path.display()))?;
+        cfg.config_path = Some(std::fs::canonicalize(path)
+            .with_context(|| format!("failed resolving {}", path.display()))?);
         cfg.data_dir = normalize_host_path(&cfg.data_dir);
-        migrate_startpage_slugs(&mut cfg.emulated_startpages);
-        Ok((cfg, false))
+        cfg.migrate_runtime_state()?;
+        cfg.runtime = RuntimeSettings::from_config(&cfg);
+        Ok((cfg, created))
     }
 
     pub fn data_path(&self) -> PathBuf {
         PathBuf::from(normalize_host_path(&self.data_dir))
     }
+
+    fn migrate_runtime_state(&mut self) -> Result<()> {
+        let legacy = self.data_path().join("runtime_state.json");
+        if self.runtime_state_migrated || !legacy.exists() { return Ok(()); }
+        let raw = std::fs::read(&legacy)
+            .with_context(|| format!("failed reading legacy settings {}", legacy.display()))?;
+        let old: serde_json::Value = serde_json::from_slice(&raw)
+            .with_context(|| format!("failed parsing legacy settings {} (not migrated)", legacy.display()))?;
+        anyhow::ensure!(old.is_object(), "legacy settings must be a JSON object: {}", legacy.display());
+        // Only values actually present in the old file override TOML. In
+        // particular a partial old file must not reset unrelated TOML values
+        // to Serde's defaults. Arrays are replaced, not concatenated.
+        let mut merged = serde_json::to_value(&self.runtime)?;
+        merge_settings(&mut merged, &old);
+        self.runtime = serde_json::from_value(merged)
+            .with_context(|| format!("invalid legacy settings {} (not migrated)", legacy.display()))?;
+        if let Some(token) = self.runtime.admin_token_override.take() { self.admin_token = token; }
+        self.runtime = RuntimeSettings::from_config(self);
+        // The former explicit TOML dial-plan override keeps its precedence
+        // during migration, but is no longer written as a second setting.
+        self.modem_hybrid_main_numbers = None;
+
+        let path = self.config_path.as_ref().expect("loaded config path");
+        let backup = backup_legacy(&legacy, &raw)?;
+        save_config_settings(path, &self.runtime, &self.admin_token, true)?;
+        self.runtime_state_migrated = true;
+        // The marker is committed with the settings, so even if the old file
+        // cannot be removed (or the process crashes here), it cannot win again.
+        if let Err(e) = std::fs::remove_file(&legacy) {
+            tracing::warn!(path = %legacy.display(), error = %e, "Migrated legacy settings; old file is now ignored");
+        }
+        tracing::info!(config = %path.display(), backup = %backup.display(), "Migrated runtime settings into configuration");
+        Ok(())
+    }
+}
+
+fn merge_settings(base: &mut serde_json::Value, incoming: &serde_json::Value) {
+    if let (Some(base), Some(incoming)) = (base.as_object_mut(), incoming.as_object()) {
+        for (key, value) in incoming {
+            match base.get_mut(key) {
+                Some(existing) => merge_settings(existing, value),
+                None => { base.insert(key.clone(), value.clone()); }
+            }
+        }
+    } else { *base = incoming.clone(); }
+}
+
+// Same-directory writes keep replacement atomic and never truncate the live
+// config on serialization, permission or disk-full errors. Restrict newly
+// written files because configuration can contain SIP and admin credentials.
+fn private_new_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn backup_legacy(path: &Path, raw: &[u8]) -> Result<PathBuf> {
+    use std::io::Write;
+    for i in 0..1000 {
+        let name = if i == 0 { "runtime_state.json.migrated".to_string() }
+            else { format!("runtime_state.json.migrated.{i}") };
+        let backup = path.with_file_name(name);
+        match private_new_file(&backup) {
+            Ok(mut file) => {
+                file.write_all(raw)?;
+                file.sync_all()?;
+                return Ok(backup);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("failed backing up {}", path.display())),
+        }
+    }
+    anyhow::bail!("could not choose backup name for {}", path.display());
+}
+
+fn atomic_config_write(path: &Path, raw: &str) -> Result<()> {
+    use std::io::Write;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..100 {
+        let tmp = path.with_file_name(format!(".retroweb-config-{}-{}.tmp",
+            std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        match private_new_file(&tmp) {
+            Ok(mut file) => {
+                let result = (|| -> Result<()> {
+                    file.write_all(raw.as_bytes())?;
+                    file.sync_all()?;
+                    drop(file);
+                    std::fs::rename(&tmp, path)?;
+                    Ok(())
+                })();
+                if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+                return result.with_context(|| format!("failed saving {}", path.display()));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("failed creating temporary file for {}", path.display())),
+        }
+    }
+    anyhow::bail!("could not choose temporary file for {}", path.display());
+}
+
+fn save_config_settings(path: &Path, settings: &RuntimeSettings, admin_token: &str, migrated: bool) -> Result<()> {
+    // Edit only known hot settings in the existing document. Retain the
+    // startup-only fields, unknown top-level keys, and comments/formatting of
+    // unchanged entries rather than serializing a new config from scratch.
+    let raw = std::fs::read_to_string(path)?;
+    let mut doc: toml_edit::DocumentMut = raw.parse()?;
+    let old: toml::Table = toml::from_str(&raw)?;
+    let mut settings = settings.clone();
+    settings.admin_token_override = None;
+    let mut updated: toml::Table = toml::from_str(&toml::to_string(&settings)?)?;
+    updated.insert("admin_token".into(), toml::Value::String(admin_token.into()));
+    if migrated { updated.insert("runtime_state_migrated".into(), toml::Value::Boolean(true)); }
+    let values: toml_edit::DocumentMut = toml::to_string_pretty(&updated)?.parse()?;
+    for (key, item) in values.iter() {
+        if old.get(key) == updated.get(key) { continue; }
+        let mut replacement = item.clone();
+        if let (Some(previous), Some(next)) = (doc.get(key).and_then(|i| i.as_value()), replacement.as_value_mut()) {
+            *next.decor_mut() = previous.decor().clone();
+        }
+        doc[key] = replacement;
+    }
+    doc.remove("modem_hybrid_main_numbers");
+    doc.remove("admin_token_override");
+    atomic_config_write(path, &doc.to_string())
 }
 
 fn migrate_startpage_slugs(list: &mut Vec<String>) {
@@ -513,7 +541,7 @@ pub struct DialProgramRoute {
     pub modem_mode: String,
 }
 
-/// Hot-editable settings persisted to `data/runtime_state.json`.
+/// Hot-editable settings shared by the TOML configuration and the Web UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeSettings {
     #[serde(default = "default_startpage")]
@@ -600,10 +628,8 @@ pub struct RuntimeSettings {
     pub geo_cache_secs: u64,
     #[serde(default = "default_geo_timeout_secs")]
     pub geo_timeout_secs: u64,
-    /// The admin password as chosen in the settings panel. None means the
-    /// panel never set one, so config.toml's admin_token still applies; an
-    /// empty string means the operator deliberately removed it. It is never
-    /// sent to a browser, because redact_settings clears it.
+    /// Legacy JSON migration field, never persisted to the canonical TOML.
+    /// An empty string represents deliberate password removal.
     #[serde(default)]
     pub admin_token_override: Option<String>,
     #[serde(default = "default_rss_refresh")]
@@ -629,63 +655,18 @@ pub struct RuntimeSettings {
 
 impl RuntimeSettings {
     pub fn from_config(cfg: &Config) -> Self {
-        let mut startpages = cfg.emulated_startpages.clone();
-        migrate_startpage_slugs(&mut startpages);
-        Self {
-            default_startpage: cfg.default_startpage.clone(),
-            emulated_startpages: startpages,
-            pipeline_order: if cfg.pipeline_order.is_empty() {
-                default_pipeline_order()
-            } else {
-                cfg.pipeline_order.clone()
-            },
-            protoweb_proxy: cfg.protoweb_proxy.clone(),
-            protoweb_timeout_secs: cfg.protoweb_timeout_secs.clamp(2, 30),
-            protoweb_search_enabled: cfg.protoweb_search_enabled,
-            browservice_enabled: cfg.browservice_enabled,
-            browservice_port: if cfg.browservice_port == 0 {
-                88
-            } else {
-                cfg.browservice_port
-            },
-            default_mode: cfg.default_mode,
-            default_era: sanitize_era(&cfg.default_era),
-            auto_era: cfg.auto_era,
-            modem_profile: cfg.modem_profile,
-            modem_dial_sound_enabled: cfg.modem_dial_sound_enabled,
-            retro_services_only: cfg.retro_services_only,
-            virtual_modem_enabled: false,
-            modem_serial_port: String::new(),
-            modem_baud_rate: default_modem_baud_rate(),
-            modem_link_profile: default_ppp_link_profile(),
-            modem_impairments_auto: true,
-            modem_latency_ms: default_modem_latency_ms(),
-            modem_loss_percent: default_modem_loss_percent(),
-            modem_custom_dials: Vec::new(),
-            https_interception_enabled: cfg.https_interception_enabled,
-            https_sslv3_enabled: cfg.https_sslv3_enabled,
-            https_export40_enabled: cfg.https_export40_enabled,
-            weather_city: cfg.weather_city.clone(),
-            admin_token_override: None,
-            weather_lat: cfg.weather_lat,
-            weather_lon: cfg.weather_lon,
-            weather_from_ip: cfg.weather_from_ip,
-            trust_forwarded_headers: cfg.trust_forwarded_headers,
-            weather_fallback_city: cfg.weather_fallback_city.clone(),
-            weather_cache_secs: cfg.weather_cache_secs,
-            geo_cache_secs: cfg.geo_cache_secs,
-            geo_timeout_secs: cfg.geo_timeout_secs,
-            rss_refresh_minutes: cfg.rss_refresh_minutes.clamp(1, 1440),
-            rss_feeds: cfg.rss_feeds.clone(),
-            domain_rules: cfg.domain_rules.clone(),
-            sip_server: SipServerSettings::default(),
-            sip_lines: Vec::new(),
-            modem_dsp: ModemDspSettings::default(),
-            dial_plan: crate::dial_plan::DialPlan {
-                hybrid_main_numbers: cfg.modem_hybrid_main_numbers.unwrap_or(true),
-                ..Default::default()
-            },
+        let mut settings = cfg.runtime.clone();
+        migrate_startpage_slugs(&mut settings.emulated_startpages);
+        if settings.pipeline_order.is_empty() { settings.pipeline_order = default_pipeline_order(); }
+        settings.protoweb_timeout_secs = settings.protoweb_timeout_secs.clamp(2, 30);
+        if settings.browservice_port == 0 { settings.browservice_port = 88; }
+        settings.default_era = sanitize_era(&settings.default_era);
+        settings.rss_refresh_minutes = settings.rss_refresh_minutes.clamp(1, 1440);
+        if let Some(enabled) = cfg.modem_hybrid_main_numbers {
+            settings.dial_plan.hybrid_main_numbers = enabled;
         }
+        settings.admin_token_override = None;
+        settings
     }
 
     pub fn is_startpage_enabled(&self, slug: &str) -> bool {
@@ -771,6 +752,8 @@ pub struct AppState {
     pub(crate) local_sites: crate::local_sites::LocalSiteRegistry,
     pub docker_sites: Arc<DockerSiteManager>,
     pub settings: RwLock<RuntimeSettings>,
+    config_path: Option<PathBuf>,
+    config_write_lock: tokio::sync::Mutex<()>,
     pub stats: StatsCounters,
     pub recent_logs: RwLock<VecDeque<RequestLogEntry>>,
     pub counters: RwLock<BTreeMap<String, u64>>,
@@ -820,29 +803,8 @@ impl AppState {
         std::fs::create_dir_all(data_dir.join("cache").join("wayback"))?;
         let mitm_authority = Arc::new(MitmAuthority::load_or_create(&data_dir)?);
 
-        let runtime_file = data_dir.join("runtime_state.json");
-        let mut settings = if runtime_file.exists() {
-            std::fs::read_to_string(&runtime_file)
-                .ok()
-                .and_then(|s| serde_json::from_str::<RuntimeSettings>(&s).ok())
-                .unwrap_or_else(|| RuntimeSettings::from_config(cfg))
-        } else {
-            RuntimeSettings::from_config(cfg)
-        };
-        if let Some(enabled) = cfg.modem_hybrid_main_numbers {
-            settings.dial_plan.hybrid_main_numbers = enabled;
-        }
-        migrate_startpage_slugs(&mut settings.emulated_startpages);
-        if settings.pipeline_order.is_empty() {
-            settings.pipeline_order = default_pipeline_order();
-        }
-
-        // The panel's choice wins once it has made one -- including choosing to
-        // have no password at all -- otherwise config.toml seeds it.
-        let admin_token_seed = match settings.admin_token_override.as_ref() {
-            Some(token) => token.clone(),
-            None => cfg.admin_token.clone(),
-        };
+        let settings = RuntimeSettings::from_config(cfg);
+        let admin_token_seed = cfg.admin_token.clone();
 
         let counters_file = data_dir.join("counters.json");
         let counters = if counters_file.exists() {
@@ -894,6 +856,8 @@ impl AppState {
             local_sites: crate::local_sites::LocalSiteRegistry::new(&data_dir),
             docker_sites,
             settings: RwLock::new(settings),
+            config_path: cfg.config_path.clone(),
+            config_write_lock: Default::default(),
             stats: StatsCounters::default(),
             recent_logs: RwLock::new(VecDeque::with_capacity(150)),
             counters: RwLock::new(counters),
@@ -961,10 +925,13 @@ impl AppState {
     }
 
     pub async fn persist_settings(&self) -> Result<()> {
+        // Serialize saves and take the snapshot after acquiring the lock:
+        // concurrent Web UI requests cannot publish stale snapshots out of order.
+        let _writer = self.config_write_lock.lock().await;
         let snap = self.settings.read().await.clone();
-        let json = serde_json::to_string_pretty(&snap)?;
-        let path = self.data_dir.join("runtime_state.json");
-        tokio::fs::write(path, json).await?;
+        let token = self.admin_password();
+        let path = self.config_path.clone().context("no configuration file selected")?;
+        tokio::task::spawn_blocking(move || save_config_settings(&path, &snap, &token, false)).await??;
         Ok(())
     }
 
@@ -1089,6 +1056,66 @@ mod modem_settings_tests {
         assert!(!disabled.https_export40_enabled);
         let old_config: Config = toml::from_str("").unwrap();
         assert!(old_config.https_export40_enabled);
+    }
+
+    #[test]
+    fn legacy_state_migrates_once_to_the_selected_toml_and_preserves_settings() {
+        use super::{Config, save_config_settings};
+        let root = std::env::temp_dir().join(format!("retroweb-config-migration-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let path = root.join("custom-settings.toml");
+        let original = format!("# user comment\ndata_dir = {:?}\nlisten = \"127.0.0.1:8081\"\nmail_enabled = false\nadmin_token = \"toml-token\"\nmodem_hybrid_main_numbers = false\nmodem_dial_sound_enabled = false\nprotoweb_search_enabled = false\nunknown_setting = \"keep me\"\n", data.to_string_lossy());
+        std::fs::write(&path, &original).unwrap();
+        let legacy = data.join("runtime_state.json");
+        let old = r#"{"modem_dial_sound_enabled":true,"default_era":"2001","admin_token_override":"","dial_plan":{"hybrid_main_numbers":true,"serial_fallback":"42"},"modem_custom_dials":[{"dial_number":"55501","command":"cat","sip_trunk":{"server":"example.test","password":"test-secret"}}]}"#;
+        std::fs::write(&legacy, old).unwrap();
+        let (cfg, _) = Config::load_or_create_default(&path, false).unwrap();
+        assert!(cfg.modem_dial_sound_enabled); // explicit legacy setting wins
+        assert!(!cfg.protoweb_search_enabled); // missing in legacy: retain TOML
+        assert_eq!(cfg.default_era, "2001");
+        assert!(!cfg.dial_plan.hybrid_main_numbers); // preserve former explicit override
+        assert_eq!(cfg.dial_plan.serial_fallback, "42");
+        assert_eq!(cfg.admin_token, ""); // explicit password removal
+        assert_eq!(cfg.modem_custom_dials[0].sip_trunk.password, "test-secret");
+        assert!(!legacy.exists());
+        assert_eq!(std::fs::read_to_string(data.join("runtime_state.json.migrated")).unwrap(), old);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# user comment"));
+        assert!(saved.contains("unknown_setting = \"keep me\""));
+        assert!(!saved.contains("modem_hybrid_main_numbers"));
+        assert!(!saved.contains("admin_token_override"));
+        let mut settings = RuntimeSettings::from_config(&cfg);
+        settings.modem_dial_sound_enabled = false;
+        settings.dial_plan.hybrid_main_numbers = true;
+        save_config_settings(&path, &settings, "new-admin", false).unwrap();
+        // A leftover stale JSON cannot override the canonical file again.
+        std::fs::write(&legacy, old).unwrap();
+        let (reloaded, _) = Config::load_or_create_default(&path, false).unwrap();
+        assert!(!reloaded.modem_dial_sound_enabled);
+        assert!(reloaded.dial_plan.hybrid_main_numbers);
+        assert_eq!(reloaded.admin_token, "new-admin");
+        assert_eq!(reloaded.listen, "127.0.0.1:8081");
+        assert!(!reloaded.mail_enabled);
+        assert_eq!(reloaded.modem_custom_dials[0].sip_trunk.password, "test-secret");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn malformed_legacy_state_is_not_destroyed_or_silently_discarded() {
+        use super::Config;
+        let root = std::env::temp_dir().join(format!("retroweb-config-bad-migration-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.toml");
+        let original = format!("data_dir = {:?}\n", root.to_string_lossy());
+        std::fs::write(&path, &original).unwrap();
+        let legacy = root.join("runtime_state.json");
+        std::fs::write(&legacy, "{broken").unwrap();
+        assert!(Config::load_or_create_default(&path, false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), "{broken");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

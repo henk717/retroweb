@@ -1,6 +1,8 @@
 # ==============================================================================
 # RetroWeb — Self-Hostable 1990s Proxy, Mail Suite, Browservice & Portal Studio
 # ==============================================================================
+# This TOML is also where the Web UI saves settings. Stop the server before
+# making manual edits; restart to load them.
 # On first run, `retroweb` writes this default configuration to `config.toml`
 # (if missing), seeds starter local sites in `data/sites/`, launches SMTP/POP3/IMAP
 # mail servers for Hotmail/AOL/Prodigy/MindSpring, and crawls live RSS/Atom/JSON
@@ -86,8 +88,8 @@ default_era = "1998"
 # Turn off for faster testing; WebUI changes are persisted and apply live.
 modem_dial_sound_enabled = true
 # Built-in extensions 1/2 auto-detect PPP or terminal/BBS; PAP username
-# noproxy selects the corresponding raw profile. Unset uses runtime_state.json.
-# modem_hybrid_main_numbers = false
+# noproxy selects the corresponding raw profile. To disable hybrid dialing:
+# dial_plan.hybrid_main_numbers = false
 #   "unlimited", "isdn_128k", "v90_56k", "v34_33k", "v34_28k", "v32_14k", "bell_9600"
 modem_profile = "unlimited"
 
@@ -173,85 +175,3 @@ name = "Lobsters"
 url = "https://lobste.rs/rss"
 category = "Computing"
 enabled = true
-
-# 11. Curated Per-Domain Routing & Directory Entries
-# Add `upstream_ip = "10.0.0.4"` or `upstream_ip = "10.0.0.4:8080"` to
-# connect to a backend IP and optional port. Use `[2001:db8::1]:8080` for IPv6
-# with a port. The requested hostname stays in HTTP Host and HTTPS SNI; the
-# optional backend port changes the connection destination, not the Host header.
-# For domain-to-domain mapping use `mode = "map"` and
-# `target_domain = "xf1re.com"` on the xfire.com rule. The browser remains on
-# xfire.com; matching subdomains map to matching target subdomains. Optional
-# upstream_ip still controls the connection, while Host and TLS SNI use the
-# mapped target hostname. Supported links, redirects and cookie domains map back.
-# Add `docker_site = "phpnukesite.com"` to route the domain through that
-# Compose project under data/dockers/; omitted values auto-match a domain folder.
-[[domain_rules]]
-domain = "altavista.digital.com"
-mode = "wayback"
-era = "1997"
-category = "Portals & Search"
-title = "AltaVista Search Engine (Digital Equipment Corp.)"
-
-[[domain_rules]]
-domain = "www.microsoft.com"
-mode = "wayback"
-era = "1997"
-category = "Computers & Internet"
-title = "Microsoft Corporation (Windows 95 / IE 3.0 Era)"
-
-[[domain_rules]]
-domain = "www.apple.com"
-mode = "wayback"
-era = "1997"
-category = "Computers & Internet"
-title = "Apple Computer, Inc. (Mac OS 8 Era)"
-
-[[domain_rules]]
-domain = "www.3dfx.com"
-mode = "wayback"
-era = "1998"
-category = "Computers & Internet"
-title = "3dfx Interactive — Voodoo Graphics"
-
-[[domain_rules]]
-domain = "slashdot.org"
-mode = "wayback"
-era = "1999"
-category = "News & Media"
-title = "Slashdot 1999 Archive"
-
-[[domain_rules]]
-domain = "www.wired.com"
-mode = "wayback"
-era = "1997"
-category = "News & Media"
-title = "HotWired / Wired News (1997)"
-
-[[domain_rules]]
-domain = "www.spacejam.com"
-mode = "wayback"
-era = "1997"
-category = "Entertainment & Games"
-title = "Space Jam (1996 Warner Bros. Interactive Archive)"
-
-[[domain_rules]]
-domain = "www.idsoftware.com"
-mode = "wayback"
-era = "1997"
-category = "Entertainment & Games"
-title = "id Software — Quake & DOOM Headquarters"
-
-[[domain_rules]]
-domain = "www.winamp.com"
-mode = "wayback"
-era = "1999"
-category = "Entertainment & Games"
-title = "Nullsoft Winamp (1999)"
-
-[[domain_rules]]
-domain = "en.wikipedia.org"
-mode = "live"
-era = "2026"
-category = "Reference & Education"
-title = "Wikipedia (Browservice first, raw live fallback)"

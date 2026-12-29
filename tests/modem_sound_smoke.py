@@ -4,6 +4,7 @@
 A fake host audio player takes 1.2 seconds instead of requiring speakers; it
 also verifies that the file passed to it is the embedded WAV. Linux only.
 """
+import tomllib
 import http.client, json, os, pathlib, pty, select, socket, subprocess, sys, tempfile, termios, time, wave
 
 
@@ -82,7 +83,7 @@ with open(os.environ['SOUND_TEST_LOG'], 'a') as f: f.write('end\\n')
         before=log.read_text(errors='replace').count('virtual Hayes modem command port ready')
         settings['modem_dial_sound_enabled']=False;api(port,'POST','/_api/settings',settings);time.sleep(.6)
         assert log.read_text(errors='replace').count('virtual Hayes modem command port ready')==before
-        assert json.loads((root/'data/runtime_state.json').read_text())['modem_dial_sound_enabled'] is False
+        assert tomllib.loads(cfg.read_text())['modem_dial_sound_enabled'] is False
         legacy=dict(settings);legacy.pop('modem_dial_sound_enabled');api(port,'POST','/_api/settings',legacy)
         assert api(port,'GET','/_api/status')['settings']['modem_dial_sound_enabled'] is False
         restart_modem();start=time.monotonic();os.write(master,b'ATD42\r');read_until(master,b'CONNECT');assert time.monotonic()-start < 1.0 and markers()==['start','end']
