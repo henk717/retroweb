@@ -494,8 +494,22 @@ async fn handle_connection_with_egress(
                 (r, "ftp-proxy", redact_ftp_url(full_url), default_modem)
             }
             TargetKind::Origin { path_and_query } => {
+                // Direct ATA requests are public so remote adapters can resync.
+                // Credentialed profiles require an unguessable bearer path,
+                // which must never appear in the traffic log. The management
+                // API below remains LAN/admin-only. Never expose this endpoint
+                // through a guest's private transparent proxy listener.
+                if path_and_query.starts_with(crate::ata_provision::PROFILE_PREFIX) {
+                    let r = if !transparent_http {
+                        crate::ata_provision::serve(&state, path_and_query, &req, gateway_ip).await
+                    } else {
+                        HttpResponse::error_json(404, "Not Found", "No such resource")
+                            .with_header("Cache-Control", "no-store")
+                    };
+                    (r, "ata-provision", "/_ata/provision/[redacted].xml".into(), ModemProfile::Unlimited)
+                }
                 // Internal CA download/help is available without a trusted TLS connection.
-                if let Some(ca_resp) = try_serve_mitm_ca(&state, path_and_query) {
+                else if let Some(ca_resp) = try_serve_mitm_ca(&state, path_and_query) {
                     (
                         ca_resp,
                         "https-ca-download",
@@ -3888,6 +3902,55 @@ mod lan_gate_tests {
         ] {
             assert!(!peer_is_lan(peer), "should NOT be LAN: {peer}");
         }
+    }
+
+    #[tokio::test]
+    async fn ata_profiles_are_public_but_management_is_not() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("retroweb-ata-public-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.data_dir = dir.to_string_lossy().into_owned();
+        cfg.sip_server.accounts.clear();
+        let state = AppState::new(&cfg, reqwest::Client::new()).unwrap();
+
+        async fn external(state: &Arc<AppState>, request: &str) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let state = state.clone();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                // Exercise the real public-socket route without exposing a test
+                // listener to the Internet or needing another physical host.
+                handle_client_connection(stream, "203.0.113.42:12345".into(), state).await;
+            });
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            tokio::time::timeout(std::time::Duration::from_secs(5), client.read_to_end(&mut response)).await.unwrap().unwrap();
+            server.await.unwrap();
+            String::from_utf8_lossy(&response).into_owned()
+        }
+        let get = |path: &str| format!("GET {path} HTTP/1.0\r\nHost: ata.example.test:8080\r\nConnection: close\r\n\r\n");
+        let generic = crate::ata_provision::GENERIC_PROFILE;
+        let response = external(&state, &get(generic)).await;
+        assert!(response.starts_with("HTTP/1.0 200") && response.contains("<Proxy_1_ ua=\"na\">ata.example.test</Proxy_1_>"));
+        let token = crate::ata_provision::new_token().unwrap();
+        let private = format!("{}{token}.xml", crate::ata_provision::PROFILE_PREFIX);
+        {
+            let mut settings = state.settings.write().await;
+            settings.sip_server.accounts.push(crate::config::SipAccount { username: "test-ata".into(), password: "test-password".into(), realm: String::new() });
+            settings.ata_provision_tokens.insert("test-ata".into(), token.clone());
+        }
+        let response = external(&state, &get(&private)).await;
+        assert!(response.starts_with("HTTP/1.0 200") && response.contains("<Password_1_ ua=\"na\">test-password</Password_1_>"));
+        assert!(external(&state, &get(generic)).await.starts_with("HTTP/1.0 404"));
+        assert!(external(&state, &get(&format!("{}{}.xml", crate::ata_provision::PROFILE_PREFIX, "0".repeat(64)))).await.starts_with("HTTP/1.0 404"));
+        assert!(external(&state, "POST /_api/ata-provision HTTP/1.0\r\nHost: ata.example.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.starts_with("HTTP/1.0 404"));
+        assert!(state.recent_logs.read().await.iter().all(|entry| !entry.url.contains(&token)));
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

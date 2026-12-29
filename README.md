@@ -491,6 +491,49 @@ dial an otherwise unassigned number such as `345847` to reach extension 1.
 Known built-in and custom numbers are unaffected. A blank or unassigned
 fallback destination rejects the call; a fallback is followed only once.
 
+### Cisco SPA / Linksys PAP2T automatic Line 1 provisioning
+
+Open **Proxy & Vintage Setup → SIP Dial-Up Gateway**. Enable and save the SIP
+server. The shared XML profile is intended for SPA112, PAP2T and compatible
+Cisco/Linksys flat-profile ATA firmware; no specific model or firmware is
+required by the endpoint.
+
+- **No adapter accounts:** choose **Generic Line 1 provisioning URL**, or use
+  `http://<retroweb-host>:8080/_ata/provision/default.xml` (substitute your
+  actual HTTP port). This creates an anonymous `retroweb` SIP user and blank
+  password; the generic profile becomes unavailable when any account exists.
+- **Saved adapter account:** configure the Studio admin password, save an
+  adapter account, then click **Provision Line 1** next to it. Copy the complete
+  URL into an available provisioning Profile Rule on the ATA and request a
+  resync. The URL is reusable and private; it supplies the selected saved
+  username and password without putting them in the URL. **Rotate URL** issues
+  a replacement, and **Revoke URL** invalidates it. Removing an account also
+  revokes its link. Use separate usernames for multiple registered adapters.
+
+The profile derives its SIP server from the HTTP request's Host, not a
+hardcoded IP; it uses the configured SIP listen port, not the HTTP port. For
+HTTP/1.0 requests without Host it uses the local address of the connection.
+Only Line 1 fields are emitted: proxy/registration, account credentials and
+modem-friendly G.711 µ-law, no silence suppression or echo cancellation, no
+call waiting or three-way calling, and no fax-mode switching. Global settings,
+regional settings, the existing dial plan, provisioning rules and Line 2 are
+not included. If another provider provisions the ATA, use a separate profile
+rule if supported; do not overwrite that provider's rule. Check that the
+existing Line 1 dial plan permits RetroWeb's internal extensions.
+
+Profiles can be retrieved by remote ATAs as well as LAN devices. Creating,
+rotating and revoking private URLs requires an authenticated LAN operator.
+Each private URL contains a cryptographically random 256-bit capability;
+anyone with that URL can retrieve its SIP account password. Use HTTPS through
+an existing TLS reverse proxy if the ATA supports it, or a trusted VPN/network;
+plain HTTP exposes the URL and password to anyone able to observe the traffic.
+Never publish the URL; keep reverse-proxy access logs private or redact this
+path there as well. The token is stored in `config.toml`, is omitted from
+status responses and is redacted from RetroWeb's request log. The generic
+profile contains no account secrets. Actual ATA model/firmware handling of
+individual fields may vary; unrecognized fields should not be necessary for
+the core SIP profile.
+
 ### SIP modem speeds
 
 **Automatic** detects RetroWeb Native and then offers V.92 (up to 56,000

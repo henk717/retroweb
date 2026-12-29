@@ -741,6 +741,13 @@ const STUDIO_HTML: &str = concat!(r##"<!DOCTYPE html>
           <div class="bevel-in" style="max-height:110px;overflow:auto;margin:4px 0;">
             <table class="win-table"><thead><tr><th>User</th><th>Password</th><th>Action</th></tr></thead><tbody id="sipAccountsBody"></tbody></table>
           </div>
+          <div style="font-size:11px;margin:4px 0;">Cisco SPA / Linksys PAP2T provisioning: select a saved account below, or use the generic profile when no accounts are configured. The XML sets only Line 1. Keep private links secret.</div>
+          <div id="ataGenericProfile" style="display:none;margin:4px 0;"><button class="win-btn" onclick="showAtaProfile('/_ata/provision/default.xml')">Generic Line 1 provisioning URL</button></div>
+          <div class="bevel-in" id="ataProfileBox" style="display:none;padding:6px;margin:4px 0;">
+            <label>ATA Profile Rule (copy into the adapter)<br><input id="ataProfileUrl" type="text" readonly autocomplete="off" style="width:100%;" onclick="this.select()"></label>
+            <div style="font-size:11px;margin:3px 0;">Private URLs can be used remotely; treat them like passwords. Plain HTTP is unencrypted, so use HTTPS or a trusted network/VPN. Enable the SIP server before dialing.</div>
+            <button type="button" class="win-btn" onclick="document.getElementById('ataProfileBox').style.display='none';document.getElementById('ataProfileUrl').value=''">Close</button>
+          </div>
           <div style="display:flex;gap:6px;align-items:end;flex-wrap:wrap;">
             <label>User<br><input id="sipAccountUser" type="text" maxlength="120" style="width:150px;"></label>
             <label>Password<br><input id="sipAccountPass" type="text" maxlength="256" style="width:150px;"></label>
@@ -1883,8 +1890,34 @@ function loadSipControls(st) {
 function renderSipAccounts(accounts) {
   const body = document.getElementById('sipAccountsBody');
   body.innerHTML = accounts.length ? accounts.map((a, i) =>
-    `<tr><td>${esc(a.username)}</td><td>${a.password ? '••••' : ''}</td><td><button class="win-btn" onclick="deleteSipAccount(${i})">Delete</button></td></tr>`
+    `<tr><td>${esc(a.username)}</td><td>${a.password ? '••••' : ''}</td><td><button class="win-btn" onclick="ataProfile(${i}, 'get')">Provision Line 1</button> <button class="win-btn" onclick="ataProfile(${i}, 'rotate')">Rotate URL</button> <button class="win-btn" onclick="ataProfile(${i}, 'revoke')">Revoke URL</button> <button class="win-btn" onclick="deleteSipAccount(${i})">Delete</button></td></tr>`
   ).join('') : '<tr><td colspan="3">No accounts configured: every adapter may connect.</td></tr>';
+  document.getElementById('ataGenericProfile').style.display = accounts.length ? 'none' : '';
+}
+
+function showAtaProfile(path) {
+  const field = document.getElementById('ataProfileUrl');
+  field.value = new URL(path, window.location.origin).href;
+  document.getElementById('ataProfileBox').style.display = '';
+  field.focus(); field.select();
+}
+
+async function ataProfile(index, action) {
+  const account = appStatus?.settings?.sip_server?.accounts?.[index];
+  if (!account) return;
+  if (action !== 'get' && !confirm('This invalidates the existing provisioning URL. Continue?')) return;
+  try {
+    const res = await fetch('/_api/ata-provision', {method:'POST', headers:apiHeaders(),
+      body:JSON.stringify({username:account.username, action})});
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Provisioning request failed');
+    if (data.path) showAtaProfile(data.path);
+    else {
+      document.getElementById('ataProfileBox').style.display = 'none';
+      document.getElementById('ataProfileUrl').value = '';
+      showToast('Provisioning URL revoked');
+    }
+  } catch (e) { showToast(e.message); }
 }
 
 function addSipAccount() {
@@ -2484,6 +2517,30 @@ pub async fn handle_web_ui_or_api(
             if let Err(e) = state.persist_settings().await { return HttpResponse::error_json(500, "Internal Server Error", format!("Could not save phone numbers: {e}")); }
             HttpResponse::json(&serde_json::json!({ "ok": true }))
         }
+        ("POST", "/_api/ata-provision") => {
+            // Profiles contain the saved SIP password. Issue links only to an
+            // authenticated LAN operator, not to an unauthenticated status client.
+            if state.admin_password().is_empty() {
+                return HttpResponse::error_json(403, "Forbidden", "Set an admin password before issuing private ATA provisioning URLs");
+            }
+            if let Err(resp) = check_admin_auth(state, req) { return resp; }
+            #[derive(Deserialize)]
+            struct Request { username: String, action: String }
+            let Ok(inc) = serde_json::from_slice::<Request>(&req.body) else {
+                return HttpResponse::error_json(400, "Bad Request", "Expected adapter username and action");
+            };
+            if !matches!(inc.action.as_str(), "get" | "rotate" | "revoke") || inc.username.trim().is_empty() {
+                return HttpResponse::error_json(400, "Bad Request", "Invalid ATA provisioning request");
+            }
+            if state.settings.read().await.sip_server.accounts.iter().filter(|a| a.username.trim() == inc.username.trim()).count() != 1 {
+                return HttpResponse::error_json(400, "Bad Request", "Select a unique saved adapter account (save SIP settings first)");
+            }
+            match state.update_ata_provision_token(inc.username.trim(), &inc.action).await {
+                Ok(token) => HttpResponse::json(&serde_json::json!({"ok": true, "path": token.map(|t| format!("{}{t}.xml", crate::ata_provision::PROFILE_PREFIX))}))
+                    .with_header("Cache-Control", "no-store, private"),
+                Err(_) => HttpResponse::error_json(500, "Internal Server Error", "Could not save ATA provisioning settings"),
+            }
+        }
         ("POST", "/_api/admin-token") => {
             // Being unlocked is enough: reaching this already proved the caller
             // holds the current password. With none configured yet, the LAN
@@ -2769,6 +2826,9 @@ pub async fn handle_web_ui_or_api(
                         }
                     }
                     cur.sip_server = sip_server;
+                    // Removing an account permanently invalidates its old link.
+                    let users: std::collections::HashSet<String> = cur.sip_server.accounts.iter().map(|a| a.username.trim().chars().take(120).collect()).collect();
+                    cur.ata_provision_tokens.retain(|username, _| users.contains(username));
                 }
                 if let Some(lines) = inc.sip_lines {
                     let lines: Vec<crate::config::SipLineSettings> = lines
@@ -2988,6 +3048,7 @@ fn redact_settings(settings: &mut crate::config::RuntimeSettings) {
     // The admin password never travels to a browser, not even an unlocked one:
     // /_api/status already says whether one is set through auth_required.
     settings.admin_token_override = None;
+    settings.ata_provision_tokens.clear();
     for route in &mut settings.modem_custom_dials {
         route.sip_trunk.password.clear();
     }

@@ -25,6 +25,7 @@ mod aim_wire;
 mod aim_server;
 mod aim_sync;
 mod ape_net;
+mod ata_provision;
 mod bbs;
 mod browservice;
 mod browservice_ppp_delta;

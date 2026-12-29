@@ -647,6 +647,9 @@ pub struct RuntimeSettings {
     /// The inbound SIP server that answers modem calls.
     #[serde(default)]
     pub sip_server: SipServerSettings,
+    /// Private, revocable per-account ATA provisioning URL capabilities.
+    #[serde(default)]
+    pub(crate) ata_provision_tokens: BTreeMap<String, String>,
     /// The external SIP lines: accounts on provider servers that become a
     /// real modem on the number each is attached to.
     #[serde(default)]
@@ -941,6 +944,35 @@ impl AppState {
         Ok(())
     }
 
+    /// Create/reuse or revoke a private ATA URL only for a saved SIP account.
+    /// Keep it out of the SIP service key so issuing a URL cannot drop calls.
+    pub(crate) async fn update_ata_provision_token(&self, username: &str, action: &str) -> Result<Option<String>> {
+        let _writer = self.config_write_lock.lock().await;
+        let mut current = self.settings.write().await;
+        let matches = current.sip_server.accounts.iter().filter(|a| a.username.trim() == username).count();
+        anyhow::ensure!(!username.is_empty() && matches == 1, "Select a unique saved SIP adapter account first");
+        let mut next = current.clone();
+        let result = match action {
+            "revoke" => { next.ata_provision_tokens.remove(username); None }
+            "get" => {
+                if let Some(token) = next.ata_provision_tokens.get(username) { return Ok(Some(token.clone())); }
+                let token = crate::ata_provision::new_token()?;
+                next.ata_provision_tokens.insert(username.into(), token.clone()); Some(token)
+            }
+            "rotate" => {
+                let token = crate::ata_provision::new_token()?;
+                next.ata_provision_tokens.insert(username.into(), token.clone()); Some(token)
+            }
+            _ => anyhow::bail!("Invalid ATA provisioning action"),
+        };
+        let path = self.config_path.clone().context("no configuration file selected")?;
+        let admin = self.admin_password();
+        let snapshot = next.clone();
+        tokio::task::spawn_blocking(move || save_config_settings(&path, &snapshot, &admin, false)).await??;
+        current.ata_provision_tokens = next.ata_provision_tokens;
+        Ok(result)
+    }
+
     pub async fn bump_hit_counter(&self, key: &str) -> u64 {
         let clean: String = key
             .chars()
@@ -994,7 +1026,9 @@ impl AppState {
             client,
             via: via.to_string(),
             method: method.to_string(),
-            url,
+            url: if url.contains(crate::ata_provision::PROFILE_PREFIX) {
+                "/_ata/provision/[redacted].xml".into()
+            } else { url },
             source: source.to_string(),
             status,
             bytes,
