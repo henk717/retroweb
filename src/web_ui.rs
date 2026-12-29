@@ -30,7 +30,7 @@ fn default_https_sslv3_enabled() -> bool {
     true
 }
 
-const STUDIO_HTML: &str = r##"<!DOCTYPE html>
+const STUDIO_HTML: &str = concat!(r##"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -258,7 +258,7 @@ const STUDIO_HTML: &str = r##"<!DOCTYPE html>
 <div class="app-shell bevel-out">
   <div class="titlebar">
     <div class="titlebar-left">
-      <span>🌐 RetroWeb v0.3 — 1990s Proxy, SMTP/POP3/IMAP Mail, Browservice :88 &amp; Portal Studio</span>
+      <span>🌐 RetroWeb v"##, env!("CARGO_PKG_VERSION"), r##" — 1990s Proxy, SMTP/POP3/IMAP Mail, Browservice :88 &amp; Portal Studio</span>
       <span class="title-pill" id="hostOsBadge">Cosmopolitan APE</span>
     </div>
     <div style="display:flex;align-items:center;gap:8px;">
@@ -2201,7 +2201,7 @@ refreshStatus();
 </script>
 </body>
 </html>
-"##;
+"##);
 
 #[derive(Deserialize)]
 struct SaveFilePayload {

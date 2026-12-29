@@ -2561,7 +2561,7 @@ async fn fetch_raw_live_site_with_ip(
         (&https_url, &http_url, 12)
     };
     let send = |client: reqwest::Client, url: &str, seconds| client
-        .get(url).header("User-Agent", "RetroWeb/0.3 raw live passthrough")
+        .get(url).header("User-Agent", concat!("RetroWeb/", env!("CARGO_PKG_VERSION"), " raw live passthrough"))
         .timeout(Duration::from_secs(seconds));
     let builder = || crate::ape_net::http_client_builder()
         .connect_timeout(Duration::from_secs(8))

@@ -578,11 +578,12 @@ async fn write_http_response_impl<W: AsyncWrite + Unpin>(
         };
         let mut head = format!(
             "{proto} {} {}\r\n\
-Server: RetroWeb/0.3 (Cosmopolitan-APE)\r\n\
+Server: RetroWeb/{version} (Cosmopolitan-APE)\r\n\
 Content-Type: {}\r\n\
 Connection: close\r\n{proxy_connection}\
 X-RetroWeb-Source: {}\r\n",
             resp.status, resp.reason, resp.content_type, resp.source_tag,
+            version = env!("CARGO_PKG_VERSION"),
         );
         if let Some(cl) = exact_len {
             head.push_str(&format!("Content-Length: {cl}\r\n"));
@@ -714,7 +715,7 @@ X-RetroWeb-Source: {}\r\n",
 
     let mut head = format!(
         "{proto} {} {}\r\n\
-Server: RetroWeb/0.3 (Cosmopolitan-APE)\r\n\
+Server: RetroWeb/{version} (Cosmopolitan-APE)\r\n\
 Content-Type: {}\r\n\
 Content-Length: {}\r\n\
 {conn_hdr}\
@@ -724,6 +725,7 @@ X-RetroWeb-Source: {}\r\n",
         resp.content_type,
         wire_length,
         resp.source_tag,
+        version = env!("CARGO_PKG_VERSION"),
     );
 
     for (k, v) in &resp.extra_headers {

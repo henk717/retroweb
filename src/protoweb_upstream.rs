@@ -856,7 +856,7 @@ pub(crate) async fn search_comet(proxy: &str, query: &str, timeout_secs: u64) ->
     let work = async {
         let mut socket = TcpStream::connect(proxy.trim()).await.ok()?;
         let q: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
-        let req = format!("GET http://search.inode.com/cgi-bin/search.cgi?q={q}&r=20&f=tf HTTP/1.0\r\nHost: search.inode.com\r\nUser-Agent: RetroWeb/0.2\r\nAccept: text/plain\r\nConnection: close\r\n\r\n");
+        let req = format!("GET http://search.inode.com/cgi-bin/search.cgi?q={q}&r=20&f=tf HTTP/1.0\r\nHost: search.inode.com\r\nUser-Agent: RetroWeb/{version}\r\nAccept: text/plain\r\nConnection: close\r\n\r\n", version = env!("CARGO_PKG_VERSION"));
         socket.write_all(req.as_bytes()).await.ok()?;
         let mut raw = Vec::new();
         let mut buf = [0u8; 8192];

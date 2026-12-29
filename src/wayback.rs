@@ -194,7 +194,7 @@ async fn fetch_replay(client:&reqwest::Client,origin:&str,target_url:&str,era_ts
     let mut visited=std::collections::HashSet::new();
     for _ in 0..10 {
         if !visited.insert(next.clone()) {anyhow::bail!("Wayback redirect loop");}
-        let resp=client.get(&next).header("User-Agent","RetroWeb/0.2 (+self-hosted-retro-archive)").send().await?;
+        let resp=client.get(&next).header("User-Agent",concat!("RetroWeb/", env!("CARGO_PKG_VERSION"), " (+self-hosted-retro-archive)")).send().await?;
         let status=resp.status().as_u16();
         if status==404 || status==429 || status>=500 {return Ok(None);}
         let response_url=resp.url().clone();
@@ -263,7 +263,7 @@ pub async fn scan_cdx_snapshots(
     let resp = state
         .http_client
         .get(&cdx_url)
-        .header("User-Agent", "RetroWeb/0.2 (+self-hosted-retro-archive)")
+        .header("User-Agent", concat!("RetroWeb/", env!("CARGO_PKG_VERSION"), " (+self-hosted-retro-archive)"))
         .send()
         .await?;
 

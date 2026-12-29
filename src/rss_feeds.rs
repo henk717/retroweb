@@ -291,7 +291,7 @@ async fn fetch_single_feed(
         .get(&src.url)
         .header(
             "User-Agent",
-            "RetroWeb/0.2 (+self-hosted-retro-rss-aggregator)",
+            concat!("RetroWeb/", env!("CARGO_PKG_VERSION"), " (+self-hosted-retro-rss-aggregator)"),
         )
         .header(
             "Accept",
@@ -523,7 +523,7 @@ pub async fn get_or_fetch_article_paragraphs(
         .get(&https_url)
         .header(
             "User-Agent",
-            "Mozilla/5.0 (compatible; RetroWeb/0.2; Vintage-News-Reader)",
+            concat!("Mozilla/5.0 (compatible; RetroWeb/", env!("CARGO_PKG_VERSION"), "; Vintage-News-Reader)"),
         )
         .timeout(Duration::from_secs(5))
         .send()

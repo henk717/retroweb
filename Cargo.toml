@@ -1,6 +1,6 @@
 [package]
 name = "retroweb"
-version = "0.3.0"
+version = "0.5.0"
 edition = "2021"
 description = "RetroWeb — Self-hostable 1990s HTTP/FTP proxy (:8080), Browservice (:88), SMTP/POP3/IMAP4 + Hotmail/AOL/Prodigy/MindSpring webmail, startpage & RSS news studio — single-file Cosmopolitan APE."
 license = "MIT OR Apache-2.0"

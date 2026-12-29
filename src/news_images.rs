@@ -54,7 +54,7 @@ async fn fetch(url: &str) -> anyhow::Result<Vec<u8>> {
     // redirects, DNS rebinding, and image metadata acting as an SSRF proxy.
     let client=crate::ape_net::http_client_builder().no_proxy().redirect(reqwest::redirect::Policy::none())
         .resolve_to_addrs(host,&addrs).timeout(Duration::from_secs(8)).build()?;
-    let response=client.get(parsed).header("User-Agent","RetroWeb/0.3 RSS image reader").send().await?;
+    let response=client.get(parsed).header("User-Agent",concat!("RetroWeb/", env!("CARGO_PKG_VERSION"), " RSS image reader")).send().await?;
     if !response.status().is_success() { anyhow::bail!("image HTTP failure"); }
     if response.content_length().is_some_and(|n| n>3_000_000) { anyhow::bail!("image too large"); }
     let mut body=Vec::new(); let mut stream=response.bytes_stream();

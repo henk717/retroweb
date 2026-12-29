@@ -1777,7 +1777,7 @@ async fn search_wikipedia(state: &AppState, query: &str, mode: LinkMode) -> Vec<
     if let Ok(resp) = state
         .http_client
         .get(&api_url)
-        .header("User-Agent", "RetroWeb/0.2 (+retro-search)")
+        .header("User-Agent", concat!("RetroWeb/", env!("CARGO_PKG_VERSION"), " (+retro-search)"))
         .timeout(Duration::from_secs(5))
         .send()
         .await
@@ -2178,7 +2178,7 @@ async fn render_status_page(
 <body bgcolor="#C0C0C0" text="#000000" link="#000080" vlink="#551A8B">
 <center>
 <table width="620" border="2" cellpadding="8" cellspacing="0" bgcolor="#FFFFFF">
-<tr bgcolor="#000080"><td><font face="Arial, Helvetica" size="4" color="#FFFFFF"><b>RetroWeb v0.2 -- Cosmopolitan APE Proxy Diagnostics</b></font></td></tr>
+<tr bgcolor="#000080"><td><font face="Arial, Helvetica" size="4" color="#FFFFFF"><b>RetroWeb v{version} -- Cosmopolitan APE Proxy Diagnostics</b></font></td></tr>
 <tr><td>
 <font face="Arial, Helvetica" size="2">
 <table width="100%" border="1" cellpadding="4" cellspacing="0">
@@ -2199,6 +2199,7 @@ async fn render_status_page(
 </td></tr></table>
 {bar}
 </center></body></html>"##,
+        version = env!("CARGO_PKG_VERSION"),
         client = html_escape(client_addr),
         ua = html_escape(ua),
         modem = settings.modem_profile,

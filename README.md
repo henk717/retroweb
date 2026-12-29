@@ -1,4 +1,8 @@
-# RetroWeb v0.3 (`bin/retroweb.com`)
+# RetroWeb (`bin/retroweb.com`)
+
+The application version is defined in `Cargo.toml` (`[package].version`) and
+used automatically by the executable, web pages and protocol headers. For a
+release bump, update that version and regenerate `Cargo.lock` with Cargo.
 
 **RetroWeb** is a self-hostable 1990s HTTP/FTP forward proxy (`:8080`), **Browservice** live server-side viewport proxy (`:88`), **SMTP / POP3 / IMAP4rev1** mail server + authentic 1998 Webmail suite (**MSN Hotmail**, **AOL NetMail**, **Prodigy Mail**, **MindSpring PostOffice**), classic 1990s startpage emulator, live RSS/Atom/JSON news wire, upstream **ProtoWeb** + **Wayback Machine** hybrid pipeline, and **Dynamic Legacy Website Simulation Framework** — compiled as a **single-file polyglot Cosmopolitan Actually Portable Executable (`bin/retroweb.com`)** powered by [`rust-ape`](https://github.com/starccy/rust-ape).
 

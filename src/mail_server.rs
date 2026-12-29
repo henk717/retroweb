@@ -556,9 +556,10 @@ Date: {date_rfc}\r\n\
 Message-ID: {msg_id}\r\n\
 MIME-Version: 1.0\r\n\
 Content-Type: text/plain; charset=\"iso-8859-1\"\r\n\
-X-Mailer: RetroWeb Mail Gateway 0.3\r\n\r\n\
+X-Mailer: RetroWeb Mail Gateway {version}\r\n\r\n\
 {}\r\n",
-                normalize_crlf(body_text)
+                normalize_crlf(body_text),
+                version = env!("CARGO_PKG_VERSION"),
             )
         });
 

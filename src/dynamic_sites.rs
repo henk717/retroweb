@@ -160,7 +160,7 @@ impl DataFeedCache {
         let disk_path = self.disk_file_for(cache_key);
         match client
             .get(url)
-            .header("User-Agent", "RetroWeb/0.3 (+dynamic-legacy-adapter)")
+            .header("User-Agent", concat!("RetroWeb/", env!("CARGO_PKG_VERSION"), " (+dynamic-legacy-adapter)"))
             .timeout(Duration::from_secs(8))
             .send()
             .await
