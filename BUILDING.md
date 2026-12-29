@@ -70,7 +70,7 @@ binutils 2.44 and `62e3a89c…` on gcc 13.3 / binutils 2.42, both 9,667 bytes).
 The DOSEMU2 and arcade hooks need, on a Debian/Ubuntu host:
 
 ```bash
-sudo apt-get install -y autoconf automake bison flex gawk nasm patch unzip tar
+sudo apt-get install -y autoconf automake bison flex gawk nasm patch unzip tar pkg-config
 ```
 
 `configure` aborts without `gawk` ("Install gawk and retry"), and the recorded
@@ -81,6 +81,42 @@ a freshly built companion also needs its DOSEMU2 data paths installed before it
 runs (`ERROR: dosemu2 commands not found at /usr/local/share/dosemu/...`
 otherwise). `tools/dosemu/build-ape.sh --status` prints what you are holding, and
 a rebuild records `REBUILT-BY-THIS-HOST.txt` beside it, which is gitignored.
+
+### ARM64 startup on Raspberry Pi
+
+The pinned Cosmopolitan 4.0.2 runtime has an AArch64 `sigsetjmp` bug: it
+stores the callee-saved `x19` register at byte 192 of the jump buffer, where
+`__sigsetjmp_tail` writes the signal mask. OpenSSL probes optional ARM crypto
+instructions during process startup. On CPUs lacking PMULL (including Raspberry
+Pi 3/4), the resulting SIGILL and `siglongjmp` corrupt `x19`, causing a
+segmentation fault even for `--version`.
+
+RetroWeb links a corrected `sigsetjmp` implementation from
+`src/ape_aarch64_sigsetjmp.S` only for the ARM64 rust-ape target. This retains
+Cosmopolitan's existing signal-mask and jump logic and keeps native and x86-64
+builds unchanged. Remove the override when upgrading to a Cosmopolitan release
+with the corrected jump-buffer layout.
+
+To test the fix on an ARM64 Linux device, build the release, copy
+`bin/retroweb.com` to that device, and run:
+
+```sh
+./retroweb.com --version
+./retroweb.com --help
+```
+
+The focused register/signal-mask regression can also be cross-compiled with
+this same SDK, then copied to and executed on the ARM64 device:
+
+```sh
+SDK="${RUST_APE_HOME:-$HOME/.cache/retroweb-rust-ape-0e2d0a89f4c0}"
+"$SDK/vendor/cosmocc/bin/aarch64-unknown-cosmo-cc" -O2 \
+    tests/ape_arm64_sigsetjmp.c src/ape_aarch64_sigsetjmp.S \
+    -o /tmp/ape_arm64_sigsetjmp.com
+```
+
+On an ARM64 device it must return zero and print `PASS`. Omitting the assembly
+file reproduces the bad register restoration in the pinned runtime.
 
 ### Compile-checking the APE code paths
 

@@ -7,6 +7,11 @@
 //! Compiles as both a native Rust binary and a single-file polyglot Cosmopolitan APE
 //! (`bin/retroweb.com`) running unmodified on Linux, macOS, and Windows across `x86_64` & `arm64`.
 
+// Work around the pinned Cosmopolitan 4.0.2 ARM64 sigsetjmp register/mask
+// overlap. This is needed before main (OpenSSL CPU feature detection).
+#[cfg(all(feature = "ape", target_arch = "aarch64", rust_ape_shim))]
+core::arch::global_asm!(include_str!("ape_aarch64_sigsetjmp.S"));
+
 mod xfire_auth;
 mod xfire_server;
 mod xfire_local;

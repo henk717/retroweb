@@ -159,6 +159,7 @@ fn run(cmd: &mut Command, what: &str) {
     if !status.success() { panic!("{what} failed with {status}"); }
 }
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(rust_ape_shim)");
     if env::var_os("CARGO_FEATURE_DOSEMU_DOORS").is_some() { ensure_arcade_asset(); }
     bundle_modem_dsp();
     if env::var_os("CARGO_FEATURE_DOSEMU_DOORS").is_some() { bundle_dosemu(); }
