@@ -138,17 +138,29 @@ rss_refresh_minutes = 15
 name = "Hacker News"
 url = "https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=15"
 category = "Technology"
-enabled = true
+enabled = false
 
 [[rss_feeds]]
-name = "BBC World News"
-url = "https://feeds.bbci.co.uk/news/world/rss.xml"
+name = "AllSides"
+url = "https://www.allsides.com/rss/news"
 category = "World & Top Stories"
 enabled = true
 
 [[rss_feeds]]
-name = "NPR Top Headlines"
-url = "https://feeds.npr.org/1001/rss.xml"
+name = "Google"
+url = "https://news.google.com/rss"
+category = "World & Top Stories"
+enabled = true
+
+[[rss_feeds]]
+name = "Yahoo"
+url = "https://news.yahoo.com/rss"
+category = "World & Top Stories"
+enabled = true
+
+[[rss_feeds]]
+name = "RealClearPolitics"
+url = "https://www.realclearpolitics.com/index.xmll"
 category = "U.S. & World"
 enabled = true
 
@@ -165,8 +177,8 @@ category = "Sci-Tech & Retro"
 enabled = true
 
 [[rss_feeds]]
-name = "Ars Technica"
-url = "https://feeds.arstechnica.com/arstechnica/index"
+name = "Techmeme"
+url = "https://www.techmeme.com/feed.xml"
 category = "Technology"
 enabled = true
 
