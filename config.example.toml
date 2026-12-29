@@ -165,7 +165,7 @@ enabled = true
 
 [[rss_feeds]]
 name = "RealClearPolitics"
-url = "https://www.realclearpolitics.com/index.xmll"
+url = "https://www.realclearpolitics.com/index.xml"
 category = "U.S. & World"
 enabled = true
 
