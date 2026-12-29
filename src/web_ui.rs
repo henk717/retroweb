@@ -741,8 +741,15 @@ const STUDIO_HTML: &str = concat!(r##"<!DOCTYPE html>
           <div class="bevel-in" style="max-height:110px;overflow:auto;margin:4px 0;">
             <table class="win-table"><thead><tr><th>User</th><th>Password</th><th>Action</th></tr></thead><tbody id="sipAccountsBody"></tbody></table>
           </div>
-          <div style="font-size:11px;margin:4px 0;">Cisco SPA / Linksys PAP2T provisioning: select a saved account below, or use the generic profile when no accounts are configured. The XML sets only Line 1. Keep private links secret.</div>
-          <div id="ataGenericProfile" style="display:none;margin:4px 0;"><button class="win-btn" onclick="showAtaProfile('/_ata/provision/default.xml')">Generic Line 1 provisioning URL</button></div>
+          <div style="font-size:11px;margin:4px 0;">Cisco SPA / Linksys PAP2T: use Provision Line 1 for automatic setup, or Recommended settings for manual setup on any ATA. The XML sets only Line 1. Keep private links secret.</div>
+          <div id="ataGenericProfile" style="display:none;margin:4px 0;"><button class="win-btn" onclick="showAtaProfile('/_ata/provision/default.xml')">Generic Line 1 provisioning URL</button> <button class="win-btn" onclick="showAtaRecommendedSettings()">Recommended settings</button></div>
+          <div class="bevel-in" id="ataRecommendedBox" style="display:none;padding:6px;margin:4px 0;">
+            <h4 style="margin:0 0 4px;">Recommended ATA settings (manual setup)</h4>
+            <div style="font-size:11px;margin:4px 0;">Apply these to the line connected to your modem. Names vary by model; use the equivalent settings where available. Values reflect the saved RetroWeb SIP settings. Save changes and reopen this guide to update them.</div>
+            <table class="win-table"><thead><tr><th>Setting</th><th>Recommended value</th></tr></thead><tbody id="ataRecommendedBody"></tbody></table>
+            <div style="font-size:11px;margin:4px 0;">Use a higher jitter buffer if latency varies or the modem drops carrier. The dial plan shown uses Cisco/Linksys syntax; on other ATAs use the equivalent digit-passing rule. Do not change unrelated lines.</div>
+            <button type="button" class="win-btn" onclick="closeAtaRecommendedSettings()">Close</button>
+          </div>
           <div class="bevel-in" id="ataProfileBox" style="display:none;padding:6px;margin:4px 0;">
             <label>ATA Profile Rule (copy into the adapter)<br><input id="ataProfileUrl" type="text" readonly autocomplete="off" style="width:100%;" onclick="this.select()"></label>
             <div style="font-size:11px;margin:3px 0;">Private URLs can be used remotely; treat them like passwords. Plain HTTP is unencrypted, so use HTTPS or a trusted network/VPN. Enable the SIP server before dialing.</div>
@@ -1890,9 +1897,56 @@ function loadSipControls(st) {
 function renderSipAccounts(accounts) {
   const body = document.getElementById('sipAccountsBody');
   body.innerHTML = accounts.length ? accounts.map((a, i) =>
-    `<tr><td>${esc(a.username)}</td><td>${a.password ? '••••' : ''}</td><td><button class="win-btn" onclick="ataProfile(${i}, 'get')">Provision Line 1</button> <button class="win-btn" onclick="ataProfile(${i}, 'rotate')">Rotate URL</button> <button class="win-btn" onclick="ataProfile(${i}, 'revoke')">Revoke URL</button> <button class="win-btn" onclick="deleteSipAccount(${i})">Delete</button></td></tr>`
+    `<tr><td>${esc(a.username)}</td><td>${a.password ? '••••' : ''}</td><td><button class="win-btn" onclick="ataProfile(${i}, 'get')">Provision Line 1</button> <button class="win-btn" onclick="showAtaRecommendedSettings(${i})">Recommended settings</button> <button class="win-btn" onclick="ataProfile(${i}, 'rotate')">Rotate URL</button> <button class="win-btn" onclick="ataProfile(${i}, 'revoke')">Revoke URL</button> <button class="win-btn" onclick="deleteSipAccount(${i})">Delete</button></td></tr>`
   ).join('') : '<tr><td colspan="3">No accounts configured: every adapter may connect.</td></tr>';
   document.getElementById('ataGenericProfile').style.display = accounts.length ? 'none' : '';
+  closeAtaRecommendedSettings();
+}
+
+function ataRecommendedSettings(account, host, bindAddress, alaw) {
+  const port = Number(String(bindAddress || '0.0.0.0:5060').split(':').pop());
+  const sipPort = Number.isInteger(port) && port > 0 && port <= 65535 ? String(port) : 'Set a fixed SIP listen port first';
+  const primary = alaw ? 'G.711a (A-law / PCMA)' : 'G.711u (µ-law / PCMU)';
+  const secondary = alaw ? 'G.711u (µ-law / PCMU)' : 'G.711a (A-law / PCMA)';
+  return [
+    ['SIP Proxy / Registrar / Server', host],
+    ['SIP server port', sipPort],
+    ['SIP transport', 'UDP'],
+    ['Register', 'Yes'],
+    ['Make Call Without Reg', 'No'],
+    ['NAT Mapping Enable / NAT Keep Alive Enable', 'Yes / Yes'],
+    ['User ID / Auth ID (if separate)', account ? account.username : 'Any (e.g. retroweb)'],
+    ['Password', account ? 'Use the password configured for this account (not displayed)' : 'Any, or leave blank'],
+    ['Preferred Codec', primary],
+    ['Second Preferred Codec', secondary],
+    ['Use Pref Codec Only', 'Yes'],
+    ['Silence Supp Enable', 'No'],
+    ['Echo Canc Enable / Echo Canc Adapt Enable / Echo Supp Enable', 'No / No / No'],
+    ['FAX CED Detect Enable / FAX CNG Detect Enable', 'No / No'],
+    ['FAX Passthru Method', 'None'],
+    ['FAX Process NSE', 'No (or select None for fax passthrough)'],
+    ['Modem Line', 'Yes'],
+    ['Network Jitter Level', 'High, Very High or Extremely High (depending on distance / network quality)'],
+    ['Call Waiting Serv', 'No'],
+    ['Dial Plan', '(x0.)'],
+  ];
+}
+
+function showAtaRecommendedSettings(index) {
+  const settings = appStatus?.settings || {};
+  const sip = settings.sip_server || {};
+  const accounts = sip.accounts || [];
+  const account = index === undefined ? null : accounts[index];
+  if ((index === undefined && accounts.length) || (index !== undefined && !account)) return;
+  const rows = ataRecommendedSettings(account, window.location.hostname, sip.bind_address, !!settings.modem_dsp?.alaw);
+  document.getElementById('ataRecommendedBody').innerHTML = rows.map(([label, value]) =>
+    `<tr><td>${esc(label)}</td><td>${esc(value)}</td></tr>`).join('');
+  document.getElementById('ataRecommendedBox').style.display = '';
+}
+
+function closeAtaRecommendedSettings() {
+  document.getElementById('ataRecommendedBox').style.display = 'none';
+  document.getElementById('ataRecommendedBody').innerHTML = '';
 }
 
 function showAtaProfile(path) {

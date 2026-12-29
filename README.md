@@ -510,6 +510,15 @@ required by the endpoint.
   a replacement, and **Revoke URL** invalidates it. Removing an account also
   revokes its link. Use separate usernames for multiple registered adapters.
 
+For other ATA models, click **Recommended settings** next to the saved adapter
+account, or beside the generic provisioning button if no accounts are set.
+The guide lists the current host and SIP port, account username (use the password
+already configured; it is not exposed by the status API), the preferred G.711
+law based on the saved modem DSP setting, and recommended NAT, echo, fax, jitter,
+modem, call-waiting and dial-plan settings. Apply these manually to the modem
+line only. The `(x0.)` dial plan is Cisco/Linksys syntax; other ATAs may use a
+different syntax for the equivalent digit-passing rule.
+
 The profile derives its SIP server from the HTTP request's Host, not a
 hardcoded IP; it uses the configured SIP listen port, not the HTTP port. For
 HTTP/1.0 requests without Host it uses the local address of the connection.
