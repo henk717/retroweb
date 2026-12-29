@@ -35,6 +35,7 @@ const expected = {
   'FAX CED Detect Enable / FAX CNG Detect Enable': 'No / No', 'FAX Passthru Method': 'None',
   'FAX Process NSE': 'No (or select None for fax passthrough)', 'Modem Line': 'Yes',
   'Network Jitter Level': 'High, Very High or Extremely High (depending on distance / network quality)',
+  'Jitter Buffer Adjustment (adaptive jitter buffer)': 'No (fixed buffer)',
   'Call Waiting Serv': 'No', 'Dial Plan': '(xx.)',
 };
 const rows = Object.fromEntries(sandbox.ataRecommendedSettings(null, 'localhost', '0.0.0.0:5060', false));

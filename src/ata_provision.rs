@@ -69,6 +69,9 @@ fn render_profile(proxy: &str, account: &SipAccount) -> anyhow::Result<String> {
         ("Use_DNS_SRV", "No"),
         ("DNS_SRV_Auto_Prefix", "No"),
         ("SIP_Transport", "UDP"),
+        // Adaptive jitter changes disrupt modem timing. Preserve the existing
+        // Network_Jitter_Level so the operator can size the fixed buffer.
+        ("Jitter_Buffer_Adjustment", "No"),
         ("Display_Name", user),
         ("User_ID", user),
         ("Password", &account.password),

@@ -1927,6 +1927,7 @@ function ataRecommendedSettings(account, host, bindAddress, alaw) {
     ['FAX Process NSE', 'No (or select None for fax passthrough)'],
     ['Modem Line', 'Yes'],
     ['Network Jitter Level', 'High, Very High or Extremely High (depending on distance / network quality)'],
+    ['Jitter Buffer Adjustment (adaptive jitter buffer)', 'No (fixed buffer)'],
     ['Call Waiting Serv', 'No'],
     ['Dial Plan', '(xx.)'],
   ];

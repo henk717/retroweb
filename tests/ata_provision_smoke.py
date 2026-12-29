@@ -71,6 +71,8 @@ with tempfile.TemporaryDirectory(prefix='retroweb-ata-') as tmp:
         assert fields['Register_1_'] == 'Yes' and fields['Preferred_Codec_1_'] == 'G711u'
         assert fields['Echo_Canc_Enable_1_'] == 'No' and fields['Silence_Supp_Enable_1_'] == 'No'
         assert fields['FAX_Enable_T38_1_'] == 'No'
+        assert fields['Jitter_Buffer_Adjustment_1_'] == 'No'
+        assert 'Network_Jitter_Level_1_' not in fields
         assert fields['Dial_Plan_1_'] == '(xx.)' and 'Profile_Rule_1_' not in fields
         assert len(fields) == len(tree)
         return raw
