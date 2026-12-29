@@ -2,7 +2,7 @@
 """Offline regression: raw-live cache, safety, variants, refresh and restart.
 Usage: python3 tests/raw_live_cache_smoke.py PATH_TO_RETROWEB
 """
-import gzip, http.client, http.server, json, os, pathlib, socket, subprocess, sys, tempfile, threading, time
+import gzip, hashlib, http.client, http.server, json, os, pathlib, socket, subprocess, sys, tempfile, threading, time
 binary = str(pathlib.Path(sys.argv[1]).resolve())
 state = {'version': 1, 'error': False, 'gone': False, 'private_switch': False, 'status_mode': False}
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -55,7 +55,7 @@ def request(port, url, method='GET', headers=None, body=None):
 def launch(root, port, proxyport):
     cfg=root/'config.toml'; cfg.write_text(f'listen="127.0.0.1:{port}"\ndata_dir="{root}/data"\nmail_enabled=false\nrss_feeds=[]\nmodem_profile="unlimited"\nbrowservice_enabled=false\npipeline_order=["raw_live"]\n')
     env=dict(os.environ, NO_COLOR='1', HTTP_PROXY=f'http://127.0.0.1:{proxyport}', HTTPS_PROXY=f'http://127.0.0.1:{proxyport}', http_proxy=f'http://127.0.0.1:{proxyport}', https_proxy=f'http://127.0.0.1:{proxyport}', NO_PROXY='', no_proxy='')
-    log=(root/'log').open('a+'); proc=subprocess.Popen(['/bin/sh',binary,'run','-c',str(cfg)],cwd=root,stdout=log,stderr=subprocess.STDOUT,env=env)
+    log=(root/'log').open('a+'); proc=subprocess.Popen(([binary] if pathlib.Path(binary).read_bytes()[:4]==b"\x7fELF" else ['/bin/sh',binary])+['run','-c',str(cfg)],cwd=root,stdout=log,stderr=subprocess.STDOUT,env=env)
     for _ in range(400):
         if proc.poll() is not None: raise RuntimeError((root/'log').read_text())
         try:
@@ -142,7 +142,7 @@ with tempfile.TemporaryDirectory(prefix='retroweb-raw-cache-') as d:
                 # Session, validation, writes and uncached variants do not use fallback.
                 assert request(p,origin+path,headers={'Cookie':'SID=private'})[0] in (int(upstream),502)
                 assert request(p,origin+path,headers={'Authorization':'Basic c2VjcmV0'})[0] in (int(upstream),502)
-                assert request(p,origin+path,headers={'User-Agent':'Different'})[0] in (int(upstream),502)
+                assert src(request(p,origin+path,headers={'User-Agent':'Different'}))=='raw-live-cache'
                 assert request(p,origin+path,'POST',body=b'private')[0] in (int(upstream),502)
             assert request(p,origin+'/never')[0] in (404,502)
         # no-store on a 404 is not saved; previously public content remains usable.
@@ -158,17 +158,38 @@ with tempfile.TemporaryDirectory(prefix='retroweb-raw-cache-') as d:
         for path in ['/private','/cookie','/revalidate','/zero-age','/vary-cookie','/change-private','/query?secret=abc','/auth','/cookie-request','/post-only','/corrupt']:
             r=request(p,base+path); assert r[0] in (404,502,503) and src(r)!='raw-live-cache',(path,r)
         # Request with session or a different representation must never receive shared cache.
-        for headers in [{'Cookie':'SID=secret'}, {'Authorization':'Basic c2VjcmV0'}, {'Range':'bytes=0-3'}, {'Cache-Control':'no-cache'}, {'X-API-Key':'secret'}, {'Origin':'https://private.example'}, {'User-Agent':'Different browser'}, {'Accept-Language':'fr'}]:
+        for headers in [{'Cookie':'SID=secret'}, {'Authorization':'Basic c2VjcmV0'}, {'Range':'bytes=0-3'}, {'Cache-Control':'no-cache'}, {'X-API-Key':'secret'}, {'Origin':'https://private.example'}]:
             r=request(p,base+'/page',headers=headers); assert r[0] in (502,503) and src(r)!='raw-live-cache',(headers,r)
         assert request(p,base+'/page','POST',body=b'x')[0] in (502,503)
         assert src(request(p,base+'/vary-language'))=='raw-live-cache'
-        assert src(request(p,base+'/vary-language',headers={'Accept-Language':'nl'}))!='raw-live-cache'
+        assert src(request(p,base+'/vary-language',headers={'Accept-Language':'nl'}))=='raw-live-cache'
+        assert src(request(p,base+'/page',headers={'User-Agent':'Different browser','Accept':'*/*','Accept-Language':'fr'}))=='raw-live-cache'
         r=request(p,base+'/binary'); assert src(r)=='raw-live-cache' and r[2]==b'MSCF\x00\xffbinary data' and 'fixture.cab' in r[1].get('content-disposition',''),r
         r=request(p,base+'/gzip',headers={'Accept-Encoding':'gzip'}); assert src(r)=='raw-live-cache' and (gzip.decompress(r[2]) if r[2].startswith(b'\x1f\x8b') else r[2])==b'compressed bytes',r
         r=request(p,'/_proxy/'+base+'/page'); assert src(r)=='raw-live-cache' and ('/_proxy/'+base+'/next').encode() in r[2],r
         stop(proc,log); proc,log=launch(root,p,up.server_port)
         r=request(p,base+'/page'); assert src(r)=='raw-live-cache' and b'>2<' in r[2],r
         r=request(p,live+'/page'); assert src(r)=='raw-live-cache' and b'>2<' in r[2],r
+        # An original request still recovers an old inline cache key and
+        # promotes it for other browsers. No upstream copy of the URL exists.
+        old_url=base+'/legacy-offline'
+        def cache_hash(fields):
+            h=hashlib.sha256()
+            for field in fields:
+                value=field.encode();h.update(len(value).to_bytes(8,'big'));h.update(value)
+            return h.hexdigest()
+        # http.client adds Accept-Encoding: identity by default.
+        old_key=cache_hash(['live-raw',old_url,'','Retro test browser','','','identity',''])
+        new_key=cache_hash(['live-raw',old_url,'','','','','',''])
+        old_body=b'legacy raw body'
+        old_meta=json.dumps(dict(content_type='text/plain',headers=[],final_url=old_url,body_sha256=hashlib.sha256(old_body).hexdigest())).encode()
+        old_file=cachedir/(old_key+'.cache')
+        old_file.write_bytes(len(old_meta).to_bytes(4,'big')+old_meta+old_body)
+        r=request(p,old_url);assert src(r)=='raw-live-cache' and r[2]==old_body,r
+        deadline=time.monotonic()+10
+        while not (cachedir/(new_key+'.cache')).exists() and time.monotonic()<deadline:time.sleep(.02)
+        assert old_file.exists() and (cachedir/(new_key+'.cache')).exists()
+        r=request(p,old_url,headers={'User-Agent':'Third browser','Accept-Language':'nl'});assert src(r)=='raw-live-cache' and r[2]==old_body,r
         # Real network failure, not only HTTP errors.
         up.shutdown(); up.server_close()
         r=request(p,base+'/page'); assert src(r)=='raw-live-cache' and b'>2<' in r[2],r

@@ -1018,7 +1018,7 @@ mod tests {
         let ua = Some("Test browser");
         let hit = ProtoWebHit {status:200,content_type:"text/html".into(),redirect_location:None,content_disposition:None,forward_headers:vec![],body:body.clone()};
         store_protoweb_cache(&root,url,ua,&hit,true).await.unwrap();
-        let (proto,_) = cache_paths(&root,url,ua);
+        let (proto,_) = cache_paths(&root,url);
         let key = "a".repeat(64);
         let raw = raw_cache::Entry{content_type:"text/html".into(),headers:vec![],final_url:url.into(),body:body.clone()};
         raw_cache::store(&root,&key,&raw).await.unwrap();

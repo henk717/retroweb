@@ -31,7 +31,7 @@ use crate::img_retro::{render_embedded_asset_gif, render_icon_16x16_gif};
 use crate::local_sites::{serve_ftp_over_http, serve_local_site};
 use crate::mail_server::MailProvider;
 use crate::protoweb_upstream::{
-    fetch_from_real_protoweb, is_cab_url, load_protoweb_cache, load_stale_cab, request_cache_read_safe, request_cache_write_safe, store_protoweb_cache, ProtoWebResult,
+    fetch_from_real_protoweb, is_cab_url, load_stale_cab, request_cache_read_safe, request_cache_write_safe, store_protoweb_cache, ProtoWebResult,
 };
 use crate::startpages::{classify_host, google_path_not_emulated, live_search_path_not_emulated, resolve_active_startpage, serve_emulated_startpage, StartpageKind};
 use crate::throttle::ModemProfile;
@@ -1063,15 +1063,15 @@ pub(crate) async fn route_ftp_over_http(state:&AppState,raw:&str,req:&ParsedRequ
 async fn schedule_protoweb_cache(state: &AppState, url: &str, ua: Option<&str>, hit: &crate::protoweb_upstream::ProtoWebHit, public: bool) {
     use crate::protoweb_upstream::{cache_paths, response_cache_safe, PROTOWEB_CACHE_MAX_BYTES};
     if !(200..400).contains(&hit.status) || matches!(hit.status, 206 | 304) { return; }
-    let (_, meta) = cache_paths(&state.data_dir, url, ua);
+    let (_, meta) = cache_paths(&state.data_dir, url);
     if !response_cache_safe(hit) {
         // Never enqueue a private response body. Invalidation supersedes all
         // earlier queued public copies (and waits only for the same key).
         if !state.cache_writes.submit(&meta, 0, || {
-            let (dir, url, ua) = (state.data_dir.clone(), url.to_owned(), ua.map(str::to_owned));
-            async move { crate::protoweb_upstream::remove_protoweb_cache(&dir, &url, ua.as_deref()).await; }
+            let (dir, url) = (state.data_dir.clone(), url.to_owned());
+            async move { crate::protoweb_upstream::remove_protoweb_cache(&dir, &url).await; }
         }) {
-            state.cache_writes.invalidate(&meta, crate::protoweb_upstream::remove_protoweb_cache(&state.data_dir, url, ua)).await;
+            state.cache_writes.invalidate(&meta, crate::protoweb_upstream::remove_protoweb_cache(&state.data_dir, url)).await;
         }
         return;
     }
@@ -1089,27 +1089,24 @@ async fn schedule_protoweb_cache(state: &AppState, url: &str, ua: Option<&str>, 
 }
 
 async fn read_protoweb_cache(state: &AppState, url: &str, ua: Option<&str>) -> Option<crate::protoweb_upstream::ProtoWebHit> {
-    let (_, meta) = crate::protoweb_upstream::cache_paths(&state.data_dir, url, ua);
+    let (_, meta) = crate::protoweb_upstream::cache_paths(&state.data_dir, url);
     if !state.cache_writes.wait_key(&meta).await { return None; }
-    let (dir, url, ua) = (state.data_dir.clone(), url.to_owned(), ua.map(str::to_owned));
+    let (dir, owned_url, owned_ua) = (state.data_dir.clone(), url.to_owned(), ua.map(str::to_owned));
     let index = state.search_index.clone();
-    state.cache_writes.read_wait(async move {
-        if let Some(hit) = load_protoweb_cache(&dir, &url, ua.as_deref()).await { return Some(hit); }
-        if url.contains('?') || !url.starts_with("http") { return None; }
-        let recent = index.recent_protoweb_variant(&url);
-        if let Some(alternate) = recent.as_deref() {
-            if Some(alternate) != ua.as_deref() {
-                if let Some(hit) = crate::protoweb_upstream::load_public_protoweb_cache(&dir, &url, alternate).await { return Some(hit); }
+    let (hit, promotion) = state.cache_writes.read_wait(async move {
+        crate::protoweb_upstream::load_protoweb_cache_with_index(&dir, &owned_url, owned_ua.as_deref(), Some(&index)).await
+    }).await?;
+    if let Some(promotion) = promotion {
+        let _ = state.cache_writes.submit_if_missing(&meta, hit.body.len(), || {
+            let (dir, hit, meta, index) = (state.data_dir.clone(), hit.clone(), meta.clone(), state.search_index.clone());
+            async move {
+                if let Err(error) = crate::protoweb_upstream::promote_legacy_protoweb_cache(&dir, hit, promotion).await {
+                    tracing::warn!("could not promote legacy ProtoWeb cache: {error:#}");
+                } else { index.notify(meta); }
             }
-        }
-        for alternate in index.protoweb_variants(&url).await {
-            if Some(alternate.as_str()) == ua.as_deref() || Some(alternate.as_str()) == recent.as_deref() { continue; }
-            if let Some(hit) = crate::protoweb_upstream::load_public_protoweb_cache(&dir, &url, &alternate).await {
-                return Some(hit);
-            }
-        }
-        None
-    }).await
+        });
+    }
+    Some(hit)
 }
 
 fn ftp_protoweb_response(hit:crate::protoweb_upstream::ProtoWebHit,url:&str,mode:LinkMode,source:&str)->HttpResponse {
@@ -2391,13 +2388,13 @@ async fn fetch_direct_raw_endpoint(
     let mut response = match result {
         Ok(response) => response,
         Err(error) => {
-            if let Some(cached) = load_raw_fallback(state, cache_key.as_deref(), link_mode).await { return cached; }
+            if let Some(cached) = load_raw_fallback(state, cache_key.as_ref(), link_mode).await { return cached; }
             return HttpResponse::retro_error(502, "Bad Gateway", "Raw Endpoint Unreachable", &html_escape(&error.to_string()));
         }
     };
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        if let Some(mut cached) = load_raw_fallback(state, cache_key.as_deref(), link_mode).await {
+        if let Some(mut cached) = load_raw_fallback(state, cache_key.as_ref(), link_mode).await {
             cached = cached.with_header("X-RetroWeb-Upstream-Status", status.to_string());
             return cached;
         }
@@ -2414,7 +2411,7 @@ async fn fetch_direct_raw_endpoint(
             Ok(Some(_)) => return HttpResponse::retro_error(502, "Bad Gateway", "Raw Response Too Large", "The upstream response exceeded the 128 MiB limit."),
             Ok(None) => break,
             Err(_) => {
-                if let Some(cached) = load_raw_fallback(state, cache_key.as_deref(), link_mode).await { return cached; }
+                if let Some(cached) = load_raw_fallback(state, cache_key.as_ref(), link_mode).await { return cached; }
                 return HttpResponse::retro_error(502, "Bad Gateway", "Incomplete Raw Response", "The upstream connection ended before the response was complete.");
             }
         }
@@ -2584,7 +2581,7 @@ async fn fetch_raw_live_site_with_ip(
     let response = match upstream {
         Ok(response) => response,
         Err(error) => {
-            if let Some(cached) = load_raw_fallback(state, cache_key.as_deref(), link_mode).await { return cached; }
+            if let Some(cached) = load_raw_fallback(state, cache_key.as_ref(), link_mode).await { return cached; }
             let target = ip_override
                 .map(|ip| format!("{host} ({ip})"))
                 .unwrap_or_else(|| host.to_string());
@@ -2602,7 +2599,7 @@ async fn fetch_raw_live_site_with_ip(
 
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        if let Some(mut cached) = load_raw_fallback(state, cache_key.as_deref(), link_mode).await {
+        if let Some(mut cached) = load_raw_fallback(state, cache_key.as_ref(), link_mode).await {
             cached = cached.with_header("X-RetroWeb-Upstream-Status", status.to_string());
             return cached;
         }
@@ -2621,7 +2618,7 @@ async fn fetch_raw_live_site_with_ip(
     let mut body = match response.bytes().await {
         Ok(bytes) => bytes.to_vec(),
         Err(error) => {
-            if let Some(cached) = load_raw_fallback(state, cache_key.as_deref(), link_mode).await { return cached; }
+            if let Some(cached) = load_raw_fallback(state, cache_key.as_ref(), link_mode).await { return cached; }
             return HttpResponse::retro_error(
                 502,
                 "Bad Gateway",
@@ -2631,7 +2628,8 @@ async fn fetch_raw_live_site_with_ip(
         }
     };
     if let Some(key) = &cache_key {
-        if crate::raw_cache::response_safe(status, &response_headers, &response_url) && !raw_cache_lan_destination(&response_url, ip_override).await {
+        if crate::raw_cache::response_safe(status, &response_headers, &response_url) &&
+            !response_headers.get_all("content-encoding").iter().any(|v| !v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("identity"))) && !raw_cache_lan_destination(&response_url, ip_override).await {
             store_raw_response(state, key, &content_type, &response_headers, &response_url, &body).await;
         } else if !matches!(status, 502 | 503 | 504) {
             invalidate_raw_cache(state, key).await;
@@ -2657,7 +2655,7 @@ async fn fetch_raw_live_site_with_ip(
 
 // Cached bodies are always stored before portal URL rewriting so proxy and
 // portal clients can each receive the correct representation on replay.
-async fn store_raw_response(state: &AppState, key: &str, content_type: &str, headers: &reqwest::header::HeaderMap, final_url: &str, body: &[u8]) {
+async fn store_raw_response(state: &AppState, key: &crate::raw_cache::CacheKey, content_type: &str, headers: &reqwest::header::HeaderMap, final_url: &str, body: &[u8]) {
     if body.len() > crate::raw_cache::MAX_BODY { invalidate_raw_cache(state, key).await; return; }
     let mut saved = Vec::new();
     for name in ["content-encoding", "content-language", "content-disposition", "x-ua-compatible", "x-robots-tag"] {
@@ -2671,6 +2669,7 @@ async fn store_raw_response(state: &AppState, key: &str, content_type: &str, hea
             }
         }
     }
+    let key = &key.primary;
     let meta = crate::raw_cache::path(&state.data_dir, key);
     let _ = state.cache_writes.submit(&meta, body.len(), || {
         let entry = crate::raw_cache::Entry { content_type: content_type.to_string(), headers: saved, final_url: final_url.to_string(), body: body.to_vec() };
@@ -2681,23 +2680,44 @@ async fn store_raw_response(state: &AppState, key: &str, content_type: &str, hea
     });
 }
 
-async fn invalidate_raw_cache(state: &AppState, key: &str) {
-    let meta = crate::raw_cache::path(&state.data_dir, key);
-    if !state.cache_writes.submit(&meta, 0, || {
-        let (dir, key) = (state.data_dir.clone(), key.to_owned());
-        async move { crate::raw_cache::invalidate(&dir, &key).await; }
-    }) {
-        state.cache_writes.invalidate(&meta, crate::raw_cache::invalidate(&state.data_dir, key)).await;
+async fn invalidate_raw_cache(state: &AppState, key: &crate::raw_cache::CacheKey) {
+    let meta = crate::raw_cache::path(&state.data_dir, &key.primary);
+    let invalidate = |dir: std::path::PathBuf, key: String, shared: bool| async move {
+        if shared { crate::raw_cache::invalidate_shared(&dir, &key).await; }
+        else { crate::raw_cache::invalidate(&dir, &key).await; }
+    };
+    if !state.cache_writes.submit(&meta, 0, || invalidate(state.data_dir.clone(), key.primary.clone(), key.shared)) {
+        state.cache_writes.invalidate(&meta, invalidate(state.data_dir.clone(), key.primary.clone(), key.shared)).await;
     }
 }
 
-async fn load_raw_fallback(state: &AppState, key: Option<&str>, link_mode: LinkMode) -> Option<HttpResponse> {
+async fn load_raw_fallback(state: &AppState, key: Option<&crate::raw_cache::CacheKey>, link_mode: LinkMode) -> Option<HttpResponse> {
     let key = key?;
-    if !state.cache_writes.wait_key(&crate::raw_cache::path(&state.data_dir, key)).await { return None; }
-    let (dir, key) = (state.data_dir.clone(), key.to_owned());
-    let mut entry = state.cache_writes.read(async move { crate::raw_cache::load(&dir, &key).await }).await?;
+    let meta = crate::raw_cache::path(&state.data_dir, &key.primary);
+    if !state.cache_writes.wait_key(&meta).await { return None; }
+    let (dir, primary, legacy, path) = (state.data_dir.clone(), key.primary.clone(), key.legacy.clone(), meta.clone());
+    let (mut entry, from_legacy) = state.cache_writes.read(async move {
+        if let Some(entry) = crate::raw_cache::load(&dir, &primary).await { return Some((entry, false)); }
+        // A corrupt/currently invalidated primary must not resurrect old data.
+        if !matches!(tokio::fs::try_exists(path).await, Ok(false)) { return None; }
+        crate::raw_cache::load(&dir, &legacy?).await.map(|entry| (entry, true))
+    }).await?;
     // Reject old cache entries whose redirect target is now local as well.
     if raw_cache_lan_destination(&entry.final_url, None).await { return None; }
+    // Legacy raw metadata stores only the final URL, not the original
+    // request URL/backend. An exact old request key is the only safe way to
+    // identify it. Once found, promote the unencoded representation for all
+    // browsers without disturbing a newer response or invalidation.
+    if from_legacy && !entry.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && !v.trim().eq_ignore_ascii_case("identity")) {
+        let _ = state.cache_writes.submit_if_missing(&meta, entry.body.len(), || {
+            let (dir, primary, entry, path, index) = (state.data_dir.clone(), key.primary.clone(), entry.clone(), meta.clone(), state.search_index.clone());
+            async move {
+                if let Err(error) = crate::raw_cache::store(&dir, &primary, &entry).await {
+                    tracing::warn!("could not promote raw-live cache: {error}");
+                } else { index.notify(path); }
+            }
+        });
+    }
     let attachment = entry.headers.iter().find(|(k,_)| k == "content-disposition").map(|(_,v)| v.as_str());
     let encoded = entry.headers.iter().any(|(k,_)| k == "content-encoding");
     if link_mode == LinkMode::WebPortal && !encoded && !crate::download_headers::is_attachment(attachment) {
@@ -4170,7 +4190,8 @@ mod protoweb_offline_cache_tests {
         assert_eq!(response.body,b"TEST");
         let req=mkreq("/vary",&[("user-agent","different browser")]);
         let response=route_retro_http(&state,host,"/vary",&req,peer,LinkMode::ForwardProxy,None,None,None).await;
-        assert_ne!(response.source_tag,"protoweb-cache","explicit Vary: User-Agent stays isolated");
+        assert_eq!(response.source_tag,"protoweb-cache","ProtoWeb archives share even Vary: User-Agent");
+        assert_eq!(response.body,b"TEST");
         // A newly configured live endpoint must override and refresh a cached copy.
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         state.settings.write().await.protoweb_proxy=listener.local_addr().unwrap().to_string();

@@ -46,7 +46,7 @@ def header(h,key):return [v for k,v in h if k.lower()==key.lower()]
 with tempfile.TemporaryDirectory(prefix='retroweb-protoweb-session-') as d:
  root=pathlib.Path(d);server=Server(('127.0.0.1',0),Fake);threading.Thread(target=server.serve_forever,daemon=True).start();p=port()
  cfg=root/'config.toml';cfg.write_text(f'listen="127.0.0.1:{p}"\ndata_dir="{root}/data"\nmail_enabled=false\nbrowservice_enabled=false\nrss_feeds=[]\nmodem_profile="unlimited"\npipeline_order=["real_protoweb"]\nprotoweb_proxy="127.0.0.1:{server.server_address[1]}"\n')
- log=(root/'server.log').open('w+');proc=subprocess.Popen(['/bin/sh',binary,'run','-c',str(cfg)],cwd=root,stdout=log,stderr=subprocess.STDOUT,env=dict(os.environ,NO_COLOR='1'))
+ log=(root/'server.log').open('w+');proc=subprocess.Popen(([binary] if pathlib.Path(binary).read_bytes()[:4]==b'\x7fELF' else ['/bin/sh',binary])+['run','-c',str(cfg)],cwd=root,stdout=log,stderr=subprocess.STDOUT,env=dict(os.environ,NO_COLOR='1'))
  try:
   for _ in range(500):
    if proc.poll() is not None:raise RuntimeError((root/'server.log').read_text())

@@ -16,13 +16,15 @@ enum Job { Write(Task), Barrier(tokio::sync::oneshot::Sender<()>) }
 struct KeyState {
     revision: AtomicU64,
     pending: AtomicUsize,
+    authoritative_pending: AtomicUsize,
     lock: tokio::sync::Mutex<()>,
     notify: Notify,
 }
-struct Pending(Arc<KeyState>);
+struct Pending(Arc<KeyState>, bool);
 impl Drop for Pending {
     fn drop(&mut self) {
         self.0.pending.fetch_sub(1, Ordering::AcqRel);
+        if self.1 { self.0.authoritative_pending.fetch_sub(1, Ordering::AcqRel); }
         self.0.notify.notify_waiters();
     }
 }
@@ -69,6 +71,16 @@ impl CacheWrites {
     /// The caller clones the body only after both queue and memory admission.
     pub fn submit<F, Fut>(&self, path: &Path, bytes: usize, build: F) -> bool
     where F: FnOnce() -> Fut, Fut: Future<Output=()> + Send + 'static {
+        self.submit_inner(path, bytes, true, build)
+    }
+    /// A legacy cache promotion is only a fill, never a refresh. It must not
+    /// supersede a queued live response or privacy invalidation.
+    pub fn submit_if_missing<F, Fut>(&self, path: &Path, bytes: usize, build: F) -> bool
+    where F: FnOnce() -> Fut, Fut: Future<Output=()> + Send + 'static {
+        self.submit_inner(path, bytes, false, build)
+    }
+    fn submit_inner<F, Fut>(&self, path: &Path, bytes: usize, supersede: bool, build: F) -> bool
+    where F: FnOnce() -> Fut, Fut: Future<Output=()> + Send + 'static {
         let kib = bytes.saturating_add(1023).checked_div(1024).unwrap_or(0).max(1);
         let Ok(kib) = u32::try_from(kib) else { return false; };
         let Ok(memory) = self.memory.clone().try_acquire_many_owned(kib) else { return false; };
@@ -77,14 +89,24 @@ impl CacheWrites {
         let sender = &self.workers()[hash.finish() as usize % WRITERS];
         let Ok(slot) = sender.try_reserve() else { return false; };
         let key = self.key(path);
-        let revision = key.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let revision = if supersede {
+            key.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+        } else {
+            if key.pending.load(Ordering::Acquire) != 0 { return false; }
+            key.revision.load(Ordering::Acquire)
+        };
+        let path = path.to_owned();
         key.pending.fetch_add(1, Ordering::AcqRel);
-        let pending = Pending(key.clone());
+        if supersede { key.authoritative_pending.fetch_add(1, Ordering::AcqRel); }
+        let pending = Pending(key.clone(), supersede);
         let future = build();
         slot.send(Job::Write(Box::pin(async move {
             let (_pending, _memory) = (pending, memory);
             let _guard = key.lock.lock().await;
-            if key.revision.load(Ordering::Acquire) == revision { future.await; }
+            if key.revision.load(Ordering::Acquire) == revision &&
+                (supersede || matches!(tokio::fs::try_exists(path).await, Ok(false))) {
+                future.await;
+            }
         })));
         true
     }
@@ -95,12 +117,15 @@ impl CacheWrites {
         let key = self.key(path);
         key.revision.fetch_add(1, Ordering::AcqRel);
         key.pending.fetch_add(1, Ordering::AcqRel);
-        let _pending = Pending(key.clone());
+        key.authoritative_pending.fetch_add(1, Ordering::AcqRel);
+        let _pending = Pending(key.clone(), true);
         let _guard = key.lock.lock().await;
         future.await;
     }
     /// Fallback readers may briefly wait for their own recently queued entry,
-    /// not for all the images being written to disk.
+    /// not for all the images being written to disk. A legacy fill isn't an
+    /// authoritative refresh: its old immutable copy is still readable while
+    /// it is being promoted, even when the new-key write is slow.
     pub async fn wait_key(&self, path: &Path) -> bool {
         let key = self.key(path);
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -108,7 +133,7 @@ impl CacheWrites {
                 let notified = key.notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if key.pending.load(Ordering::Acquire) == 0 { break; }
+                if key.authoritative_pending.load(Ordering::Acquire) == 0 { break; }
                 notified.await;
             }
         }).await.is_ok()
@@ -147,6 +172,55 @@ impl CacheWrites {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn legacy_fill_does_not_supersede_live_update_or_invalidation() {
+        let dir = std::env::temp_dir().join(format!(
+            "retroweb-cache-fill-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = dir.join("entry");
+        let cache = CacheWrites::default();
+        assert!(cache.submit_if_missing(&path, 3, || {
+            let path = path.clone();
+            async move { tokio::fs::write(path, b"old").await.unwrap(); }
+        }));
+        assert!(cache.submit(&path, 3, || {
+            let path = path.clone();
+            async move { tokio::fs::write(path, b"new").await.unwrap(); }
+        }));
+        assert!(cache.flush(Duration::from_secs(5)).await);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"new");
+        assert!(cache.submit_if_missing(&path, 3, || {
+            let path = path.clone();
+            async move { tokio::fs::write(path, b"old").await.unwrap(); }
+        }));
+        assert!(cache.flush(Duration::from_secs(5)).await);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"new");
+        cache.invalidate(&path, async { tokio::fs::write(&path, b"null").await.unwrap(); }).await;
+        assert!(cache.submit_if_missing(&path, 3, || {
+            let path = path.clone();
+            async move { tokio::fs::write(path, b"old").await.unwrap(); }
+        }));
+        assert!(cache.flush(Duration::from_secs(5)).await);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"null");
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
+    async fn reader_does_not_wait_for_legacy_fill() {
+        let path = std::env::temp_dir().join(format!(
+            "retroweb-cache-fill-read-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let cache=CacheWrites::default();
+        let (release, gate)=tokio::sync::oneshot::channel::<()>();
+        assert!(cache.submit_if_missing(&path, 1, || async move { let _=gate.await; }));
+        assert!(tokio::time::timeout(Duration::from_millis(100),cache.wait_key(&path)).await.unwrap());
+        release.send(()).unwrap();
+        assert!(cache.flush(Duration::from_secs(5)).await);
+    }
+
     #[tokio::test]
     async fn preferred_cache_read_waits_for_a_slot_without_unbounded_disk_io() {
         let cache=CacheWrites::default();

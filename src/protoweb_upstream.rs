@@ -56,11 +56,19 @@ struct ProtoWebCacheMeta {
 const PROTOWEB_RESPONSE_MAX_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) const PROTOWEB_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-pub(crate) fn cache_paths(data_dir: &Path, full_url: &str, user_agent: Option<&str>) -> (PathBuf, PathBuf) {
-    let ua = user_agent
-        .filter(|ua| !ua.trim().is_empty())
+// ProtoWeb restores one archival representation per exact URL, regardless of
+// the requesting browser. Keep the old URL+UA hash only for reading old caches.
+pub(crate) fn cache_paths(data_dir: &Path, full_url: &str) -> (PathBuf, PathBuf) {
+    hashed_cache_paths(data_dir, full_url, full_url)
+}
+
+fn legacy_cache_paths(data_dir: &Path, full_url: &str, user_agent: Option<&str>) -> (PathBuf, PathBuf) {
+    let ua = user_agent.filter(|ua| !ua.trim().is_empty())
         .unwrap_or("Mozilla/4.08 [en] (Win98; I)");
-    let key = format!("{full_url}\n{ua}");
+    hashed_cache_paths(data_dir, full_url, &format!("{full_url}\n{ua}"))
+}
+
+fn hashed_cache_paths(data_dir: &Path, full_url: &str, key: &str) -> (PathBuf, PathBuf) {
     let digest = Sha256::digest(key.as_bytes());
     let name = digest
         .iter()
@@ -82,16 +90,164 @@ pub(crate) fn cache_paths(data_dir: &Path, full_url: &str, user_agent: Option<&s
 
 /// Load a previous successful ProtoWeb response. Call only after attempting the
 /// live upstream so cached content never masks a changed/live page.
+#[cfg(test)]
 pub async fn load_protoweb_cache(
     data_dir: &Path,
     full_url: &str,
     user_agent: Option<&str>,
 ) -> Option<ProtoWebHit> {
-    load_cache_variant(data_dir, full_url, user_agent, false).await
+    load_protoweb_cache_with_index(data_dir, full_url, user_agent, None).await.map(|(hit, _)| hit)
 }
 
-pub(crate) async fn load_public_protoweb_cache(data_dir: &Path, url: &str, ua: &str) -> Option<ProtoWebHit> {
-    load_cache_variant(data_dir, url, Some(ua), true).await
+pub(crate) async fn load_protoweb_cache_with_index(
+    data_dir: &Path,
+    full_url: &str,
+    user_agent: Option<&str>,
+    index: Option<&crate::search_index::SearchIndex>,
+) -> Option<(ProtoWebHit, Option<LegacyPromotion>)> {
+    crate::cache_dedup::note_activity();
+    let (body, meta) = cache_paths(data_dir, full_url);
+    match tokio::fs::read(&meta).await {
+        // An existing shared slot is authoritative, including invalidation
+        // markers. Never resurrect older per-browser copies after invalidation.
+        Ok(raw) => return load_cache_entry(body, full_url, serde_json::from_slice(&raw).ok()?).await.map(|hit| (hit, None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+        Err(_) => return None,
+    }
+    // Existing installations may have only the old UA-specific files. Retain
+    // the fast path for the original browser; otherwise inspect this host's
+    // metadata, independent of the optional search index (including FTP,
+    // query-string URLs, noindex pages, and entries predating search).
+    let (_, old_meta) = legacy_cache_paths(data_dir, full_url, user_agent);
+    if let Some(hit) = load_legacy_slot(data_dir, full_url, user_agent, false).await { return Some(hit); }
+    // Existing search DB records are only a speed hint for upgraded caches on
+    // slow shares. A missing/stale/disabled index must not hide a disk entry.
+    if let Some(index) = index {
+        let recent = index.recent_protoweb_variant(full_url);
+        if let Some(ua) = recent.as_deref() {
+            if Some(ua) != user_agent {
+                if let Some(hit) = load_legacy_slot(data_dir, full_url, Some(ua), true).await { return Some(hit); }
+            }
+        }
+        // The index can be on the same slow share. Don't let a delayed
+        // SQLite metadata query prevent the independent legacy disk lookup.
+        let hints = tokio::time::timeout(Duration::from_millis(200), index.protoweb_variants(full_url)).await.unwrap_or_default();
+        for ua in hints {
+            if Some(ua.as_str()) != user_agent && Some(ua.as_str()) != recent.as_deref() {
+                if let Some(hit) = load_legacy_slot(data_dir, full_url, Some(&ua), true).await { return Some(hit); }
+            }
+        }
+    }
+    for (_, alternate) in legacy_candidates(data_dir, old_meta.parent()?, full_url).await {
+        if legacy_cache_paths(data_dir, full_url, Some(&alternate)).1 == old_meta { continue; }
+        if let Some(hit) = load_legacy_slot(data_dir, full_url, Some(&alternate), true).await { return Some(hit); }
+    }
+    None
+}
+
+// The previous layout cannot be reverse-hashed. For upgraded caches whose
+// old search index has no hint, enumerate each host at most once per catalog
+// lifetime, not once for every image/page. A slow SMB walk continues in the
+// background, and its partial results are usable before the walk completes.
+struct LegacyCatalog {
+    entries: std::sync::Mutex<std::collections::HashMap<String, Vec<(u64, String)>>>,
+    changed: tokio::sync::Notify,
+    finished: std::sync::atomic::AtomicBool,
+    started: std::time::Instant,
+}
+
+async fn legacy_candidates(data_dir: &Path, host_dir: &Path, url: &str) -> Vec<(u64, String)> {
+    use std::{collections::HashMap, sync::{Arc, LazyLock, Mutex, atomic::Ordering}, time::{Duration, Instant}};
+    static CATALOGS: LazyLock<Mutex<HashMap<PathBuf, Arc<LegacyCatalog>>>> = LazyLock::new(Default::default);
+    static SCANS: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(2)));
+    let catalog = {
+        let mut catalogs = CATALOGS.lock().unwrap_or_else(|e| e.into_inner());
+        catalogs.retain(|_, c| !c.finished.load(Ordering::Acquire) || c.started.elapsed() < Duration::from_secs(600));
+        if let Some(catalog) = catalogs.get(host_dir) { catalog.clone() } else {
+            // Bound both the number of active directory walks and retained
+            // catalogs. Never enqueue unlimited SMB work for cache misses.
+            let Ok(permit) = SCANS.clone().try_acquire_owned() else { return Vec::new(); };
+            if catalogs.len() >= 16 {
+                if let Some(oldest) = catalogs.iter().filter(|(_, c)| c.finished.load(Ordering::Acquire))
+                    .min_by_key(|(_, c)| c.started).map(|(p, _)| p.clone()) { catalogs.remove(&oldest); }
+            }
+            let catalog = Arc::new(LegacyCatalog {
+                entries: Mutex::new(HashMap::new()), changed: tokio::sync::Notify::new(),
+                finished: std::sync::atomic::AtomicBool::new(false), started: Instant::now(),
+            });
+            catalogs.insert(host_dir.to_owned(), catalog.clone());
+            let (catalog_task, data_dir, host_dir) = (catalog.clone(), data_dir.to_owned(), host_dir.to_owned());
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Ok(mut entries) = tokio::fs::read_dir(&host_dir).await {
+                    while let Ok(Some(entry)) = entries.next_entry().await {
+                        let path = entry.path();
+                        if !entry.file_name().to_string_lossy().ends_with(".meta.json") { continue; }
+                        let Ok(raw) = tokio::fs::read(&path).await else { continue; };
+                        let Ok(meta) = serde_json::from_slice::<ProtoWebCacheMeta>(&raw) else { continue; };
+                        if !legacy_shareable(&meta) || !cache_headers_safe(&meta.forward_headers) ||
+                            legacy_cache_paths(&data_dir, &meta.original_url, Some(&meta.user_agent)).1 != path { continue; }
+                        catalog_task.entries.lock().unwrap_or_else(|e| e.into_inner())
+                            .entry(meta.original_url).or_default().push((meta.saved_at_unix_nanos, meta.user_agent));
+                        catalog_task.changed.notify_waiters();
+                    }
+                }
+                catalog_task.finished.store(true, Ordering::Release);
+                catalog_task.changed.notify_waiters();
+            });
+            catalog
+        }
+    };
+    let get = || catalog.entries.lock().unwrap_or_else(|e| e.into_inner()).get(url).cloned().unwrap_or_default();
+    // The request may wait briefly for its own URL, but the catalog outlives
+    // this deadline and can satisfy subsequent requests as the walk advances.
+    let mut candidates = tokio::time::timeout(Duration::from_millis(1000), async {
+        loop {
+            let changed = catalog.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let candidates = get();
+            if !candidates.is_empty() || catalog.finished.load(Ordering::Acquire) { break candidates; }
+            changed.await;
+        }
+    }).await.unwrap_or_else(|_| get());
+    candidates.sort_by(|a,b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates
+}
+
+/// A checksum identifies entries from the newer anonymous-cache format.
+/// Earlier files may have no checksum; the public flag or a known
+/// non-searchability reason identifies shareable anonymous entries. Retain
+/// ambiguous older HTTP entries for the original browser but don't promote
+/// them into the shared cache.
+fn legacy_shareable(meta: &ProtoWebCacheMeta) -> bool {
+    url::Url::parse(&meta.original_url).ok().is_some_and(|url|
+        matches!(url.scheme(), "http" | "https" | "ftp") &&
+        url.username().is_empty() && url.password().is_none() &&
+        // FTP has always stripped credentials/cookies before the archive
+        // request and only cached anonymous URLs; it was never searchable.
+        (url.scheme() == "ftp" || meta.search_public || meta.body_sha256.is_some() ||
+            // Older versions intentionally marked query URLs and noindex
+            // responses unsearchable, even for anonymous complete copies.
+            // Those exclusions are not browser-specific privacy markers.
+            url.query().is_some() || meta.forward_headers.iter().any(|(k, v)|
+                k.eq_ignore_ascii_case("x-robots-tag") && v.to_ascii_lowercase().contains("noindex"))))
+}
+
+pub(crate) struct LegacyPromotion(ProtoWebCacheMeta);
+
+async fn load_legacy_entry(body: PathBuf, url: &str, meta: ProtoWebCacheMeta, require_shared: bool) -> Option<(ProtoWebHit, Option<LegacyPromotion>)> {
+    let shareable = legacy_shareable(&meta);
+    if require_shared && !shareable { return None; }
+    let promotion = shareable.then(|| LegacyPromotion(meta.clone()));
+    load_cache_entry(body, url, meta).await.map(|hit| (hit, promotion))
+}
+
+async fn load_legacy_slot(data_dir: &Path, url: &str, ua: Option<&str>, require_shared: bool) -> Option<(ProtoWebHit, Option<LegacyPromotion>)> {
+    let (body, path) = legacy_cache_paths(data_dir, url, ua);
+    let meta: ProtoWebCacheMeta = serde_json::from_slice(&tokio::fs::read(&path).await.ok()?).ok()?;
+    if legacy_cache_paths(data_dir, url, Some(&meta.user_agent)).1 != path { return None; }
+    load_legacy_entry(body, url, meta, require_shared).await
 }
 
 fn public_variant(meta: &ProtoWebCacheMeta) -> bool {
@@ -101,27 +257,20 @@ fn public_variant(meta: &ProtoWebCacheMeta) -> bool {
         !meta.forward_headers.iter().any(|(k,v)|
             k.eq_ignore_ascii_case("set-cookie") || k.eq_ignore_ascii_case("www-authenticate") ||
             (k.eq_ignore_ascii_case("cache-control") && (has_cache_directive(v,"private") || has_cache_directive(v,"no-store"))) ||
-            (k.eq_ignore_ascii_case("vary") && v.split(',').any(|f| !f.trim().eq_ignore_ascii_case("accept-encoding"))))
+            (k.eq_ignore_ascii_case("vary") && v.split(',').any(|f| !f.trim().eq_ignore_ascii_case("accept-encoding") && !f.trim().eq_ignore_ascii_case("user-agent"))))
 }
 
 /// Read only small, public metadata, never a body, for the background URL index.
 pub(crate) fn public_variant_info(data_dir: &Path, path: &Path, raw: &[u8]) -> Option<(String, String, i64)> {
     let meta: ProtoWebCacheMeta = serde_json::from_slice(raw).ok()?;
-    if !public_variant(&meta) || cache_paths(data_dir, &meta.original_url, Some(&meta.user_agent)).1 != path {
+    if !public_variant(&meta) || (cache_paths(data_dir, &meta.original_url).1 != path && legacy_cache_paths(data_dir, &meta.original_url, Some(&meta.user_agent)).1 != path) {
         return None;
     }
     Some((meta.original_url, meta.user_agent, meta.saved_at_unix_nanos.min(i64::MAX as u64) as i64))
 }
 
-async fn load_cache_variant(data_dir: &Path, full_url: &str, user_agent: Option<&str>, require_public: bool) -> Option<ProtoWebHit> {
-    crate::cache_dedup::note_activity();
-    let (body_path, meta_path) = cache_paths(data_dir, full_url, user_agent);
-    let meta_raw = tokio::fs::read_to_string(meta_path).await.ok()?;
-    let meta: ProtoWebCacheMeta = serde_json::from_str(&meta_raw).ok()?;
-    let ua = user_agent
-        .filter(|ua| !ua.trim().is_empty())
-        .unwrap_or("Mozilla/4.08 [en] (Win98; I)");
-    if meta.original_url != full_url || meta.user_agent != ua || (require_public && !public_variant(&meta)) ||
+async fn load_cache_entry(body_path: PathBuf, full_url: &str, meta: ProtoWebCacheMeta) -> Option<ProtoWebHit> {
+    if meta.original_url != full_url || !cache_headers_safe(&meta.forward_headers) ||
         !(200..400).contains(&meta.status) || matches!(meta.status,206|304) {
         return None;
     }
@@ -146,7 +295,7 @@ async fn load_cache_variant(data_dir: &Path, full_url: &str, user_agent: Option<
 }
 
 /// Only CAB paths are eligible for best-effort recovery across query strings.
-/// Keep scheme, authority, path and browser identity exact; query parameters may
+/// Keep scheme, authority and path exact; query parameters may
 /// carry versions, so the caller must use this only after the live fetch fails.
 pub fn is_cab_url(full_url: &str) -> bool {
     url::Url::parse(full_url).ok().map(|u| {
@@ -158,8 +307,7 @@ pub fn is_cab_url(full_url: &str) -> bool {
 pub async fn load_stale_cab(data_dir: &Path, full_url: &str, user_agent: Option<&str>) -> Option<ProtoWebHit> {
     if !is_cab_url(full_url) { return None; }
     let wanted = url::Url::parse(full_url).ok()?;
-    let ua = user_agent.filter(|ua| !ua.trim().is_empty()).unwrap_or("Mozilla/4.08 [en] (Win98; I)");
-    let (target, _) = cache_paths(data_dir, full_url, user_agent);
+    let (target, _) = cache_paths(data_dir, full_url);
     let mut entries = tokio::fs::read_dir(target.parent()?).await.ok()?;
     let mut candidates = Vec::new();
     while let Ok(Some(entry)) = entries.next_entry().await {
@@ -168,14 +316,19 @@ pub async fn load_stale_cab(data_dir: &Path, full_url: &str, user_agent: Option<
         let Ok(raw) = tokio::fs::read(&path).await else { continue; };
         let Ok(meta) = serde_json::from_slice::<ProtoWebCacheMeta>(&raw) else { continue; };
         let Ok(url) = url::Url::parse(&meta.original_url) else { continue; };
-        if meta.user_agent != ua || meta.status != 200 || url.scheme() != wanted.scheme() ||
+        if !cache_headers_safe(&meta.forward_headers) || meta.status != 200 || url.scheme() != wanted.scheme() ||
             url.host_str() != wanted.host_str() || url.port_or_known_default() != wanted.port_or_known_default() ||
             url.path() != wanted.path() || url.username() != wanted.username() || url.password() != wanted.password() ||
             meta.forward_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-encoding")) { continue; }
         // Reconstruct the hashed body path; do not trust filenames or arbitrary
         // paths from metadata. Check the metadata really is in its proper slot.
-        let (body_path, meta_path) = cache_paths(data_dir, &meta.original_url, Some(ua));
-        if meta_path != path { continue; }
+        let (shared_body, shared_meta) = cache_paths(data_dir, &meta.original_url);
+        let body_path = if shared_meta == path { shared_body } else {
+            let (legacy_body, legacy_meta) = legacy_cache_paths(data_dir, &meta.original_url, Some(&meta.user_agent));
+            if legacy_meta != path || tokio::fs::try_exists(shared_meta).await.unwrap_or(true) ||
+                (!legacy_shareable(&meta) && legacy_cache_paths(data_dir, &meta.original_url, user_agent).1 != path) { continue; }
+            legacy_body
+        };
         let Ok(info) = entry.metadata().await else { continue; };
         let modified = info.modified().ok().and_then(|v| v.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
             .map(|v| v.as_nanos()).unwrap_or(0);
@@ -203,7 +356,7 @@ fn cache_body_matches(meta: &ProtoWebCacheMeta, body: &[u8]) -> bool {
 }
 
 // Normalize only the saved copy, never the successful live response. The key
-// already includes the exact UA, and identity works for both legacy clients
+// is shared across browsers, and identity works for both legacy clients
 // and web-portal HTML rewriting. Retain the old cache size limit after decode.
 fn cache_representation(hit: &ProtoWebHit) -> Option<(Vec<u8>, Vec<(String, String)>)> {
     let encodings: Vec<_> = hit.forward_headers.iter()
@@ -241,9 +394,18 @@ fn cache_representation(hit: &ProtoWebHit) -> Option<(Vec<u8>, Vec<(String, Stri
 
 /// Remove a previously public entry when an anonymous, complete live reply
 /// explicitly becomes private or non-storable. Never call for session requests.
-pub(crate) async fn remove_protoweb_cache(data_dir: &Path, full_url: &str, user_agent: Option<&str>) {
-    let (body, meta) = cache_paths(data_dir, full_url, user_agent);
-    let _ = tokio::fs::remove_file(meta).await;
+pub(crate) async fn remove_protoweb_cache(data_dir: &Path, full_url: &str) {
+    let (body, meta) = cache_paths(data_dir, full_url);
+    // Leave an authoritative marker so old UA-keyed public copies cannot
+    // reappear after this URL becomes private/non-storable.
+    match crate::cache_dedup::stage_cache_file(&meta, b"null".to_vec()).await {
+        Ok(tmp) => {
+            if let Err(e) = crate::cache_dedup::publish_cache_file(tmp, &meta).await {
+                tracing::warn!("could not invalidate ProtoWeb cache: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("could not stage ProtoWeb invalidation: {e}"),
+    }
     crate::cache_dedup::remove_body(data_dir, &body).await;
 }
 
@@ -259,7 +421,7 @@ pub async fn store_protoweb_cache(
         return Ok(());
     }
     if !response_cache_safe(hit) {
-        remove_protoweb_cache(data_dir, full_url, user_agent).await;
+        remove_protoweb_cache(data_dir, full_url).await;
         return Ok(());
     }
     if hit.body.len() > PROTOWEB_CACHE_MAX_BYTES { return Ok(()); }
@@ -267,7 +429,7 @@ pub async fn store_protoweb_cache(
     let ua = user_agent
         .filter(|ua| !ua.trim().is_empty())
         .unwrap_or("Mozilla/4.08 [en] (Win98; I)");
-    let (body_path, meta_path) = cache_paths(data_dir, full_url, user_agent);
+    let (body_path, meta_path) = cache_paths(data_dir, full_url);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -284,6 +446,21 @@ pub async fn store_protoweb_cache(
         search_public: search_public_request && !full_url.contains('?') && !hit.forward_headers.iter().any(|(k,v)| k.eq_ignore_ascii_case("www-authenticate") || (k.eq_ignore_ascii_case("x-robots-tag") && v.to_ascii_lowercase().contains("noindex"))),
         body_sha256: Some(hex::encode(Sha256::digest(&body))),
     };
+    write_protoweb_entry(data_dir, body_path, meta_path, meta, body).await
+}
+
+pub(crate) async fn promote_legacy_protoweb_cache(data_dir: &Path, hit: ProtoWebHit, promotion: LegacyPromotion) -> Result<()> {
+    let LegacyPromotion(mut meta) = promotion;
+    let (body_path, meta_path) = cache_paths(data_dir, &meta.original_url);
+    // The write queue also checks absence while holding the per-key lock.
+    // Preserve the saved capture's age, provenance and search eligibility.
+    if tokio::fs::try_exists(&meta_path).await? { return Ok(()); }
+    meta.body_sha256 = Some(hex::encode(Sha256::digest(&hit.body)));
+    meta.forward_headers = hit.forward_headers;
+    write_protoweb_entry(data_dir, body_path, meta_path, meta, hit.body).await
+}
+
+async fn write_protoweb_entry(data_dir: &Path, body_path: PathBuf, meta_path: PathBuf, meta: ProtoWebCacheMeta, body: Vec<u8>) -> Result<()> {
     let meta_tmp = crate::cache_dedup::stage_cache_file(&meta_path,serde_json::to_vec(&meta)?).await.context("stage ProtoWeb metadata")?;
     if let Err(e) = crate::cache_dedup::write_body(data_dir, &body_path, body).await {
         let _ = tokio::fs::remove_file(&meta_tmp).await;
@@ -350,10 +527,15 @@ fn cache_safe_header(name: &str, value: &str) -> bool {
 }
 
 pub(crate) fn response_cache_safe(hit: &ProtoWebHit) -> bool {
-    !hit.forward_headers.iter().any(|(k,v)| {
+    cache_headers_safe(&hit.forward_headers)
+}
+
+fn cache_headers_safe(headers: &[(String, String)]) -> bool {
+    !headers.iter().any(|(k,v)| {
         k.eq_ignore_ascii_case("set-cookie") || k.eq_ignore_ascii_case("www-authenticate") ||
-        // Identity normalization covers Accept-Encoding; exact UA is already
-        // part of the cache key. Other Vary fields may change the content.
+        // Identity normalization covers Accept-Encoding. ProtoWeb serves
+        // archival bytes independently of UA, even if it emits Vary: User-Agent.
+        // Other Vary fields may change the content.
         (k.eq_ignore_ascii_case("vary") && v.split(',').any(|field| {
             let field = field.trim();
             !field.eq_ignore_ascii_case("accept-encoding") && !field.eq_ignore_ascii_case("user-agent")
@@ -587,7 +769,7 @@ mod tests {
         };
         assert!(load_protoweb_cache(&dir, url, ua).await.is_none());
         store_protoweb_cache(&dir, url, ua, &first, true).await.unwrap();
-        let (body_path, _) = cache_paths(&dir, url, ua);
+        let (body_path, _) = cache_paths(&dir, url);
         assert!(body_path.parent().unwrap().ends_with("example.test"));
         let fallback = load_protoweb_cache(&dir, url, ua).await.unwrap();
         assert_eq!(fallback.body, b"live version one");
@@ -601,9 +783,51 @@ mod tests {
         store_protoweb_cache(&dir, url, ua, &updated, true).await.unwrap();
         let refreshed = load_protoweb_cache(&dir, url, ua).await.unwrap();
         assert_eq!(refreshed.body, b"live version two");
-        assert!(load_protoweb_cache(&dir, url, Some("different UA"))
-            .await
-            .is_none());
+        assert_eq!(load_protoweb_cache(&dir, url, Some("different UA"))
+            .await.unwrap().body, b"live version two");
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_protoweb_cache_is_shared_without_search_index_and_respects_invalidation() {
+        let dir = std::env::temp_dir().join(format!(
+            "retroweb-protoweb-legacy-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let hit = ProtoWebHit {
+            status: 200, content_type: "application/octet-stream".into(),
+            redirect_location: None, content_disposition: None,
+            forward_headers: vec![("vary".into(), "User-Agent, Accept-Encoding".into())],
+            body: b"old anonymous bytes".to_vec(),
+        };
+        for url in ["http://legacy.test/noindex?version=1", "ftp://legacy-ftp.test/file.bin"] {
+            store_protoweb_cache(&dir, url, Some("Old browser"), &hit, false).await.unwrap();
+            let (body, meta) = cache_paths(&dir, url);
+            let (old_body, old_meta) = legacy_cache_paths(&dir, url, Some("Old browser"));
+            // Simulate files written by the previous release, not the new path.
+            tokio::fs::rename(body, old_body).await.unwrap();
+            tokio::fs::rename(meta, &old_meta).await.unwrap();
+            let mut legacy: ProtoWebCacheMeta = serde_json::from_slice(&tokio::fs::read(&old_meta).await.unwrap()).unwrap();
+            legacy.body_sha256 = None;
+            tokio::fs::write(&old_meta, serde_json::to_vec(&legacy).unwrap()).await.unwrap();
+            let (cached, promotion) = load_protoweb_cache_with_index(&dir, url, Some("New browser"), None).await.unwrap();
+            assert_eq!(cached.body, hit.body);
+            let (_, old_meta) = legacy_cache_paths(&dir, url, Some("Old browser"));
+            let old: ProtoWebCacheMeta = serde_json::from_slice(&tokio::fs::read(&old_meta).await.unwrap()).unwrap();
+            promote_legacy_protoweb_cache(&dir, cached, promotion.unwrap()).await.unwrap();
+            let (_, shared_meta) = cache_paths(&dir, url);
+            let promoted: ProtoWebCacheMeta = serde_json::from_slice(&tokio::fs::read(shared_meta).await.unwrap()).unwrap();
+            assert_eq!(promoted.saved_at_unix_nanos, old.saved_at_unix_nanos);
+            assert_eq!(promoted.search_public, old.search_public);
+            assert!(!promoted.search_public);
+            assert!(old_meta.exists());
+            assert_eq!(load_protoweb_cache(&dir, url, None).await.unwrap().body, hit.body);
+            remove_protoweb_cache(&dir, url).await;
+            assert!(load_protoweb_cache(&dir, url, Some("Old browser")).await.is_none());
+            assert!(load_protoweb_cache(&dir, url, Some("New browser")).await.is_none());
+            store_protoweb_cache(&dir, url, Some("New browser"), &hit, false).await.unwrap();
+            assert_eq!(load_protoweb_cache(&dir, url, Some("Old browser")).await.unwrap().body, hit.body);
+        }
         let _ = tokio::fs::remove_dir_all(dir).await;
     }
 

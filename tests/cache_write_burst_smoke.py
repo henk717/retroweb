@@ -39,13 +39,15 @@ class Upstream(http.server.BaseHTTPRequestHandler):
 
 def key(url):
     digest=hashlib.sha256()
-    for part in ["live-raw", url, "", agent, "", "", "identity", ""]:
+    for part in ["live-raw", url, "", "", "", "", "", ""]:
         raw=part.encode()
         digest.update(len(raw).to_bytes(8,"big"))
         digest.update(raw)
     return digest.hexdigest()
 
-upstream=http.server.ThreadingHTTPServer(("127.0.0.1",0),Upstream)
+class FixtureServer(http.server.ThreadingHTTPServer):
+    request_queue_size=128
+upstream=FixtureServer(("127.0.0.1",0),Upstream)
 threading.Thread(target=upstream.serve_forever,daemon=True).start()
 try:
     with tempfile.TemporaryDirectory(prefix="retroweb-cache-write-burst-") as tmp:

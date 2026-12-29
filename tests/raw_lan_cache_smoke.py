@@ -22,7 +22,7 @@ def fetch(port,url,method='GET',data=None):
 def launch(binary,root,port,fixtureport):
  cfg=root/'config.toml';cfg.write_text(f'listen="127.0.0.1:{port}"\ndata_dir="{root}/data"\nmail_enabled=false\nrss_feeds=[]\nmodem_profile="unlimited"\nbrowservice_enabled=false\npipeline_order=["raw_live"]\n')
  env=dict(os.environ,NO_COLOR='1',HTTP_PROXY=f'http://127.0.0.1:{fixtureport}',HTTPS_PROXY=f'http://127.0.0.1:{fixtureport}',http_proxy=f'http://127.0.0.1:{fixtureport}',https_proxy=f'http://127.0.0.1:{fixtureport}',NO_PROXY='',no_proxy='')
- log=(root/'log').open('a+');proc=subprocess.Popen(['/bin/sh',binary,'run','-c',str(cfg)],cwd=root,env=env,stdout=log,stderr=log)
+ log=(root/'log').open('a+');proc=subprocess.Popen(([binary] if pathlib.Path(binary).read_bytes()[:4]==b'\x7fELF' else ['/bin/sh',binary])+['run','-c',str(cfg)],cwd=root,env=env,stdout=log,stderr=log)
  for _ in range(400):
   if proc.poll() is not None:raise RuntimeError((root/'log').read_text())
   try:socket.create_connection(('127.0.0.1',port),1).close();return proc,log
@@ -34,7 +34,7 @@ def stop(proc,log):
  except subprocess.TimeoutExpired:proc.kill();proc.wait()
  log.close()
 def meta(f):
- b=f.read_bytes();n=int.from_bytes(b[:4],'big');return json.loads(b[4:4+n])
+ b=f.read_bytes();n=int.from_bytes(b[:4],'big');return json.loads(b[4:4+n]) if n else {'final_url':''}
 with tempfile.TemporaryDirectory(prefix='retroweb-lan-cache-') as tmp:
  root=pathlib.Path(tmp);fixture=Server(('127.0.0.1',0),Fixture);threading.Thread(target=fixture.serve_forever,daemon=True).start();port=free_port();fp=fixture.server_port
  proc,log=launch(old,root,port,fp)
@@ -57,16 +57,18 @@ with tempfile.TemporaryDirectory(prefix='retroweb-lan-cache-') as tmp:
    # the same on-disk format and key variants so this regression remains runnable
    # without retaining a pre-fix binary. Check the key calculation against the
    # actual public entry before using it to create a redirect entry.
-   def key(mode,url,backend):
+   def key(mode,url,backend,shared=False):
     h=hashlib.sha256()
-    for v in [mode,url,backend,'Retro test browser','','','identity','']:
+    fields=['','','','',''] if shared else ['Retro test browser','','','identity','']
+    for v in [mode,url,backend]+fields:
      v=v.encode();h.update(len(v).to_bytes(8,'big'));h.update(v)
     return h.hexdigest()
-   assert (cache/(key('live-raw',public,'')+'.cache')).exists(),'cache-key validation failed'
+   assert any((cache/(key('live-raw',public,'',shared)+'.cache')).exists() for shared in (False,True)),'cache-key validation failed'
    body=b'fixture version 1'
    def seed(mode,url,backend,final):
     m=json.dumps({'content_type':'text/plain','headers':[],'final_url':final,'body_sha256':hashlib.sha256(body).hexdigest()},separators=(',',':')).encode()
-    (cache/(key(mode,url,backend)+'.cache')).write_bytes(len(m).to_bytes(4,'big')+m+body)
+    for shared in ((False,True) if mode=='live-raw' else (False,)):
+     (cache/(key(mode,url,backend,shared)+'.cache')).write_bytes(len(m).to_bytes(4,'big')+m+body)
    for url in hosts:
     for mode in ('live-raw','domain-raw'):
      for backend in ('',f'127.0.0.1:{fp}'):seed(mode,url,backend,url)

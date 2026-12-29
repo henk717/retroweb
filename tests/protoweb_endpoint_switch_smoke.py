@@ -15,9 +15,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
   elif mode=='new':status=200;body=b'NEW PROTOWEB COPY';ctype='text/plain'
   else:status=200;body=b'ORIGINAL PROTOWEB COPY';ctype='text/plain'
   self.send_response(status);self.send_header('Content-Type',ctype);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+class FixtureServer(http.server.ThreadingHTTPServer):
+ request_queue_size=128
 servers=[]
 for mode in ('original','missing','archive','new'):
- s=http.server.ThreadingHTTPServer(('127.0.0.1',0),Fixture);s.mode=mode;servers.append(s);threading.Thread(target=s.serve_forever,daemon=True).start()
+ s=FixtureServer(('127.0.0.1',0),Fixture);s.mode=mode;servers.append(s);threading.Thread(target=s.serve_forever,daemon=True).start()
 original,missing,archive,new=servers
 try:
  with tempfile.TemporaryDirectory(prefix='rw-proto-switch-') as name:
@@ -56,10 +58,12 @@ try:
     while len(list((data/'cache/protoweb/cached.test').glob('*.meta.json')))<len(urls) and time.monotonic()<deadline:time.sleep(.05)
     assert len(list((data/'cache/protoweb/cached.test').glob('*.meta.json')))==len(urls)
     assert req('http://cached.test:2004/')[2]==b'WRONG ARCHIVE COPY' # distinct, also cached
+    wb=req('http://cached.test:2004/',ua='Different browser')
+    assert wb[1].startswith('wayback-cache') and wb[2]==b'WRONG ARCHIVE COPY',wb
     assert req('ftp://cached.test/file.bin')[2]==b'ORIGINAL PROTOWEB COPY'
     for endpoint in (f'127.0.0.1:{missing.server_port}','127.0.0.1:1','protoweb.invalid:7851',''):
      change(endpoint)
-     with concurrent.futures.ThreadPoolExecutor(max_workers=50) as pool:results=list(pool.map(req,urls))
+     with concurrent.futures.ThreadPoolExecutor(max_workers=50) as pool:results=list(pool.map(lambda url:req(url,ua='Other browser'),urls))
      assert all(r==(200,'protoweb-cache',b'ORIGINAL PROTOWEB COPY') for r in results),(endpoint,[r for r in results if r!=(200,'protoweb-cache',b'ORIGINAL PROTOWEB COPY')][:5])
      assert req('/_proxy/http://cached.test/')[1:] == ('protoweb-cache',b'ORIGINAL PROTOWEB COPY')
      assert req('ftp://cached.test/file.bin')[1:] == ('ftp-protoweb-cache',b'ORIGINAL PROTOWEB COPY')
@@ -70,8 +74,18 @@ try:
     # host does. Automatic Wayback selection must not discard that valid copy.
     change('protoweb.invalid:7851')
     assert req(urls[0],ua='Different browser')==(200,'protoweb-cache',b'ORIGINAL PROTOWEB COPY')
-    assert req('http://miniclip.com/',ua=ua)[:2]==(301,'protoweb-cache-redirect')
-    assert req('http://www.miniclip.com/',ua=ua)==(200,'protoweb-cache',b'CACHED LEGACY PAGE')
+    assert req('http://miniclip.com/',ua='Different browser')[:2]==(301,'protoweb-cache-redirect')
+    assert req('http://www.miniclip.com/',ua='Different browser')==(200,'protoweb-cache',b'CACHED LEGACY PAGE')
+    # Promotion must publish the exact shared SHA256(URL) slot, rather than
+    # creating yet another per-browser entry. Old files remain intact.
+    page='http://www.miniclip.com/'
+    folder=data/'cache/protoweb/www.miniclip.com'
+    shared=folder/(hashlib.sha256(page.encode()).hexdigest()+'.meta.json')
+    old=folder/(hashlib.sha256((page+'\n'+ua).encode()).hexdigest()+'.meta.json')
+    deadline=time.monotonic()+10
+    while not shared.exists() and time.monotonic()<deadline:time.sleep(.02)
+    assert shared.exists() and old.exists(), 'legacy entry not promoted or original removed'
+    assert req(page,ua='Third browser')==(200,'protoweb-cache',b'CACHED LEGACY PAGE')
     assert req('http://www.miniclip.com/missing',ua=ua)[2]==b'WRONG ARCHIVE COPY'
     assert req('http://www.miniclip.com/private',ua='Different browser')[2]==b'WRONG ARCHIVE COPY'
     assert req('http://alias.test/')[0]==302
@@ -89,13 +103,14 @@ try:
     # Refresh the whole existing cache concurrently, including legacy backup
     # leftovers from a killed earlier process. Never overwrite those leftovers.
     for url in urls:
-     key=hashlib.sha256((url+'\nRetroWeb switch fixture').encode()).hexdigest()
+     key=hashlib.sha256(url.encode()).hexdigest()
      (data/'cache/protoweb/cached.test'/(key+'.body.backup')).write_bytes(b'old interrupted backup')
     change(f'127.0.0.1:{new.server_port}')
     with concurrent.futures.ThreadPoolExecutor(max_workers=50) as pool:
-     assert all(r==(200,'real-protoweb',b'NEW PROTOWEB COPY') for r in pool.map(req,urls))
+     results=list(pool.map(req,urls))
+    assert all(r==(200,'real-protoweb',b'NEW PROTOWEB COPY') for r in results),[r for r in results if r!=(200,'real-protoweb',b'NEW PROTOWEB COPY')][:5]
     change('')
-    with concurrent.futures.ThreadPoolExecutor(max_workers=50) as pool:results=list(pool.map(req,urls))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=50) as pool:results=list(pool.map(lambda url:req(url,ua='Other browser'),urls))
     assert all(r==(200,'protoweb-cache',b'NEW PROTOWEB COPY') for r in results),[r for r in results if r!=(200,'protoweb-cache',b'NEW PROTOWEB COPY')][:5]
     assert all(p.read_bytes()==b'old interrupted backup' for p in (data/'cache/protoweb/cached.test').glob('*.body.backup'))
     assert 'could not update ProtoWeb cache' not in (root/'log').read_text()

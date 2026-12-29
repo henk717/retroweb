@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Warm HTTP + FTP with IE-style Accept-Encoding, stop upstream and verify cache safety."""
-import http.client,http.server,socket,threading,tempfile,pathlib,subprocess,os,sys,time,gzip
+import hashlib,json,http.client,http.server,socket,threading,tempfile,pathlib,subprocess,os,sys,time,gzip
 binary=str(pathlib.Path(sys.argv[1]).resolve()); seen=[]
 class Server(http.server.ThreadingHTTPServer):daemon_threads=True
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -32,10 +32,35 @@ with tempfile.TemporaryDirectory() as tmp:
    for u in urls:assert request(port,u)[0] in (200,301),u
    assert request(port,'http://www.inode.test/encoded')[0]==200
    assert request(port,'ftp://alice:secret@archive.test/')[0]==200
+   # Seed a previous-version entry: a URL+UA hash with no checksum, but a
+   # public-cache marker. Its query URL is excluded from the optional search
+   # index, so this must work even when the index cannot supply a hint.
+   old_url='http://www.inode.test/legacy?copy=1'
+   old_agent='Old browser, previous version'
+   old_key=hashlib.sha256((old_url+'\n'+old_agent).encode()).hexdigest()
+   folder=data/'cache/protoweb/www.inode.test';folder.mkdir(parents=True,exist_ok=True)
+   (folder/(old_key+'.meta.json')).write_text(json.dumps(dict(original_url=old_url,user_agent=old_agent,status=200,content_type='text/plain',redirect_location=None,forward_headers=[],search_public=True)))
+   (folder/(old_key+'.body')).write_bytes(b'LEGACY CACHED')
+   deadline=time.monotonic()+10
+   while len(list((data/'cache/protoweb').glob('*/*.meta.json')))<6 and time.monotonic()<deadline:time.sleep(.02)
    server.shutdown();server.server_close()
+   proc.terminate();proc.wait(timeout=10)
+   cfg=root/'config';cfg.write_text(cfg.read_text().replace(f'127.0.0.1:{server.server_port}','127.0.0.1:1'))
+   proc=subprocess.Popen(runner+['run','-c',str(cfg)],cwd=root,stdout=log,stderr=log,env=dict(os.environ,NO_COLOR='1'))
+   for _ in range(200):
+    if proc.poll() is not None:raise RuntimeError((root/'log').read_text())
+    try:socket.create_connection(('127.0.0.1',port),1).close();break
+    except OSError:time.sleep(.05)
+   else:raise AssertionError('restart timeout')
+   assert request(port,old_url,{'User-Agent':'Another browser'})[1:] == ('protoweb-cache',None,b'LEGACY CACHED')
+   shared=folder/(hashlib.sha256(old_url.encode()).hexdigest()+'.meta.json')
+   deadline=time.monotonic()+10
+   while not shared.exists() and time.monotonic()<deadline:time.sleep(.02)
+   assert shared.exists() and (folder/(old_key+'.meta.json')).exists()
+   assert request(port,old_url,{'User-Agent':'Third browser'})[1:] == ('protoweb-cache',None,b'LEGACY CACHED')
    for u in urls:
-    status,source,location,body=request(port,u);assert status in (200,301) and source.startswith(('protoweb-cache','ftp-protoweb-cache')),(u,status,source,body[:200]);print('cached',u,status,source)
-   assert request(port,'http://www.inode.test/encoded')[1:] == ('protoweb-cache',None,b'ENCODED')
+    status,source,location,body=request(port,u,{'User-Agent':'Mozilla/5.0 different browser','Accept-Encoding':'identity'});assert status in (200,301) and source.startswith(('protoweb-cache','ftp-protoweb-cache')),(u,status,source,body[:200]);print('cached',u,status,source)
+   assert request(port,'http://www.inode.test/encoded',{'User-Agent':'Different browser','Accept-Encoding':'identity'})[1:] == ('protoweb-cache',None,b'ENCODED')
    assert request(port,'ftp://alice:secret@archive.test/')[1]!='ftp-protoweb-cache'
    assert request(port,'ftp://archive.test/',{'Authorization':'Basic YTpi'})[1]!='ftp-protoweb-cache'
    assert request(port,'http://www.inode.test/',{'Accept-Encoding':'gzip, identity;q=0'})[1]!='protoweb-cache'

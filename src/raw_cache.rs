@@ -22,7 +22,7 @@ fn store_lock(path: &Path) -> std::sync::Arc<tokio::sync::Mutex<()>> {
 const MAX_META: usize = 64 * 1024;
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub content_type: String,
     pub headers: Vec<(String, String)>,
@@ -39,7 +39,13 @@ struct Meta {
     external_body: bool,
 }
 
-pub fn key(req: &ParsedRequest, url: &str, mode: &str, backend: Option<crate::config::BackendAddress>, link_mode: crate::html_retro::LinkMode) -> Option<String> {
+pub(crate) struct CacheKey {
+    pub primary: String,
+    pub legacy: Option<String>,
+    pub shared: bool,
+}
+
+pub fn key(req: &ParsedRequest, url: &str, mode: &str, backend: Option<crate::config::BackendAddress>, link_mode: crate::html_retro::LinkMode) -> Option<CacheKey> {
     // The Navigator's own speed/era cookies are never sent upstream. Do not
     // accidentally disable its anonymous raw cache just by assigning a line ID.
     let has_private_cookie = req.header("cookie").is_some_and(|cookies| {
@@ -57,14 +63,24 @@ pub fn key(req: &ParsedRequest, url: &str, mode: &str, backend: Option<crate::co
         || ["cache-control", "pragma"].iter().filter_map(|h| req.header(h)).any(|v| {
             let v = v.to_ascii_lowercase(); v.contains("no-cache") || v.contains("no-store") || v.contains("max-age=0")
         }) { return None; }
-    let mut hash = Sha256::new();
-    for v in [mode, url, &backend.map(|v| v.to_string()).unwrap_or_default(),
-        req.header("user-agent").unwrap_or(""), req.header("accept").unwrap_or(""),
+    let backend = backend.map(|v| v.to_string()).unwrap_or_default();
+    let old_fields = [req.header("user-agent").unwrap_or(""), req.header("accept").unwrap_or(""),
         req.header("accept-language").unwrap_or(""), req.header("accept-encoding").unwrap_or(""),
-        req.header("referer").unwrap_or("")] {
-        hash.update((v.len() as u64).to_be_bytes()); hash.update(v.as_bytes());
-    }
-    Some(hex::encode(hash.finalize()))
+        req.header("referer").unwrap_or("")];
+    let hash_key = |fields: [&str; 5]| {
+        let mut hash = Sha256::new();
+        for v in [mode, url, backend.as_str()].into_iter().chain(fields) {
+            hash.update((v.len() as u64).to_be_bytes()); hash.update(v.as_bytes());
+        }
+        hex::encode(hash.finalize())
+    };
+    // Generic raw-live uses RetroWeb's own fixed upstream UA and doesn't
+    // forward any of these browser headers. Domain-raw actually forwards them.
+    let shared = mode == "live-raw";
+    let old = hash_key(old_fields);
+    let primary = if shared { hash_key([""; 5]) } else { old.clone() };
+    let legacy = (old != primary).then_some(old);
+    Some(CacheKey { primary, legacy, shared })
 }
 
 pub fn response_safe(status: u16, headers: &reqwest::header::HeaderMap, final_url: &str) -> bool {
@@ -279,6 +295,26 @@ pub async fn invalidate(dir: &Path, key: &str) {
     }
 }
 
+/// Keep a marker at the shared key after an invalidation, so a previously
+/// anonymous but now private/non-storable URL cannot resurrect a legacy key.
+pub(crate) async fn invalidate_shared(dir: &Path, key: &str) {
+    let dest = path(dir, key);
+    let lock = store_lock(&dest);
+    let _guard = lock.lock().await;
+    let body = external_for(&dest).await;
+    let result = async {
+        let tmp = crate::cache_dedup::stage_cache_file(&dest, Vec::new()).await?;
+        crate::cache_dedup::publish_cache_file(tmp, &dest).await
+    }.await;
+    match result {
+        Ok(()) => if let Some(body) = body { remove_body(dir, body).await; },
+        Err(error) => {
+            tracing::warn!("could not mark raw-live cache invalidated: {error}");
+            if let Some(body) = body { remove_body(dir, body).await; }
+        }
+    }
+}
+
 /// Migrate one legacy inline entry opportunistically during idle backfill.
 pub(crate) async fn migrate_legacy_idle(dir:&Path,p:&Path) -> bool {
     if !crate::cache_dedup::idle() {return false;}
@@ -286,7 +322,7 @@ pub(crate) async fn migrate_legacy_idle(dir:&Path,p:&Path) -> bool {
     let Ok(_guard)=lock.try_lock() else {return false;};
     let Some(key)=p.file_stem().and_then(|s|s.to_str()) else {return true;};
     if key.len()!=64 || !key.bytes().all(|b|b.is_ascii_hexdigit()) || p!=path(dir,key) {return true;}
-    let Some(meta)=read_meta(p).await else {return false;};
+    let Some(meta)=read_meta(p).await else {return tokio::fs::metadata(p).await.is_ok_and(|m| m.len()==0);};
     if meta.external_body {return true;}
     let Some(entry)=load(dir,key).await else {return false;};
     if write_entry(dir,key,&entry).await.is_err() {return false;}

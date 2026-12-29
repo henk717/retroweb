@@ -48,7 +48,7 @@ with tempfile.TemporaryDirectory(prefix='retroweb-cab-fallback-') as d:
     root=pathlib.Path(d);server=Server(('127.0.0.1',0),Fake);threading.Thread(target=server.serve_forever,daemon=True).start()
     with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     cfg=root/'config.toml';cfg.write_text(f'listen="127.0.0.1:{port}"\ndata_dir="{root}/data"\nmail_enabled=false\nbrowservice_enabled=false\nrss_feeds=[]\nmodem_profile="unlimited"\npipeline_order=["real_protoweb"]\nprotoweb_proxy="127.0.0.1:{server.server_address[1]}"\n')
-    log=(root/'server.log').open('w+');proc=subprocess.Popen(['/bin/sh',binary,'run','-c',str(cfg)],cwd=root,stdout=log,stderr=subprocess.STDOUT,env=dict(os.environ,NO_COLOR='1'))
+    log=(root/'server.log').open('w+');proc=subprocess.Popen(([binary] if pathlib.Path(binary).read_bytes()[:4]==b'\x7fELF' else ['/bin/sh',binary])+['run','-c',str(cfg)],cwd=root,stdout=log,stderr=subprocess.STDOUT,env=dict(os.environ,NO_COLOR='1'))
     try:
         for _ in range(500):
             if proc.poll() is not None:raise RuntimeError((root/'server.log').read_text())
@@ -67,10 +67,10 @@ with tempfile.TemporaryDirectory(prefix='retroweb-cab-fallback-') as d:
         st,h,b=request(port,url+'missing',method='HEAD');assert st==200 and not b and h['content-length']==str(len(LIVE)) and h['last-modified'] and h['x-retroweb-source']=='protoweb-cache-stale-cab',(st,h,b)
         for path in ('/fake.cab','/private.cab','/nostore.cab','/page.asp'):
             result=request(port,base+path+'?a');assert result[0]==200,(path,result)
-        # No cross-host, path, user-agent, private, malformed, or general-page fallback.
+        # No cross-host/path, private, malformed, or general-page fallback. Browser identity does not partition archival CABs.
         assert request(port,'http://other.example.test/control.cab?missing')[0]!=200
         assert request(port,base+'/different.cab?missing')[0]==404
-        assert request(port,url+'missing',headers={'User-Agent':'different browser'})[0]==404
+        expect(request(port,url+'missing',headers={'User-Agent':'different browser'}),200,LIVE,'protoweb-cache-stale-cab')
         assert request(port,base+'/page.asp?missing')[2]==b'page missing'
         assert request(port,url+'missing',headers={'Cookie':'SID=private'})[0]==404
         assert request(port,url+'missing',headers={'Range':'bytes=0-3'})[0]==404
@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory(prefix='retroweb-cab-fallback-') as d:
         assert request(port,url+'missing',headers={'Cache-Control':'no-store'})[0]==404
         assert request(port,url+'missing',method='POST',body=b'x')[0]==500
         server.shutdown();server.server_close()
-        expect(request(port,url+'new'),200,NEW,'protoweb-cache')
+        expect(request(port,url+'new',headers={'User-Agent':'different browser'}),200,NEW,'protoweb-cache')
         expect(request(port,url+'offline'),200,LIVE,'protoweb-cache-stale-cab')
         expect(request(port,url+'offline',headers={'Cache-Control':'no-cache'}),200,LIVE,'protoweb-cache-stale-cab')
         for path in ('/fake.cab?other','/private.cab?other','/nostore.cab?other','/page.asp?other'):
