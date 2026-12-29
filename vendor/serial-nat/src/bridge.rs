@@ -10,7 +10,7 @@ use crate::icmp::handle_icmp_request;
 use crate::ip::{build_ipv4_packet, Ipv4Packet, DEFAULT_TTL, PROTO_ICMP, PROTO_TCP, PROTO_UDP};
 use crate::ppp::{PppConfig, PppSession, PppStats, DEFAULT_PPP_MRU};
 use crate::slip::{encode_into, SlipDecoder, DEFAULT_MAX_FRAME_LEN};
-use crate::tcp::{MailProxyPorts, PortForward, TcpProxy};
+use crate::tcp::{MailProxyPorts, PortForward, ServiceRouting, TcpProxy};
 use crate::udp::UdpProxy;
 
 /// Serial link framing protocol.
@@ -38,6 +38,7 @@ pub struct BridgeConfig {
     pub transparent_http_proxy_8080: bool,
     /// Optional internal mail services receiving plaintext SMTP/POP3/IMAP ports.
     pub transparent_mail_proxy: Option<MailProxyPorts>,
+    pub service_routing: ServiceRouting,
     /// Bypass transparent interception and gateway-to-host shortcuts for raw-network PPP profiles.
     /// SOCKS egress restrictions still apply.
     pub direct_network: bool,
@@ -57,6 +58,7 @@ impl Default for BridgeConfig {
             transparent_http_proxy: None,
             transparent_http_proxy_8080: false,
             transparent_mail_proxy: None,
+            service_routing: ServiceRouting::default(),
             direct_network: false,
             egress_policy: crate::egress::EgressPolicy::Direct,
             link_mode: LinkMode::Slip,
@@ -122,6 +124,7 @@ impl Bridge {
         )?;
         let session_policy = config.egress_policy.clone().select_for_session();
         tcp.set_egress_policy(session_policy.clone());
+        tcp.set_service_routing(config.service_routing);
         let mut udp = UdpProxy::new(
             config.gateway_ip,
             config.dns_target,
@@ -130,7 +133,8 @@ impl Bridge {
             config.verbose,
         );
         udp.set_egress_policy(session_policy);
-        if config.transparent_http_proxy.is_some() && !config.direct_network {
+        if !config.direct_network && (config.transparent_http_proxy.is_some()
+            || config.service_routing.external_mail || config.service_routing.external_messenger) {
             tcp.set_dns_names(names.clone());
             udp.set_dns_names(names);
         }

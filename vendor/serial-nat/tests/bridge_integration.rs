@@ -712,6 +712,65 @@ fn end_to_end_real_pty_pair_bridge_icmp_ping() {
 }
 
 #[test]
+fn scoped_mail_bridge_uses_dns_hostname_even_for_shared_real_addresses() {
+    use serial_nat::tcp::{MailProxyPorts, ServiceRouting};
+    let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+    dns.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let SocketAddr::V4(dns_addr) = dns.local_addr().unwrap() else { unreachable!() };
+    let local = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = local.local_addr().unwrap().port();
+    let remote = TcpListener::bind((Ipv4Addr::new(127,0,0,2),port)).unwrap();
+    for listener in [&local,&remote] { listener.set_nonblocking(true).unwrap(); }
+    let mut bridge = Bridge::new(BridgeConfig {
+        dns_target: dns_addr,
+        transparent_mail_proxy: Some(MailProxyPorts { pop3: Some(port), ..Default::default() }),
+        service_routing: ServiceRouting { external_mail: true, external_messenger: true },
+        ..BridgeConfig::default()
+    }).unwrap();
+    let mut dec = SlipDecoder::default();
+    let mut synthetic = Vec::new();
+    for (i,(host,expected,unexpected)) in [("pop.yahoo.com",&local,&remote), ("pop.external.test",&remote,&local)].into_iter().enumerate() {
+        let mut q = vec![0x12,i as u8,1,0,0,1,0,0,0,0,0,0];
+        for label in host.split('.') { q.push(label.len() as u8); q.extend_from_slice(label.as_bytes()); }
+        q.extend_from_slice(&[0,0,1,0,1]);
+        let udp = build_udp_packet(GUEST_IP,GATEWAY_IP,50001+i as u16,53,&q);
+        bridge.feed_slip_bytes(&slip_ipv4(GUEST_IP,GATEWAY_IP,PROTO_UDP,1,&udp),Instant::now());
+        let mut buf = [0;512]; let (n,from) = dns.recv_from(&mut buf).unwrap(); assert_eq!(&buf[..n],&q);
+        let mut answer = q; answer[2]=0x81; answer[3]=0x80; answer[7]=1;
+        answer.extend_from_slice(&[0xc0,0x0c,0,1,0,1,0,0,0,60,0,4,127,0,0,2]);
+        dns.send_to(&answer,from).unwrap();
+        let deadline = Instant::now()+Duration::from_secs(3);
+        let mut virtual_ip = None;
+        while virtual_ip.is_none() && Instant::now()<deadline {
+            bridge.poll_network(Instant::now());
+            for frame in drain_ip_frames(&mut bridge,&mut dec) {
+                let ip=Ipv4Packet::parse(&frame).unwrap();
+                if ip.protocol==PROTO_UDP {
+                    let d=UdpDatagram::parse(ip.src,ip.dst,ip.payload).unwrap().payload;
+                    virtual_ip=Some(Ipv4Addr::from(<[u8;4]>::try_from(&d[d.len()-4..]).unwrap()));
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let ip = virtual_ip.expect("hostname mapping"); assert_eq!(ip.octets()[..2],[198,18]); synthetic.push(ip);
+        let syn=build_tcp_segment(TcpBuildArgs { src_ip:GUEST_IP, dst_ip:ip, src_port:51001+i as u16,
+            dst_port:port, seq:1234, ack:0, flags:FLAG_SYN, window:4096, mss:Some(512), payload:&[] });
+        bridge.feed_slip_bytes(&slip_ipv4(GUEST_IP,ip,PROTO_TCP,2,&syn),Instant::now());
+        let deadline=Instant::now()+Duration::from_secs(3);
+        loop {
+            bridge.poll_network(Instant::now());
+            match expected.accept() {
+                Ok(_) => break,
+                Err(e) if e.kind()==std::io::ErrorKind::WouldBlock && Instant::now()<deadline => thread::sleep(Duration::from_millis(2)),
+                Err(e) => panic!("wrong route for {host}: {e}"),
+            }
+        }
+        assert_eq!(unexpected.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    }
+    assert_ne!(synthetic[0],synthetic[1]);
+}
+
+#[test]
 fn transparent_dns_identity_reaches_private_https_listener() {
     let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
     dns.set_read_timeout(Some(Duration::from_secs(3))).unwrap();

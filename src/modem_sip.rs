@@ -2215,6 +2215,7 @@ fn serve_caller(
         settings.modem_link_profile,
         transparent_http_proxy,
         mail_proxy,
+        crate::modem_runtime::ppp_service_routing(&settings),
         settings.browservice_enabled.then_some(settings.browservice_port),
         policy,
         Some((&state.data_dir, settings.retro_services_only, Some(state.as_ref()))),

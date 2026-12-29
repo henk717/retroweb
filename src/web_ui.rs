@@ -548,6 +548,9 @@ const STUDIO_HTML: &str = concat!(r##"<!DOCTYPE html>
             </label>
           </div>
           <label><input type="checkbox" id="cfgRetroServicesOnly"> Retro services only (block general Internet and LAN access)</label>
+          <div><label><input type="checkbox" id="cfgPppExternalMail"> Allow external e-mail servers over PPP</label></div>
+          <div><label><input type="checkbox" id="cfgPppExternalMessenger"> Allow external messenger servers over PPP</label></div>
+          <div style="font-size:11px;margin:4px 0 8px;">Keep original providers local; other servers use the configured Internet/SOCKS route. Retro services only overrides both options. Reconnect PPP after changing them.</div>
           <div style="margin-bottom:6px;">
             <strong>Emulated 1990s Startpages &amp; Webmail:</strong>
             <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:4px;">
@@ -1623,6 +1626,8 @@ async function refreshStatus() {
   document.getElementById('cfgModemEnabled').checked = st.settings.virtual_modem_enabled || false;
   document.getElementById('cfgModemSound').checked = st.settings.modem_dial_sound_enabled !== false;
   document.getElementById('cfgRetroServicesOnly').checked = !!st.settings.retro_services_only;
+  document.getElementById('cfgPppExternalMail').checked = !!st.settings.ppp_external_mail_enabled;
+  document.getElementById('cfgPppExternalMessenger').checked = !!st.settings.ppp_external_messenger_enabled;
   document.getElementById('cfgModemPort').value = st.settings.modem_serial_port || '';
   document.getElementById('cfgModemBaud').value = st.settings.modem_baud_rate || 115200;
   document.getElementById('cfgModemLinkProfile').value = st.settings.modem_link_profile ?? 'v90_56k';
@@ -2082,6 +2087,8 @@ async function saveGlobalSettings() {
   s.virtual_modem_enabled = document.getElementById('cfgModemEnabled').checked;
   s.modem_dial_sound_enabled = document.getElementById('cfgModemSound').checked;
   s.retro_services_only = document.getElementById('cfgRetroServicesOnly').checked;
+  s.ppp_external_mail_enabled = document.getElementById('cfgPppExternalMail').checked;
+  s.ppp_external_messenger_enabled = document.getElementById('cfgPppExternalMessenger').checked;
   s.modem_serial_port = document.getElementById('cfgModemPort').value.trim();
   s.modem_baud_rate = parseInt(document.getElementById('cfgModemBaud').value || '115200', 10);
   s.modem_link_profile = document.getElementById('cfgModemLinkProfile').value;
@@ -2534,6 +2541,8 @@ pub async fn handle_web_ui_or_api(
                 #[serde(default)]
                 modem_dial_sound_enabled: Option<bool>,
                 retro_services_only: Option<bool>,
+                ppp_external_mail_enabled: Option<bool>,
+                ppp_external_messenger_enabled: Option<bool>,
                 #[serde(default)]
                 modem_serial_port: Option<String>,
                 #[serde(default)]
@@ -2676,6 +2685,12 @@ pub async fn handle_web_ui_or_api(
                 }
                 if let Some(enabled) = inc.retro_services_only {
                     cur.retro_services_only = enabled;
+                }
+                if let Some(enabled) = inc.ppp_external_mail_enabled {
+                    cur.ppp_external_mail_enabled = enabled;
+                }
+                if let Some(enabled) = inc.ppp_external_messenger_enabled {
+                    cur.ppp_external_messenger_enabled = enabled;
                 }
                 if let Some(port) = inc.modem_serial_port {
                     cur.modem_serial_port = port.trim().chars().take(256).collect();

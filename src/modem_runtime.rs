@@ -18,7 +18,7 @@ use crate::modem_link::{LinkProfile, LinkQueue};
 use crate::throttle::ModemProfile;
 use serial_nat::bridge::{Bridge, BridgeConfig, LinkMode};
 use serial_nat::ppp::{CpState, PROTO_IPV4};
-use serial_nat::tcp::MailProxyPorts;
+use serial_nat::tcp::{MailProxyPorts, ServiceRouting};
 use crate::dial_plan::{DialAction, DialKind};
 
 pub(crate) trait ModemPort: Read + Write + Send {
@@ -133,6 +133,7 @@ fn open_modem_port(port_name: &str, baud_rate: u32, exclusive: bool) -> anyhow::
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ModemSettingsKey {
     retro_services_only: bool,
+    service_routing: ServiceRouting,
     enabled: bool,
     port: String,
     baud_rate: u32,
@@ -149,6 +150,7 @@ impl From<&RuntimeSettings> for ModemSettingsKey {
         Self {
             incoming_ports,
             retro_services_only: settings.retro_services_only,
+            service_routing: ppp_service_routing(settings),
             enabled: settings.virtual_modem_enabled,
             port: crate::modem_inbound::serial_target(&settings.modem_serial_port)
                 .unwrap_or_else(|| settings.modem_serial_port.trim().to_string()),
@@ -158,6 +160,13 @@ impl From<&RuntimeSettings> for ModemSettingsKey {
             routes: settings.modem_custom_dials.clone(),
             dial_plan: settings.dial_plan.clone(),
         }
+    }
+}
+
+pub(crate) fn ppp_service_routing(settings: &RuntimeSettings) -> ServiceRouting {
+    ServiceRouting {
+        external_mail: settings.ppp_external_mail_enabled,
+        external_messenger: settings.ppp_external_messenger_enabled,
     }
 }
 
@@ -253,6 +262,7 @@ pub fn spawn_modem_service(
                             let link_profile = key.link_profile;
                             let browservice_port = key.browservice_port;
                             let retro_services_only = key.retro_services_only;
+                            let service_routing = key.service_routing;
                             let worker_port = port_name.clone();
                             let serial_registry = state.serial_incoming.clone();
                             let result = thread::Builder::new()
@@ -261,7 +271,7 @@ pub fn spawn_modem_service(
                                     run_serial_modem(
                                         worker_port, baud_rate, link_profile, browservice_port,
                                         transparent_http_proxy, transparent_mail_proxy, routes,
-                                        dial_plan, bbs_data_dir, retro_services_only, sip_dial,
+                                        dial_plan, bbs_data_dir, retro_services_only, service_routing, sip_dial,
                                         worker_sound, worker_stop, incoming, serial_registry,
                                     )
                                 });
@@ -296,6 +306,7 @@ fn run_serial_modem(
     dial_plan: crate::dial_plan::DialPlan,
     bbs_data_dir: std::path::PathBuf,
     retro_services_only: bool,
+    service_routing: ServiceRouting,
     sip_dial: crate::modem_sip::SipDialContext,
     sound_enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -353,6 +364,7 @@ fn run_serial_modem(
                         &dial_plan,
                         &bbs_data_dir,
                         retro_services_only,
+                        service_routing,
                         &sip_dial,
                         &sound_enabled,
                         &stop,
@@ -386,6 +398,7 @@ fn handle_modem_byte(
     dial_plan: &crate::dial_plan::DialPlan,
     bbs_data_dir: &std::path::Path,
     retro_services_only: bool,
+    service_routing: ServiceRouting,
     sip_dial: &crate::modem_sip::SipDialContext,
     sound_enabled: &AtomicBool,
     stop: &AtomicBool,
@@ -561,6 +574,7 @@ fn handle_modem_byte(
                     link_profile,
                     transparent_http_proxy,
                     transparent_mail_proxy,
+                    service_routing,
                     browservice_port,
                     serial_nat::egress::EgressPolicy::load(bbs_data_dir, retro_services_only),
                     Some((bbs_data_dir, retro_services_only, None)),
@@ -586,6 +600,7 @@ fn handle_modem_byte(
                 Some(transparent_http_proxy),
                 true,
                 transparent_mail_proxy,
+                service_routing,
                 false,
                 browservice_port,
                 serial_nat::egress::EgressPolicy::load(bbs_data_dir, retro_services_only),
@@ -832,6 +847,7 @@ pub(crate) fn run_ppp_profile(
     link_profile: ModemProfile,
     transparent_http_proxy: SocketAddrV4,
     transparent_mail_proxy: Option<MailProxyPorts>,
+    service_routing: ServiceRouting,
     browservice_port: Option<u16>,
     policy: serial_nat::egress::EgressPolicy,
     policy_source: Option<(&std::path::Path, bool, Option<&crate::config::AppState>)>,
@@ -898,17 +914,20 @@ pub(crate) fn run_ppp_profile(
     } else { port };
     let restricted = policy.restricted();
     let intercepted = !profile.direct_network;
+    let offline = matches!(policy, serial_nat::egress::EgressPolicy::RetroOnly)
+        || matches!(&policy, serial_nat::egress::EgressPolicy::Socks5(pool) if pool.is_empty());
     run_ppp_service_with_policy(
         port,
         baud_rate,
         shaped,
         (intercepted && (restricted || profile.transparent_http_proxy)).then_some(transparent_http_proxy),
         intercepted && (restricted || profile.proxy_8080),
-        if intercepted && profile.transparent_mail_proxy {
+        if intercepted && (profile.transparent_mail_proxy || service_routing.external_mail || offline) {
             transparent_mail_proxy
         } else {
             None
         },
+        service_routing,
         profile.direct_network,
         if restricted || profile.direct_network {
             None
@@ -938,7 +957,7 @@ pub(crate) fn run_ppp_service(
     browservice_port: Option<u16>,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
-    run_ppp_service_with_policy(port, baud_rate, profile, transparent_http_proxy, proxy_8080, transparent_mail_proxy, direct_network, browservice_port, serial_nat::egress::EgressPolicy::Direct, None, None, stop)
+    run_ppp_service_with_policy(port, baud_rate, profile, transparent_http_proxy, proxy_8080, transparent_mail_proxy, ServiceRouting::default(), direct_network, browservice_port, serial_nat::egress::EgressPolicy::Direct, None, None, stop)
 }
 
 pub(crate) fn run_ppp_service_with_policy(
@@ -948,6 +967,7 @@ pub(crate) fn run_ppp_service_with_policy(
     transparent_http_proxy: Option<SocketAddrV4>,
     proxy_8080: bool,
     transparent_mail_proxy: Option<MailProxyPorts>,
+    service_routing: ServiceRouting,
     direct_network: bool,
     browservice_port: Option<u16>,
     egress_policy: serial_nat::egress::EgressPolicy,
@@ -963,6 +983,7 @@ pub(crate) fn run_ppp_service_with_policy(
     config.transparent_http_proxy = transparent_http_proxy;
     config.transparent_http_proxy_8080 = proxy_8080;
     config.transparent_mail_proxy = transparent_mail_proxy;
+    config.service_routing = service_routing;
     config.direct_network = direct_network;
     let mut browservice_port = if egress_policy.restricted() { None } else { browservice_port };
     let initial_policy = egress_policy.clone();
@@ -1019,7 +1040,10 @@ pub(crate) fn run_ppp_service_with_policy(
             policy_checked = now;
             if let Some((dir, retro_only, state)) = policy_source {
                 let retro_only = match state {
-                    Some(state) => match state.settings.try_read() { Ok(settings) => settings.retro_services_only, Err(_) => return Ok(()) },
+                    Some(state) => match state.settings.try_read() {
+                        Ok(settings) if ppp_service_routing(&settings) == service_routing => settings.retro_services_only,
+                        _ => return Ok(()),
+                    },
                     None => retro_only,
                 };
                 if serial_nat::egress::EgressPolicy::load(dir, retro_only) != initial_policy { return Ok(()); }
@@ -1487,7 +1511,7 @@ mod tests {
                 (EgressPolicy::Direct, b"\r\nCONNECT\r\n"),
             ] {
                 let mut port = RecordingPort::default();
-                run_ppp_profile(&mut port, 115200, profile, link, local, None, Some(88),
+                run_ppp_profile(&mut port, 115200, profile, link, local, None, Default::default(), Some(88),
                     policy, None, None, &stop).unwrap();
                 assert_eq!(port.0, expected);
             }
@@ -1496,7 +1520,7 @@ mod tests {
         // Existing transparent profiles still accept calls in no-sites mode.
         for profile in [PppProfile::full_shaped(), PppProfile::transparent_only()] {
             let mut port = RecordingPort::default();
-            run_ppp_profile(&mut port, 115200, profile, link, local, None, Some(88),
+            run_ppp_profile(&mut port, 115200, profile, link, local, None, Default::default(), Some(88),
                 EgressPolicy::RetroOnly, None, None, &stop).unwrap();
             assert_eq!(port.0, b"\r\nCONNECT\r\n");
         }
@@ -1763,7 +1787,7 @@ mod tests {
             if hybrid {
                 return run_ppp_profile(&mut service_port, 115_200,
                     PppProfile::full_shaped(), ModemProfile::Unlimited,
-                    SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080), None, None,
+                    SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080), None, Default::default(), None,
                     serial_nat::egress::EgressPolicy::Direct, None,
                     Some(PppProfile::raw_shaped()), &worker_stop);
             }
@@ -2136,7 +2160,7 @@ mod tests {
         let serial_registry = state.serial_incoming.clone();
         let serial = std::thread::spawn(move || {
             run_serial_modem(device, 9600, Default::default(), None, proxy, None,
-                vec![], Default::default(), serial_dir, false, serial_ctx,
+                vec![], Default::default(), serial_dir, false, Default::default(), serial_ctx,
                 Arc::new(AtomicBool::new(false)), serial_stop, Some(inbox), serial_registry);
         });
         // Wait for the worker to open and configure the port, then initialise

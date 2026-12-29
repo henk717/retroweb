@@ -132,6 +132,37 @@ Register a free retro e-mail address directly in the browser and use it **both**
   - **POP3**: `0.0.0.0:1110` (plus `:110` when permitted) — `USER`/`PASS`, `STAT`, `LIST`, `UIDL`, `RETR`, `TOP`, `DELE`.
   - **IMAP4rev1**: `0.0.0.0:1143` (plus `:143` when permitted) — `LOGIN`, `LIST`, `SELECT`, `FETCH`/`UID FETCH`, `STORE`, `APPEND`, `EXPUNGE`.
 
+#### External mail and messenger servers over PPP
+
+In Studio's **Control Panel**, enable **Allow external e-mail servers over PPP**
+(`ppp_external_mail_enabled = true`) and/or **Allow external messenger servers over PPP**
+(`ppp_external_messenger_enabled = true`). Both default to off, preserving legacy
+port-wide interception on the profiles that use it. Reconnect PPP after saving.
+
+- Mail: SMTP/POP3/IMAP on Hotmail, AOL/AIM, Prodigy, MindSpring, Yahoo and the
+  RetroWeb gateway (including provider subdomains and legacy aliases) still
+  reach the local service. Other hosts use ordinary TCP forwarding, including
+  on the standard plaintext mail ports. The option also enables scoped mail
+  interception on the HTTP-only PPP profile. Submission and encrypted mail
+  ports such as 465, 587, 993 and 995 are not downgraded or TLS-terminated.
+- Native messenger: original MSN Messenger, AIM and Xfire hostnames on ports
+  1863, 5190 and 25999 respectively still reach the local service. Other hosts,
+  such as third-party MSN servers, use normal TCP forwarding. The original
+  hostname-specific HTTP Messenger/Passport routes are unchanged.
+- With a SOCKS5 pool, external connections go through that pool; a failed proxy
+  does not fall back to direct Internet or to a local emulation. **Retro services
+  only** (or an empty SOCKS pool) takes precedence and keeps the plaintext mail
+  and native messenger ports internal on intercepted PPP profiles. Raw PPP
+  profiles continue to bypass service interception.
+
+Provider detection uses PPP's session-local UDP DNS A mapping described above.
+Use the configured PPP DNS resolver and reconnect/flush cached DNS after changes.
+An explicit connection to `10.3.3.1` remains local; other IP-only connections
+(or names resolved via TCP DNS or a hosts file) have no provider identity and
+are forwarded when the corresponding option is enabled. Vintage mail software
+may not support the TLS or authentication modern providers require; forwarding
+preserves the original protocol without upgrading it.
+
 ### MSN and e-mail chatbots
 
 In Studio's **Control Panel**, enter a bot e-mail address and its **Chat Completions LLM URL**, then choose **Add / Update Bot**. The default is `http://localhost:5001` on the computer running RetroWeb, not the vintage VM. You can supply a model name if your service requires one. RetroWeb appends `/v1/chat/completions` to a base URL; you can also enter `/v1` or a full chat-completions endpoint. Configure an endpoint that accepts the standard `messages` request and returns `choices[0].message.content`. The endpoint must be reachable from the RetroWeb host; API keys are not supported in this first version.

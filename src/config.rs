@@ -575,6 +575,12 @@ pub struct RuntimeSettings {
     pub modem_dial_sound_enabled: bool,
     #[serde(default)]
     pub retro_services_only: bool,
+    /// Limit PPP mail interception to RetroWeb providers and forward other hosts.
+    #[serde(default)]
+    pub ppp_external_mail_enabled: bool,
+    /// Limit PPP native messenger interception to original provider domains.
+    #[serde(default)]
+    pub ppp_external_messenger_enabled: bool,
     #[serde(default)]
     pub virtual_modem_enabled: bool,
     #[serde(default)]

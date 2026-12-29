@@ -73,6 +73,11 @@ smtp_listen = "0.0.0.0:2525"
 pop3_listen = "0.0.0.0:1110"
 imap_listen = "0.0.0.0:1143"
 try_standard_mail_ports = true
+# PPP: preserve local emulated service domains, forward other SMTP/POP3/IMAP
+# and native MSN/AIM/Xfire servers through the normal direct or SOCKS5 route.
+# Off preserves legacy catch-all interception. Retro-services-only overrides both.
+ppp_external_mail_enabled = false
+ppp_external_messenger_enabled = false
 
 # Legacy Routing Mode Preset (kept for backwards compatibility)
 default_mode = "hybrid"

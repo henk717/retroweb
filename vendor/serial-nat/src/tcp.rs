@@ -645,9 +645,60 @@ pub struct MailProxyPorts {
     pub imap: Option<u16>,
 }
 
+/// Opt-in hostname-scoped interception for the legacy RetroWeb services.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServiceRouting {
+    pub external_mail: bool,
+    pub external_messenger: bool,
+}
+
+impl ServiceRouting {
+    pub fn effective(self, policy: &crate::egress::EgressPolicy) -> Self {
+        match policy {
+            crate::egress::EgressPolicy::RetroOnly => Self::default(),
+            crate::egress::EgressPolicy::Socks5(pool) if pool.is_empty() => Self::default(),
+            _ => self,
+        }
+    }
+}
+
+// Only the providers implemented by RetroWeb, including their legacy aliases
+// and the explicit RetroWeb service host. A suffix must be a DNS label boundary.
+const MAIL_DOMAINS: &[&str] = &[
+    "hotmail.com", "aol.com", "aim.com", "prodigy.net", "prodigy.com",
+    "mindspring.com", "mindspring.net", "yahoo.com", "retroweb.org", "retroweb.local",
+];
+const MSN_DOMAINS: &[&str] = &[
+    "messenger.hotmail.com", "messenger.msn.com", "messenger.live.com",
+    "msgr.hotmail.com", "msgr.msn.com",
+];
+const AIM_DOMAINS: &[&str] = &["aol.com", "aim.com"];
+const XFIRE_DOMAINS: &[&str] = &["xfire.com"];
+
+fn matches_service_domain(host: Option<&str>, domains: &[&str]) -> bool {
+    let Some(host) = host else { return false; };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    domains.iter().any(|domain| host == *domain || host.strip_suffix(domain).is_some_and(|p| p.ends_with('.')))
+}
+
+fn mail_service_port(ports: MailProxyPorts, remote_port: u16) -> Option<u16> {
+    if [25, 2525].contains(&remote_port) || ports.smtp == Some(remote_port) { ports.smtp }
+    else if [110, 1110].contains(&remote_port) || ports.pop3 == Some(remote_port) { ports.pop3 }
+    else if [143, 1143].contains(&remote_port) || ports.imap == Some(remote_port) { ports.imap }
+    else { None }
+}
+
+fn native_messenger_port(port: u16) -> bool { matches!(port, 1863 | 5190 | 25999) }
+
+fn messenger_domain(port: u16, host: Option<&str>) -> bool {
+    let domains = match port { 1863 => MSN_DOMAINS, 5190 => AIM_DOMAINS, 25999 => XFIRE_DOMAINS, _ => return false };
+    matches_service_domain(host, domains)
+}
+
 /// Userspace bidirectional TCP proxy managing inbound port-forwards and outbound NAT.
 pub struct TcpProxy {
     egress_policy: crate::egress::EgressPolicy,
+    service_routing: ServiceRouting,
     dns_names: Option<Arc<Mutex<DnsNames>>>,
     ftp_bridge_id: u64,
     guest_ip: Ipv4Addr,
@@ -726,18 +777,7 @@ fn outbound_target(
     }
 
     if let Some(ports) = transparent_mail_proxy {
-        let service_port = if [25, 2525].contains(&remote_port)
-            || ports.smtp == Some(remote_port)
-        {
-            ports.smtp
-        } else if [110, 1110].contains(&remote_port) || ports.pop3 == Some(remote_port) {
-            ports.pop3
-        } else if [143, 1143].contains(&remote_port) || ports.imap == Some(remote_port) {
-            ports.imap
-        } else {
-            None
-        };
-        if let Some(port) = service_port {
+        if let Some(port) = mail_service_port(ports, remote_port) {
             return SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
         }
     }
@@ -774,6 +814,7 @@ impl TcpProxy {
         self.conns.clear();
     }
     pub(crate) fn set_egress_policy(&mut self, policy: crate::egress::EgressPolicy) { self.egress_policy = policy; }
+    pub(crate) fn set_service_routing(&mut self, routing: ServiceRouting) { self.service_routing = routing; }
     pub(crate) fn set_browservice_port(&mut self, port: Option<u16>) {
         self.transparent_browservice_port = port;
     }
@@ -821,6 +862,7 @@ impl TcpProxy {
             dns_names: None,
             ftp_bridge_id: crate::ftp_intercept::new_bridge_id(),
             egress_policy: crate::egress::EgressPolicy::Direct,
+            service_routing: ServiceRouting::default(),
             guest_ip,
             gateway_ip,
             dns_target,
@@ -1290,6 +1332,15 @@ impl TcpProxy {
     {
         let identity = self.dns_names.as_ref().and_then(|names| names.lock().unwrap().lookup(key.remote_ip).cloned());
         let actual_ip = identity.as_ref().and_then(|(_, ip)| *ip).unwrap_or(key.remote_ip);
+        let host = identity.as_ref().map(|(name, _)| name.as_str());
+        let routing = self.service_routing.effective(&self.egress_policy);
+        // An explicitly configured PPP gateway is always a local service.
+        // Do not mistake an unrelated hostname sharing a real address for it.
+        let gateway = key.remote_ip == self.gateway_ip;
+        let local_mail = self.transparent_mail_proxy.filter(|_| !self.direct_network
+            && (!routing.external_mail || gateway || matches_service_domain(host, MAIL_DOMAINS)));
+        let local_messenger = !self.direct_network && (!routing.external_messenger
+            || gateway || messenger_domain(key.remote_port, host));
         let target = if self.secure_dns && key.remote_port == 53 {
             if self.dns_target.port() == 0 {
                 self.send_syn_rst_ack(key, seg.seq, emit_ip);
@@ -1302,6 +1353,12 @@ impl TcpProxy {
             SocketAddrV4::new(Ipv4Addr::LOCALHOST,key.remote_port)
         } else if !self.direct_network && self.transparent_browservice_port == Some(key.remote_port) && self.transparent_http_proxy.is_some() {
             self.transparent_http_proxy.unwrap()
+        } else if (native_messenger_port(key.remote_port) && !local_messenger)
+            || (routing.external_mail && !self.direct_network && local_mail.is_none()
+                && self.transparent_mail_proxy.and_then(|m| mail_service_port(m, key.remote_port)).is_some()) {
+            // A third-party service uses its original endpoint, never a
+            // gateway shortcut. The common egress code still enforces SOCKS.
+            SocketAddrV4::new(actual_ip, key.remote_port)
         } else { outbound_target(
             actual_ip,
             key.remote_port,
@@ -1309,7 +1366,7 @@ impl TcpProxy {
             self.dns_target,
             self.transparent_http_proxy,
             self.transparent_http_proxy_8080,
-            self.transparent_mail_proxy,
+            local_mail,
             self.direct_network,
         ) };
 
@@ -1326,12 +1383,12 @@ impl TcpProxy {
         let mut proxy_stream = None;
         if self.egress_policy.restricted() {
             let intercepted = (self.secure_dns && key.remote_port == 53 && target == self.dns_target) || (!self.direct_network && (
-                self.transparent_mail_proxy.is_some_and(|m| [(m.smtp,[25,2525]),(m.pop3,[110,1110]),(m.imap,[143,1143])].iter().any(|(port,aliases)| port.is_some_and(|p| target==SocketAddrV4::new(Ipv4Addr::LOCALHOST,p) && (aliases.contains(&key.remote_port)||key.remote_port==p)))) ||
+                local_mail.and_then(|m| mail_service_port(m, key.remote_port)).is_some_and(|p| target == SocketAddrV4::new(Ipv4Addr::LOCALHOST, p)) ||
                 (crate::ftp_intercept::is_passive(self.ftp_bridge_id,key.remote_ip,key.remote_port,self.gateway_ip) && target == SocketAddrV4::new(Ipv4Addr::LOCALHOST,key.remote_port)) ||
                 (Some(target) == self.transparent_http_proxy && (matches!(key.remote_port, 21 | 80 | 443) || (key.remote_port == 8080 && self.transparent_http_proxy_8080) || (1996..=2026).contains(&key.remote_port)))
-                || (key.remote_port == 1863 && target == SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1863))
+                || (local_messenger && ((key.remote_port == 1863 && target == SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1863))
                 || aim_ppp_target(key.remote_port, false, std::env::var("RETROWEB_AIM_LISTEN").ok().as_deref()) == Some(target)
-                || xfire_ppp_target(key.remote_port, false, std::env::var("RETROWEB_XFIRE_LISTEN").ok().as_deref()) == Some(target)
+                || xfire_ppp_target(key.remote_port, false, std::env::var("RETROWEB_XFIRE_LISTEN").ok().as_deref()) == Some(target)))
             ));
             if !intercepted {
                 if let crate::egress::EgressPolicy::Socks5(list) = &self.egress_policy {
@@ -2517,6 +2574,147 @@ mod tests {
                 SocketAddrV4::new(remote, port)
             );
         }
+    }
+
+    #[test]
+    fn service_domain_matching_and_offline_override() {
+        assert!(matches_service_domain(Some("POP.Yahoo.COM."), MAIL_DOMAINS));
+        assert!(matches_service_domain(Some("smtp.prodigy.com"), MAIL_DOMAINS));
+        assert!(!matches_service_domain(Some("notyahoo.com"), MAIL_DOMAINS));
+        assert!(!matches_service_domain(Some("hotmail.com.example.test"), MAIL_DOMAINS));
+        assert!(messenger_domain(1863, Some("messenger.hotmail.com")));
+        assert!(messenger_domain(5190, Some("login.oscar.aol.com")));
+        assert!(messenger_domain(25999, Some("cs.xfire.com")));
+        assert!(!messenger_domain(1863, Some("msn.escargot.example")));
+        assert!(!messenger_domain(25999, Some("cs.xf1re.com")));
+        assert!(!messenger_domain(1863, Some("login.oscar.aol.com")));
+        let routing = ServiceRouting { external_mail: true, external_messenger: true };
+        assert_eq!(routing.effective(&crate::egress::EgressPolicy::RetroOnly), ServiceRouting::default());
+        assert_eq!(routing.effective(&crate::egress::EgressPolicy::Socks5(vec![])), ServiceRouting::default());
+        assert_eq!(routing.effective(&crate::egress::EgressPolicy::Direct), routing);
+    }
+
+    #[test]
+    fn scoped_mail_routes_to_original_destination_or_local_service() {
+        let local = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = local.local_addr().unwrap().port();
+        let remote = TcpListener::bind((Ipv4Addr::new(127,0,0,2), port)).unwrap();
+        local.set_nonblocking(true).unwrap();
+        remote.set_nonblocking(true).unwrap();
+        let guest = Ipv4Addr::new(10,3,3,7);
+        let gateway = Ipv4Addr::new(10,3,3,1);
+        let routing = ServiceRouting { external_mail: true, external_messenger: true };
+        for (host, flags, policy, want_local) in [
+            ("pop.yahoo.com", routing, crate::egress::EgressPolicy::Direct, true),
+            ("pop.external.test", routing, crate::egress::EgressPolicy::Direct, false),
+            ("pop.external.test", ServiceRouting::default(), crate::egress::EgressPolicy::Direct, true),
+            ("pop.external.test", routing, crate::egress::EgressPolicy::RetroOnly, true),
+            ("pop.external.test", routing, crate::egress::EgressPolicy::Socks5(vec![]), true),
+        ] {
+            let mut names = DnsNames::default();
+            let target = names.assign(host.into(), Some(Ipv4Addr::new(127,0,0,2))).unwrap();
+            let mut tcp = TcpProxy::new(guest, gateway, SocketAddrV4::new(gateway,53), 1500,
+                None, false, Some(MailProxyPorts { pop3: Some(port), ..Default::default() }), false, &[], false).unwrap();
+            tcp.set_dns_names(Arc::new(Mutex::new(names)));
+            tcp.set_egress_policy(policy);
+            tcp.set_service_routing(flags);
+            let syn = build_tcp_segment(TcpBuildArgs { src_ip: guest, dst_ip: target,
+                src_port: 50001, dst_port: port, seq: 1, ack: 0, flags: FLAG_SYN,
+                window: 2048, mss: Some(512), payload: &[] });
+            let mut frames = Vec::new();
+            tcp.handle_guest_tcp(guest,target,&syn,Instant::now(),&mut |_,_,_,p| frames.push(p.to_vec()));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while frames.is_empty() && Instant::now() < deadline {
+                tcp.poll(Instant::now(), |_,_,_,p| frames.push(p.to_vec()));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(frames.iter().any(|f| TcpSegment::parse(target,guest,f).is_some_and(|s| s.flags == FLAG_SYN | FLAG_ACK)));
+            let (expected, unexpected) = if want_local { (&local, &remote) } else { (&remote, &local) };
+            assert!(expected.accept().is_ok(), "{host}: wrong destination");
+            assert_eq!(unexpected.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
+    }
+
+    #[test]
+    fn scoped_mail_unreachable_socks_never_falls_back_to_direct_or_local() {
+        let local = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = local.local_addr().unwrap().port();
+        let remote = TcpListener::bind((Ipv4Addr::new(127,0,0,2), port)).unwrap();
+        local.set_nonblocking(true).unwrap(); remote.set_nonblocking(true).unwrap();
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(dead_addr) = dead.local_addr().unwrap() else { unreachable!() };
+        drop(dead);
+        let guest = Ipv4Addr::new(10,3,3,7); let gateway = Ipv4Addr::new(10,3,3,1);
+        let mut names = DnsNames::default();
+        let target = names.assign("pop.external.test".into(), Some(Ipv4Addr::new(127,0,0,2))).unwrap();
+        let mut tcp = TcpProxy::new(guest,gateway,SocketAddrV4::new(gateway,53),1500,None,false,
+            Some(MailProxyPorts { pop3: Some(port), ..Default::default() }),false,&[],false).unwrap();
+        tcp.set_dns_names(Arc::new(Mutex::new(names)));
+        tcp.set_egress_policy(crate::egress::EgressPolicy::Socks5(vec![dead_addr]));
+        tcp.set_secure_dns_target(None);
+        tcp.set_service_routing(ServiceRouting { external_mail: true, external_messenger: true });
+        let syn = build_tcp_segment(TcpBuildArgs { src_ip: guest, dst_ip: target, src_port: 50001,
+            dst_port: port, seq: 1, ack: 0, flags: FLAG_SYN, window: 2048, mss: Some(512), payload: &[] });
+        let mut frames = Vec::new();
+        tcp.handle_guest_tcp(guest,target,&syn,Instant::now(),&mut |_,_,_,p| frames.push(p.to_vec()));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while frames.is_empty() && Instant::now() < deadline {
+            tcp.poll(Instant::now(), |_,_,_,p| frames.push(p.to_vec())); std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(frames.iter().any(|f| TcpSegment::parse(target,guest,f).is_some_and(|s| s.flags == FLAG_RST | FLAG_ACK)));
+        for listener in [&local,&remote] { assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock); }
+    }
+
+    #[test]
+    fn scoped_external_mail_and_messengers_use_socks_not_local_listeners() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(proxy_addr) = proxy.local_addr().unwrap() else { unreachable!() };
+        let local = TcpListener::bind("127.0.0.1:0").unwrap();
+        local.set_nonblocking(true).unwrap();
+        let local_port = local.local_addr().unwrap().port();
+        let ports = [25u16,110,143,465,587,993,995,1863,5190,25999];
+        let server = std::thread::spawn(move || {
+            proxy.set_nonblocking(true).unwrap();
+            for port in ports {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match proxy.accept() {
+                        Ok((stream,_)) => break stream,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+                        Err(e) => panic!("SOCKS connection missing for {port}: {e}"),
+                    }
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut greeting = [0;3]; stream.read_exact(&mut greeting).unwrap();
+                assert_eq!(greeting,[5,1,0]); stream.write_all(&[5,0]).unwrap();
+                let mut request = [0;10]; stream.read_exact(&mut request).unwrap();
+                assert_eq!(&request[..8], &[5,1,0,1,192,0,2,42]);
+                assert_eq!(&request[8..], &port.to_be_bytes());
+                stream.write_all(&[5,0,0,1,127,0,0,1,0,0]).unwrap();
+            }
+        });
+        let guest = Ipv4Addr::new(10,3,3,7); let gateway = Ipv4Addr::new(10,3,3,1);
+        let mut names = DnsNames::default();
+        let target = names.assign("third-party.example".into(), Some(Ipv4Addr::new(192,0,2,42))).unwrap();
+        let mut tcp = TcpProxy::new(guest,gateway,SocketAddrV4::new(gateway,53),1500,None,false,
+            Some(MailProxyPorts { smtp: Some(local_port), pop3: Some(local_port), imap: Some(local_port) }),false,&[],false).unwrap();
+        tcp.set_dns_names(Arc::new(Mutex::new(names)));
+        tcp.set_egress_policy(crate::egress::EgressPolicy::Socks5(vec![proxy_addr]));
+        tcp.set_secure_dns_target(None);
+        tcp.set_service_routing(ServiceRouting { external_mail: true, external_messenger: true });
+        for port in ports {
+            let syn = build_tcp_segment(TcpBuildArgs { src_ip: guest, dst_ip: target, src_port: 50001,
+                dst_port: port, seq: 1, ack: 0, flags: FLAG_SYN, window: 2048, mss: Some(512), payload: &[] });
+            let mut frames = Vec::new();
+            tcp.handle_guest_tcp(guest,target,&syn,Instant::now(),&mut |_,_,_,p| frames.push(p.to_vec()));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !frames.iter().any(|f| TcpSegment::parse(target,guest,f).is_some_and(|s| s.src_port == port && s.flags == FLAG_SYN | FLAG_ACK)) && Instant::now() < deadline {
+                tcp.poll(Instant::now(), |_,_,_,p| frames.push(p.to_vec())); std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(frames.iter().any(|f| TcpSegment::parse(target,guest,f).is_some_and(|s| s.src_port == port && s.flags == FLAG_SYN | FLAG_ACK)), "port {port} did not connect through SOCKS");
+        }
+        assert_eq!(local.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        server.join().unwrap();
     }
 
     #[test]
